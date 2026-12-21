@@ -173,7 +173,7 @@ func metricsPaths() (pidFile, logFile, statusFile string) {
 // this to exempt the form from -c; extra positionals for status and stop
 // are rejected by the dispatch arity guard, unknown flags by their parsers.
 func isMetricsRecordRead(args []string) bool {
-	return len(args) >= 2 && (args[0] == "dash" || args[0] == "metrics") &&
+	return len(args) >= 2 && (args[0] == "dash" || args[0] == "metrics" || args[0] == "tower") &&
 		(args[1] == "status" || args[1] == "stop" || args[1] == "list")
 }
 
