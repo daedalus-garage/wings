@@ -749,6 +749,28 @@ dependency:
   skip_stuck: false
   skip_canceled: false
 
+# The labyrinth task-manager integration. Off by default (the section
+# absent, or enabled: false): "wings run -l/--labyrinth <task-ref>" is
+# refused while disabled. When enabled, the flag resolves the referenced
+# task at submit via "labyrinth show <ref> --json" and its title, brief,
+# and full description compose into the run's prompt exactly like -f file
+# content (mutually exclusive with -f and the positional prompt); the
+# run's workflow then stamps the task's lifecycle worker-side — started
+# when the first agent round dispatches, implemented when the
+# implementation review approves, failed when the run parks. Wings never
+# stamps merged: that is the landing's state, set out-of-band when the
+# preserved branch is merged and "labyrinth grade" flips the task.
+# project is the -p value passed on every wings→labyrinth call; empty
+# (the default) means the repo root's basename — labyrinth's own project
+# convention. The jailed agents never touch labyrinth (no binary, mount,
+# or env reaches the sandbox), and every status write fails open: a
+# missing labyrinth binary, an unknown task, or a state the installed
+# labyrinth does not know yet appends a task-log note and never fails
+# the run.
+labyrinth:
+  enabled: false
+  project: ""
+
 # The metrics subsystem: a local LLM relay every provider-bound round
 # dials, the per-request usage ledger it keeps (tokens in/out, cache
 # tokens, latency — parsed from the provider responses), and the

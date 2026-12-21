@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/daedalus-garage/wings/internal/config"
 )
 
 // TestCompleteTopLevelCommands pins the empty-line and prefix behavior of the
@@ -145,15 +147,6 @@ func TestCompleteFlags(t *testing.T) {
 	}
 	sort.Strings(allFlags)
 
-	// The long spellings a line that already used -c must still offer,
-	// derived like allFlags so a flag added to flagTable needs no edit here.
-	longNoConfig := make([]string, 0, len(allFlags))
-	for _, s := range withoutNames(allFlags, "config") {
-		if strings.HasPrefix(s, "--") {
-			longNoConfig = append(longNoConfig, s)
-		}
-	}
-
 	for _, c := range []struct {
 		words []string
 		want  []string
@@ -161,23 +154,30 @@ func TestCompleteFlags(t *testing.T) {
 		{[]string{"-"}, allFlags},
 		{[]string{"--co"}, []string{"--config", "--cot", "--cot-n"}},
 		{[]string{"run", "--det"}, []string{"--detach"}},
-		// --yes already used: neither spelling is offered again.
-		{[]string{"wipe", "wf-1", "--yes", "-"}, withoutNames(allFlags, "yes")},
-		// -c already used: neither spelling is offered again, every other
-		// long spelling is.
-		{[]string{"wipe", "wf-1", "-c", "cfg.yaml", "--"}, longNoConfig},
+		// Flag completion is command-scoped, and a single-dash prefix includes
+		// both long and short spellings from that command's surface.
+		{[]string{"wipe", "wf-1", "--yes", "-"}, []string{"--config", "--help", "-c", "-h"}},
+		// A double-dash prefix keeps only the command's long spellings.
+		{[]string{"wipe", "wf-1", "-c", "cfg.yaml", "--"}, []string{"--help", "--yes"}},
 		// The dependency flags complete like any value-taking flag: by
 		// prefix. --dep-force's VALUE position offers nothing — it is a
 		// boolean — and the id-source pins for --depends live in
 		// completion_ids_test.go.
 		{[]string{"run", "--dep"}, []string{"--dep-force", "--depends"}},
-		// -dep already used: neither spelling is offered again.
-		{[]string{"run", "-dep", "wf-1", "-"}, withoutNames(allFlags, "depends")},
+		// -dep already used: neither spelling is offered again, and the
+		// command-scoped surface excludes flags belonging to other commands.
+		{[]string{"run", "-dep", "wf-1", "-"}, []string{
+			"--append", "--cli", "--config", "--dep-force", "--detach",
+			"--file", "--folder", "--help", "--labyrinth", "--prefix",
+			"--skip-preflight", "--task", "--workflow", "-a", "-c", "-cli",
+			"-d", "-dep-force", "-f", "-folder", "-h", "-l", "-p",
+			"-task", "-w",
+		}},
 		// The word after a value-taking flag is being completed as that
 		// flag's value — no candidates.
 		{[]string{"-f", ""}, nil},
 		{[]string{"--file", ""}, nil},
-		{[]string{"run", "-cli", ""}, nil},
+		{[]string{"run", "-cli", ""}, []string{"aider", "claude", "codex", "hands", "opencode", "pi"}},
 		// -cot-n is value-taking too: its value position answers with
 		// nothing.
 		{[]string{"log", "wf-1", "-cot", "--cot-n", ""}, nil},
@@ -461,4 +461,173 @@ func sortedWorkerActions() []string {
 	sorted := append([]string(nil), workerActions...)
 	sort.Strings(sorted)
 	return sorted
+}
+
+// TestCompleteValueCandidates pins the value sources introduced for flags
+// whose values are selected from Wings-owned data. The live-id source is
+// stubbed, as in the other completion tests; flow and agent names come from
+// the registries the parser validates against, and worker names come from
+// the same records used by worker restart.
+func TestCompleteValueCandidates(t *testing.T) {
+	oldLive := liveWorkflowIDs
+	oldDaemonDir := daemonDir
+	t.Cleanup(func() {
+		liveWorkflowIDs = oldLive
+		daemonDir = oldDaemonDir
+	})
+	liveWorkflowIDs = func(string) []string { return []string{"wings-alpha", "wings-beta"} }
+	daemonDir = t.TempDir()
+	for _, name := range []string{"worker-zeta.conf", "worker-alpha.conf"} {
+		if err := os.WriteFile(filepath.Join(daemonDir, name), []byte("config\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	flows := make([]string, 0, len(workflowRegistry))
+	for name := range workflowRegistry {
+		flows = append(flows, name)
+	}
+	sort.Strings(flows)
+	agents := append([]string(nil), config.Agents()...)
+	sort.Strings(agents)
+
+	for _, c := range []struct {
+		name  string
+		words []string
+		want  []string
+	}{
+		{"workflow", []string{"run", "-w", ""}, flows},
+		{"agent", []string{"run", "-cli", ""}, agents},
+		{"workflow alias", []string{"fly", "-w", ""}, flows},
+		{"worker type", []string{"worker", "start", "-t", ""}, []string{"dev", "test"}},
+		{"recorded dash worker", []string{"dash", "list", "--worker", ""}, []string{"alpha", "zeta"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := complete(c.words); !reflect.DeepEqual(got, c.want) {
+				t.Errorf("complete(%q) = %q, want %q", c.words, got, c.want)
+			}
+		})
+	}
+}
+
+// TestCompletePreCommandValueCandidates pins value completion before the
+// command word is present. Global flags parse anywhere, so the candidate
+// source must not require `run` to have already appeared. Append mode is the
+// one intentional exception: it rejects -dep, so its candidates are empty.
+func TestCompletePreCommandValueCandidates(t *testing.T) {
+	spy := &idSourceSpy{ids: []string{"wings-alpha", "wings-beta"}}
+	stubFlagValueIDs(t, spy)
+
+	for _, c := range []struct {
+		words []string
+		want  []string
+	}{
+		{[]string{"-dep", ""}, []string{"wings-alpha", "wings-beta"}},
+		{[]string{"-a", ""}, []string{"wings-alpha", "wings-beta"}},
+		{[]string{"-w", ""}, func() []string {
+			want := make([]string, 0, len(workflowRegistry))
+			for name := range workflowRegistry {
+				want = append(want, name)
+			}
+			sort.Strings(want)
+			return want
+		}()},
+		{[]string{"-a", "wings-alpha", "-dep", ""}, nil},
+	} {
+		if got := complete(c.words); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("complete(%q) = %q, want %q", c.words, got, c.want)
+		}
+	}
+}
+
+// TestCompleteCommandScopedFlags pins the accepted spelling set for every
+// command and subcommand. The expected sets are the CLI's command-local
+// guard surface, plus the universal help spellings. Keeping the full sets
+// here catches both wrong offers and omissions of local flags.
+func TestCompleteCommandScopedFlags(t *testing.T) {
+	global := []string{"-c", "--config", "-w", "--workflow", "-d", "--detach", "-p", "--prefix", "-cli", "--cli", "-folder", "--folder", "-dep", "--depends", "-task", "--task", "-f", "--file", "-l", "--labyrinth", "-a", "--append", "-t", "--type", "--skip-preflight", "-dep-force", "--dep-force", "--yes", "--status", "-cot", "--cot", "-cot-n", "--cot-n", "--rotate-keys", "-v", "--verbose"}
+	longOnly := func(spellings []string) []string {
+		var out []string
+		for _, spelling := range spellings {
+			if strings.HasPrefix(spelling, "--") {
+				out = append(out, spelling)
+			}
+		}
+		return out
+	}
+	sets := map[string][]string{
+		"run":               {"-c", "--config", "-w", "--workflow", "-d", "--detach", "-p", "--prefix", "-cli", "--cli", "-folder", "--folder", "-dep", "--depends", "-task", "--task", "-f", "--file", "-l", "--labyrinth", "-a", "--append", "--skip-preflight", "-dep-force", "--dep-force"},
+		"continue":          {"-c", "--config", "-d", "--detach", "-cli", "--cli"},
+		"guide":             {"-c", "--config"},
+		"attach":            {"-c", "--config"},
+		"list":              {"-c", "--config"},
+		"status":            {"-c", "--config", "-v", "--verbose"},
+		"log":               {"-cot", "--cot", "-cot-n", "--cot-n", "--status"},
+		"wipe":              {"-c", "--config", "--yes"},
+		"worker":            {"-c", "--config", "-t", "--type"},
+		"worker start":      {"-c", "--config", "-t", "--type"},
+		"worker stop":       {"-c", "--config"},
+		"worker status":     {},
+		"worker restart":    {"-c", "--config", "-t", "--type", "--all", "-f", "--force"},
+		"worker foreground": {"-c", "--config", "-t", "--type"},
+		"worker wakeup":     {"-c", "--config"},
+		"worker report":     {"-c", "--config", "--json", "--table"},
+		"dash":              {"-c", "--config", "--no-auth", "--reset-pw", "--rotate-keys"},
+		"dash start":        {"-c", "--config", "--no-auth", "--reset-pw", "--rotate-keys"},
+		"dash restart":      {"-c", "--config", "--no-auth", "--reset-pw", "--rotate-keys"},
+		"dash status":       {},
+		"dash stop":         {},
+		"dash list":         {"--worker", "--page", "--json"},
+		"dash foreground":   {},
+		"init":              {},
+		"config":            {},
+		"version":           {},
+		"completion":        {},
+	}
+	aliases := map[string]string{
+		"fly": "run", "mend": "continue", "steer": "guide", "witness": "attach",
+		"threads": "list", "vigil": "status", "melt": "wipe",
+	}
+
+	for command, want := range sets {
+		want = append(longOnly(want), "--help")
+		sort.Strings(want)
+		words := strings.Fields(command)
+		if command == "worker restart" {
+			// The bare restart target position has its dedicated --all
+			// completion; a named target followed by a flag is the ordinary
+			// command-scoped flag position.
+			words = append(words, "alpha")
+		}
+		t.Run(command, func(t *testing.T) {
+			if got := complete(append(words, "--")); !reflect.DeepEqual(got, want) {
+				t.Errorf("complete(%q) = %q, want %q", words, got, want)
+			}
+		})
+	}
+	for alias, original := range aliases {
+		want := append(longOnly(sets[original]), "--help")
+		sort.Strings(want)
+		if got := complete([]string{alias, "--"}); !reflect.DeepEqual(got, want) {
+			t.Errorf("complete(%q) = %q, want %q", alias, got, want)
+		}
+	}
+	for alias, command := range map[string]string{
+		"tower start": "dash start",
+		"tower list":  "dash list",
+	} {
+		want := append(longOnly(sets[command]), "--help")
+		sort.Strings(want)
+		words := strings.Fields(alias)
+		if got := complete(append(words, "--")); !reflect.DeepEqual(got, want) {
+			t.Errorf("complete(%q) = %q, want %q", alias, got, want)
+		}
+	}
+
+	// The bare pre-command position intentionally keeps the global table.
+	global = longOnly(global)
+	sort.Strings(global)
+	if got := complete([]string{"--"}); !reflect.DeepEqual(got, global) {
+		t.Errorf("complete(pre-command) = %q, want global flags %q", got, global)
+	}
 }

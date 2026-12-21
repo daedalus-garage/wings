@@ -540,6 +540,7 @@ func TestRunPrompt(t *testing.T) {
 	tests := []struct {
 		name             string
 		taskFile         string
+		labyrinthRef     string
 		args             []string
 		want             string
 		wantErrSubstring string
@@ -549,10 +550,18 @@ func TestRunPrompt(t *testing.T) {
 		{name: "file and prompt", taskFile: file, args: []string{"/repo", "42", "add the feature"}, wantErrSubstring: `not both`},
 		{name: "neither", args: []string{"/repo", "42"}, wantErrSubstring: `<prompt>`},
 		{name: "unreadable file", taskFile: filepath.Join(dir, "missing.md"), args: []string{"/repo", "42"}, wantErrSubstring: "read task file"},
+		// The -l/--labyrinth source: the ref replaces the prompt (the
+		// dispatch resolves the text against labyrinth), and it arbitrates
+		// against -f and the positional prompt like -f does.
+		{name: "labyrinth ref instead of prompt", labyrinthRef: "task-9", args: []string{"/repo", "42"}, want: ""},
+		{name: "labyrinth ref and prompt", labyrinthRef: "task-9", args: []string{"/repo", "42", "add the feature"}, wantErrSubstring: `-l/--labyrinth replaces the "<prompt>" argument`},
+		{name: "labyrinth ref and file", labyrinthRef: "task-9", taskFile: file, args: []string{"/repo", "42"}, wantErrSubstring: "mutually exclusive"},
+		{name: "labyrinth ref, file, and prompt", labyrinthRef: "task-9", taskFile: file, args: []string{"/repo", "42", "add the feature"}, wantErrSubstring: "mutually exclusive"},
+		{name: "labyrinth ref with no prompt position", labyrinthRef: "task-9", args: []string{"/repo"}, wantErrSubstring: `-l/--labyrinth replaces the "<prompt>" argument`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := runPrompt(tt.taskFile, tt.args)
+			got, err := runPrompt(tt.taskFile, tt.labyrinthRef, tt.args)
 			if tt.wantErrSubstring != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErrSubstring) {
 					t.Errorf("runPrompt error = %v, want it to contain %q", err, tt.wantErrSubstring)

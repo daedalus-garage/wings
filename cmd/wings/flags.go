@@ -58,7 +58,13 @@ type flags struct {
 	// explicit one always wins (see the run path in main.go).
 	workflowSet bool
 	taskFile    string
-	detach      bool
+	// labyrinthRef, set via -l/--labyrinth on `run`, names a
+	// labyrinth-managed task: its brief becomes the run's prompt (resolved
+	// at submit, exactly like -f's file content) and the run's lifecycle
+	// stamps the task's status worker-side. Requires labyrinth.enabled in
+	// the config; mutually exclusive with -f and the positional prompt.
+	labyrinthRef string
+	detach       bool
 	// branchPrefix, set via -p/--prefix on `run`, overrides the config's
 	// branch_prefix for that run's preserved branch.
 	branchPrefix string
@@ -146,6 +152,22 @@ type flagSpec struct {
 	name       string
 	value      bool
 	candidates func(configPath string) []string
+	scope      []string
+}
+
+func workflowCompletionCandidates(_ string) []string {
+	names := make([]string, 0, len(workflowRegistry))
+	for name := range workflowRegistry {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func agentCompletionCandidates(_ string) []string { return config.Agents() }
+
+func workerTypeCompletionCandidates(_ string) []string {
+	return []string{workerTypeDev, workerTypeTest}
 }
 
 // flagTable maps every accepted flag spelling to its spec — the single
@@ -155,24 +177,26 @@ type flagSpec struct {
 var flagTable = map[string]flagSpec{
 	"-c":               {name: "config", value: true},
 	"--config":         {name: "config", value: true},
-	"-w":               {name: "workflow", value: true},
-	"--workflow":       {name: "workflow", value: true},
+	"-w":               {name: "workflow", value: true, candidates: workflowCompletionCandidates, scope: []string{"run", "fly"}},
+	"--workflow":       {name: "workflow", value: true, candidates: workflowCompletionCandidates, scope: []string{"run", "fly"}},
 	"-f":               {name: "file", value: true},
 	"--file":           {name: "file", value: true},
-	"-a":               {name: "append", value: true, candidates: liveWorkflowIDs},
-	"--append":         {name: "append", value: true, candidates: liveWorkflowIDs},
+	"-l":               {name: "labyrinth", value: true},
+	"--labyrinth":      {name: "labyrinth", value: true},
+	"-a":               {name: "append", value: true, candidates: liveWorkflowIDs, scope: []string{"run", "fly"}},
+	"--append":         {name: "append", value: true, candidates: liveWorkflowIDs, scope: []string{"run", "fly"}},
 	"-p":               {name: "prefix", value: true},
 	"--prefix":         {name: "prefix", value: true},
-	"-cli":             {name: "cli", value: true},
-	"--cli":            {name: "cli", value: true},
+	"-cli":             {name: "cli", value: true, candidates: agentCompletionCandidates, scope: []string{"run", "fly"}},
+	"--cli":            {name: "cli", value: true, candidates: agentCompletionCandidates, scope: []string{"run", "fly"}},
 	"-folder":          {name: "folder", value: true},
 	"--folder":         {name: "folder", value: true},
-	"-dep":             {name: "depends", value: true, candidates: liveWorkflowIDs},
-	"--depends":        {name: "depends", value: true, candidates: liveWorkflowIDs},
+	"-dep":             {name: "depends", value: true, candidates: liveWorkflowIDs, scope: []string{"run", "fly"}},
+	"--depends":        {name: "depends", value: true, candidates: liveWorkflowIDs, scope: []string{"run", "fly"}},
 	"-task":            {name: "task", value: true},
 	"--task":           {name: "task", value: true},
-	"-t":               {name: "type", value: true},
-	"--type":           {name: "type", value: true},
+	"-t":               {name: "type", value: true, candidates: workerTypeCompletionCandidates, scope: []string{"worker"}},
+	"--type":           {name: "type", value: true, candidates: workerTypeCompletionCandidates, scope: []string{"worker"}},
 	"-d":               {name: "detach"},
 	"--detach":         {name: "detach"},
 	"--skip-preflight": {name: "skip-preflight"},
@@ -201,6 +225,8 @@ func parseFlags(args []string) (f flags, rest []string, err error) {
 			f.configSet = true
 		case "file":
 			f.taskFile = value
+		case "labyrinth":
+			f.labyrinthRef = value
 		case "append":
 			f.appendID = value
 		case "workflow":
@@ -324,7 +350,7 @@ parse:
 	// -p/--prefix only means anything on a fresh `run`; reject it elsewhere —
 	// append mode included — instead of accepting (and validating) an option
 	// the subcommand ignores.
-	if f.branchPrefix != "" && len(rest) > 0 && (rest[0] != "run" || f.appendID != "") {
+	if f.branchPrefix != "" && len(rest) > 0 && (rest[0] != "run" && rest[0] != "fly" || f.appendID != "") {
 		return f, nil, errors.New("-p/--prefix only applies to run")
 	}
 	// Likewise -cli/--cli: the agent selection travels with a run's
@@ -332,47 +358,56 @@ parse:
 	// agent inherited from the original run (the inheritance below);
 	// append mode still refuses — a pipeline being steered has its agent
 	// already fixed.
-	if f.agentCLI != "" && len(rest) > 0 && ((rest[0] != "run" && rest[0] != "continue") || f.appendID != "") {
+	if f.agentCLI != "" && len(rest) > 0 && ((rest[0] != "run" && rest[0] != "fly" && rest[0] != "continue" && rest[0] != "mend") || f.appendID != "") {
 		return f, nil, errors.New("-cli/--cli only applies to run and continue")
 	}
 	// Likewise -folder/--folder: the grants travel with a run's workflow
 	// input, so only a fresh `run` can honor them — append mode steers a
 	// pipeline whose trust surface (grants included) is already fixed.
-	if len(f.folders) > 0 && len(rest) > 0 && (rest[0] != "run" || f.appendID != "") {
+	if len(f.folders) > 0 && len(rest) > 0 && (rest[0] != "run" && rest[0] != "fly" || f.appendID != "") {
 		return f, nil, errors.New("-folder/--folder only applies to a fresh run")
 	}
 	// Likewise -dep/--depends: the chain is decided at submit (the
 	// dependency preflight runs once, at start), so only a fresh `run`
 	// can carry one — append mode steers a pipeline whose dependency was
 	// already resolved or never existed.
-	if f.depends != "" && len(rest) > 0 && (rest[0] != "run" || f.appendID != "") {
+	if f.depends != "" && len(rest) > 0 && (rest[0] != "run" && rest[0] != "fly" || f.appendID != "") {
 		return f, nil, errors.New("-dep/--depends only applies to a fresh run")
 	}
 	// Likewise -task/--task: the task-file record travels with a fresh
 	// run's workflow input (WingsTaskFile visibility), so only a fresh
 	// `run` can carry one — append mode steers a pipeline whose task doc
 	// is already fixed, and `continue` inherits the original run's record.
-	if f.taskPath != "" && len(rest) > 0 && (rest[0] != "run" || f.appendID != "") {
+	if f.taskPath != "" && len(rest) > 0 && (rest[0] != "run" && rest[0] != "fly" || f.appendID != "") {
 		return f, nil, errors.New("-task/--task only applies to a fresh run")
 	}
 	// Likewise -w/--workflow: the flow is decided at start and travels in
 	// the run's workflow input, so only a fresh `run` can honor it —
 	// append mode steers a pipeline whose flow is already fixed, and a
 	// session `continue` resumes keeps the flow it started with.
-	if f.workflowSet && len(rest) > 0 && (rest[0] != "run" || f.appendID != "") {
+	if f.workflowSet && len(rest) > 0 && (rest[0] != "run" && rest[0] != "fly" || f.appendID != "") {
 		return f, nil, errors.New("-w/--workflow only applies to a fresh run")
 	}
 	// Likewise -f/--file: the task description is read only by the run
 	// dispatch — a fresh run's "<prompt>" replacement and append mode's
 	// folded-in prompt — so any other command would parse the pattern (or
 	// glob) and drop it without a word.
-	if f.taskFile != "" && len(rest) > 0 && rest[0] != "run" {
+	if f.taskFile != "" && len(rest) > 0 && rest[0] != "run" && rest[0] != "fly" {
 		return f, nil, errors.New("-f/--file only applies to run")
+	}
+	// Likewise -l/--labyrinth: the task reference resolves only in the
+	// fresh-run dispatch (a submit-time prompt replacement, like -f) —
+	// append mode folds guidance prompts into a pipeline whose task is
+	// already fixed, and `continue` inherits the ref from the recorded
+	// input, so any other command would parse the ref and drop it without
+	// a word.
+	if f.labyrinthRef != "" && len(rest) > 0 && (rest[0] != "run" && rest[0] != "fly" || f.appendID != "") {
+		return f, nil, errors.New("-l/--labyrinth only applies to a fresh run")
 	}
 	// Likewise -a/--append: targeting an already-running pipeline is the
 	// run dispatch's append mode alone — guide addresses a pipeline by
 	// positional id, and no other command takes one.
-	if f.appendID != "" && len(rest) > 0 && rest[0] != "run" {
+	if f.appendID != "" && len(rest) > 0 && rest[0] != "run" && rest[0] != "fly" {
 		return f, nil, errors.New("-a/--append only applies to run")
 	}
 	// And -d/--detach: it shapes the invoking process's own wait — a fresh
@@ -380,21 +415,21 @@ parse:
 	// folding its prompt in regardless; attach is the reconnect half of
 	// `run -d` — blocking is its whole purpose, so -d has nothing to shape
 	// there — and no other command blocks on a pipeline at all.
-	if f.detach && len(rest) > 0 && ((rest[0] != "run" && rest[0] != "continue") || f.appendID != "") {
+	if f.detach && len(rest) > 0 && ((rest[0] != "run" && rest[0] != "fly" && rest[0] != "continue" && rest[0] != "mend") || f.appendID != "") {
 		return f, nil, errors.New("-d/--detach only applies to a fresh run and continue")
 	}
 	// Likewise --skip-preflight: the gate decision is made once, at the
 	// fresh run's start (the workflow input carries it), so only a fresh
 	// `run` can carry it — append mode steers a pipeline whose baseline
 	// was validated or skipped before it existed.
-	if f.skipPreflight && len(rest) > 0 && (rest[0] != "run" || f.appendID != "") {
+	if f.skipPreflight && len(rest) > 0 && (rest[0] != "run" && rest[0] != "fly" || f.appendID != "") {
 		return f, nil, errors.New("--skip-preflight only applies to a fresh run")
 	}
 	// Likewise --dep-force: the forced release rides the workflow input,
 	// decided once at the fresh run's start, so only a fresh `run` can
 	// carry it — append mode steers a pipeline whose dependency was
 	// already resolved or never existed.
-	if f.depForce && len(rest) > 0 && (rest[0] != "run" || f.appendID != "") {
+	if f.depForce && len(rest) > 0 && (rest[0] != "run" && rest[0] != "fly" || f.appendID != "") {
 		return f, nil, errors.New("--dep-force only applies to a fresh run")
 	}
 	// And it means nothing without the chain it forces past.
@@ -439,7 +474,7 @@ parse:
 	// run-started daemon therefore always comes up untyped (both pollers),
 	// and the flag is rejected here where it cannot be honored — typing a
 	// daemon stays an explicit `worker start`/`worker restart` concern.
-	if f.workerType != "" && len(rest) > 0 && rest[0] == "run" {
+	if f.workerType != "" && len(rest) > 0 && (rest[0] == "run" || rest[0] == "fly") {
 		return f, nil, errors.New("-t/--type does not apply to wings run — the worker it starts comes untyped (both pollers); type one with `wings worker start -t <type>`")
 	}
 	// The sweep's last -t gap is everything else that still parses the
@@ -462,7 +497,7 @@ parse:
 	// an option the subcommand ignores — reject it. A `-v` ahead of every
 	// positional word never reaches here (the parse loop leaves it as the
 	// version flag for the dispatch's args[0] short-circuit).
-	if f.verbose && (len(rest) == 0 || rest[0] != "status") {
+	if f.verbose && (len(rest) == 0 || rest[0] != "status" && rest[0] != "vigil") {
 		return f, nil, errors.New("verbose only applies to wings status")
 	}
 	// -cot is `log`'s other mode switch — the chain-of-thought view, read
@@ -483,7 +518,7 @@ parse:
 	}
 	// --yes is likewise `wipe`'s only switch — it skips that command's
 	// destructive-erase confirmation and has no meaning anywhere else.
-	if f.yes && len(rest) > 0 && rest[0] != "wipe" {
+	if f.yes && len(rest) > 0 && rest[0] != "wipe" && rest[0] != "melt" {
 		return f, nil, errors.New("--yes only applies to wings wipe <workflow-id>")
 	}
 	// And --rotate-keys is the dash boot's switch: it shapes the managed
@@ -493,7 +528,7 @@ parse:
 	// above; the record-driven dash actions take the daemon's own argv
 	// face and no flags of their own, so dash status, stop, and list
 	// reject it here via the same isMetricsRecordRead sweep -c uses).
-	if f.rotateKeys && (len(rest) == 0 || rest[0] != "dash" || isMetricsRecordRead(rest)) {
+	if f.rotateKeys && (len(rest) == 0 || rest[0] != "dash" && rest[0] != "tower" || isMetricsRecordRead(rest)) {
 		return f, nil, errors.New("--rotate-keys only applies to wings dash")
 	}
 	return f, rest, nil
@@ -611,7 +646,7 @@ func resolveConfigPath(given string) (string, error) {
 // repo path, so there is nothing to look up. The path is returned
 // absolute, matching resolveConfigPath.
 func runLocalConfigPath(args []string, f flags) (string, bool) {
-	if args[0] != "run" || f.configSet || f.appendID != "" || len(args) < 2 {
+	if args[0] != "run" && args[0] != "fly" || f.configSet || f.appendID != "" || len(args) < 2 {
 		return "", false
 	}
 	local := filepath.Join(args[1], ".wings", "config.yaml")
@@ -684,17 +719,26 @@ func readTaskFile(pattern string) (string, error) {
 }
 
 // runPrompt resolves the task description for `wings run`: the content of
-// the file given via -f/--file, or the trailing positional argument — exactly
-// one of the two. args are the positional arguments after the subcommand
-// (<repo-path> <issue-id> ["<prompt>"]).
-func runPrompt(taskFile string, args []string) (string, error) {
+// the file given via -f/--file, the -l/--labyrinth task reference (whose
+// prompt text the dispatch resolves against labyrinth), or the trailing
+// positional argument — exactly one of the three. args are the positional
+// arguments after the subcommand (<repo-path> <issue-id> ["<prompt>"]).
+// A ("", nil) return with a labyrinthRef means -l is the content source
+// and the dispatch resolves the prompt text against labyrinth.
+func runPrompt(taskFile, labyrinthRef string, args []string) (string, error) {
 	switch {
+	case taskFile != "" && labyrinthRef != "":
+		return "", errors.New(`-f/--file and -l/--labyrinth are mutually exclusive — pass one task source, not both`)
 	case taskFile != "" && len(args) == 2:
 		return readTaskFile(taskFile)
-	case taskFile == "" && len(args) == 3:
-		return args[2], nil
 	case taskFile != "":
 		return "", errors.New(`-f/--file replaces the "<prompt>" argument — pass either, not both`)
+	case labyrinthRef != "" && len(args) == 2:
+		return "", nil
+	case labyrinthRef != "":
+		return "", errors.New(`-l/--labyrinth replaces the "<prompt>" argument — pass one task source, not both`)
+	case len(args) == 3:
+		return args[2], nil
 	default:
 		return "", errors.New(`run takes <repo-path> <issue-id> "<prompt>"`)
 	}

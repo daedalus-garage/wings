@@ -104,3 +104,19 @@ No environment names exist for this feature (nothing secret; the values ride `Pi
 go build -o /dev/null ./...
 go test ./cmd/wings/... ./internal/config/... ./internal/runstart/... ./internal/activities/... ./internal/workflows/...
 ```
+
+## Execution record: dev-only round (2026-12-20)
+
+All eight dev-only items implemented; working tree left uncommitted for the pipeline. In-round `go build`/`go test` were impossible in this sandbox: the HTTP proxy answers `403 Forbidden` for proxy.golang.org and the module cache is empty, so nothing compiles here — verification available in-round was gofmt parse-cleanliness on every touched file, a full manual caller/symbol audit, and the greps below (all passing). The gates remain the pipeline's.
+
+Decisions taken where the doc left a seam (none contradict a ruling):
+
+- **`runPrompt` signature** gained the `-l` ref: `runPrompt(taskFile, labyrinthRef string, args []string)`; `("", nil)` with a ref means the dispatch resolves the prompt. **Breaks `cmd/wings/main_test.go:555`** (`runPrompt(tt.taskFile, tt.args)` — compile error in package cmd/wings); the test phase rewrites the arbitration matrix (item 2's acceptance anticipated this).
+- **`-l` run-scoping** refuses outside `run` AND in append mode (`-l/--labyrinth only applies to a fresh run`) — `-f`'s exact wording ("only applies to run") would let `run -a … -l ref` parse and silently drop the ref. Same error shape family as `-folder`/`-task`.
+- **Workflow test environments**: runs whose input carries no `LabyrinthTask` never issue the `labyrinthStatusChangeID` GetVersion (the memoization short-circuits on the ref first), so every existing workflow test replays without new `OnGetVersion` mocks; only labyrinth-carrying test inputs need the mock.
+- **Activity shape**: `LabyrinthStatusInput{TaskRef, Project, Branch, State}` as pinned; the project string is derived by the shared workflow helper (`LabyrinthProject` override, else `filepath.Base(input.RepoPath)`) since the pinned input carries no RepoPath — the `-p` value on the wire is exactly as specified. On failure the activity itself appends the task-log note (`appendTaskLog` only works inside an activity context) and returns the error; the workflow caller logs and continues.
+- **Implemented-stamp sites**: the shared `codeReviewLoop` exit (feature-dev + test-only's post-rebuild review), dev-only's run-finish approval, investigate/refactor/bug-fix loop approvals, every tiny sub-task acceptance, and feature-dev's test-only hand-off approval (that run's only impl↔review exit). The failed stamp rides `parkRaw` — one site covering `park` and the tiny freshness parks.
+- **`continuePipeline`** forwards `prev.LabyrinthTask` beside `TaskFile`, plus `prev.LabyrinthProject` (frozen-at-start family, so a continue cannot retarget stamps at another project).
+- **Files beyond the file map** (required for the feature to work end to end): `cmd/wings/worker_run.go` (activity registration — without it every stamp fails "activity not registered"), `cmd/wings/help.go` (run screen synopsis, flags list, `-l` FLAGS entry — the CLI's own doc surface, same spirit as item 8).
+- **`cmd/wings/USAGE.md` does not exist at tree 7994544**; the run-flag table lives in the repo-root `USAGE.md` — item 8 delivered there.
+- Maintainer-owned item (labyrinth release with `started`/`failed`) skipped per the round rules: host-side/cross-project; the shipped code fails those writes open with a task-log note until the release lands.

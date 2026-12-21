@@ -38,6 +38,9 @@ func RefactorWorkflow(ctx workflow.Context, input PipelineInput) (string, error)
 	if err != nil {
 		return "", fmt.Errorf("build refactor prompt: %w", err)
 	}
+	// The opening agent-round dispatch: attach the run's branch and stamp
+	// the labyrinth task started (once per attempt).
+	run.labyrinthOpener()
 	if _, err := run.runAgent(initialPrompt, "refactor", activities.RoleDev, &run.devSession); err != nil {
 		return "", fmt.Errorf("initial agent run: %w", err)
 	}
@@ -62,6 +65,7 @@ func RefactorWorkflow(ctx workflow.Context, input PipelineInput) (string, error)
 		}
 		if result.Passed && verdict.Approved {
 			run.logger.Info("Tests pass and code review approved")
+			run.labyrinthImplemented()
 			if err := run.checkWriteScope(); err != nil {
 				return "", err
 			}

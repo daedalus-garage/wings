@@ -267,14 +267,17 @@ func issueIDGate(issueID string) error {
 // -cli/--cli, overrides the config's jailed agent for this run. Unless
 // detach is set, it then blocks until the pipeline finishes.
 func startPipeline(cfg config.Config, configPath, workflowName, repoPath, issueID, prompt string, detach bool, branchPrefix, agent string) error {
-	return startPipelineFolders(cfg, configPath, workflowName, repoPath, issueID, prompt, "", "", detach, false, false, branchPrefix, agent, nil, "")
+	return startPipelineFolders(cfg, configPath, workflowName, repoPath, issueID, prompt, "", "", "", detach, false, false, branchPrefix, agent, nil, "")
 }
 
 // startPipelineFolders is startPipeline with the run's validated folder
 // grants (resolveFolderGrants), the -f task file those grants partly
 // derive from (Request.TaskFile; it feeds only the brief-origin wording of
 // the repo-root refusal), the -task task-file record the run stamps into
-// its WingsTaskFile visibility attribute (Request.TaskPath), and, when
+// its WingsTaskFile visibility attribute (Request.TaskPath), the
+// -l/--labyrinth task reference the run's workflow stamps its status from
+// (Request.LabyrinthTask; the prompt it resolves was already folded into
+// prompt by the dispatch), and, when
 // set, the workflow id the run is
 // chained behind (-dep/--depends). (Split so startPipeline's existing
 // signature — and the tests pinning it — stays untouched.) The dispatch
@@ -285,7 +288,7 @@ func startPipeline(cfg config.Config, configPath, workflowName, repoPath, issueI
 // run instead of dead-ending on the seam's refusal — and the worker
 // daemon auto-start, in the same order the preflights always ran — repo
 // confirm before anything touches a daemon file.
-func startPipelineFolders(cfg config.Config, configPath, workflowName, repoPath, issueID, prompt, taskFile, taskPath string, detach, skipPreflight, depForce bool, branchPrefix, agent string, folders []string, depends string) error {
+func startPipelineFolders(cfg config.Config, configPath, workflowName, repoPath, issueID, prompt, taskFile, taskPath, labyrinthTask string, detach, skipPreflight, depForce bool, branchPrefix, agent string, folders []string, depends string) error {
 	// The cheap submit gates first, exactly where they always ran: a bad
 	// issue id or wire conflict must not cost a repo prompt or spawn a
 	// worker daemon.
@@ -296,6 +299,7 @@ func startPipelineFolders(cfg config.Config, configPath, workflowName, repoPath,
 		Prompt:        prompt,
 		TaskFile:      taskFile,
 		TaskPath:      taskPath,
+		LabyrinthTask: labyrinthTask,
 		BranchPrefix:  branchPrefix,
 		Agent:         agent,
 		Folders:       folders,
@@ -754,6 +758,14 @@ func continuePipeline(cfg config.Config, workflowID, prompt string, detach bool,
 		// task doc (`continue` inherits the original run's record, per the
 		// -task gate in flags.go).
 		TaskFile: prev.TaskFile,
+		// The continued run inherits the aborted attempt's -l/--labyrinth
+		// task reference beside the -task record above: its opening
+		// dispatch re-stamps the task `started` (idempotent), and the
+		// project override stays frozen at start like the fields around
+		// it, so a continue cannot retarget the stamps at another
+		// labyrinth project.
+		LabyrinthTask:    prev.LabyrinthTask,
+		LabyrinthProject: prev.LabyrinthProject,
 		// The continued run keeps the policy the aborted attempt started
 		// with — its contract, frozen at start.
 		AllowedPaths: prev.AllowedPaths,
