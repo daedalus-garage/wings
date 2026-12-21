@@ -152,6 +152,22 @@ type flagSpec struct {
 	name       string
 	value      bool
 	candidates func(configPath string) []string
+	scope      []string
+}
+
+func workflowCompletionCandidates(_ string) []string {
+	names := make([]string, 0, len(workflowRegistry))
+	for name := range workflowRegistry {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func agentCompletionCandidates(_ string) []string { return config.Agents() }
+
+func workerTypeCompletionCandidates(_ string) []string {
+	return []string{workerTypeDev, workerTypeTest}
 }
 
 // flagTable maps every accepted flag spelling to its spec — the single
@@ -161,26 +177,26 @@ type flagSpec struct {
 var flagTable = map[string]flagSpec{
 	"-c":               {name: "config", value: true},
 	"--config":         {name: "config", value: true},
-	"-w":               {name: "workflow", value: true},
-	"--workflow":       {name: "workflow", value: true},
+	"-w":               {name: "workflow", value: true, candidates: workflowCompletionCandidates, scope: []string{"run", "fly"}},
+	"--workflow":       {name: "workflow", value: true, candidates: workflowCompletionCandidates, scope: []string{"run", "fly"}},
 	"-f":               {name: "file", value: true},
 	"--file":           {name: "file", value: true},
 	"-l":               {name: "labyrinth", value: true},
 	"--labyrinth":      {name: "labyrinth", value: true},
-	"-a":               {name: "append", value: true, candidates: liveWorkflowIDs},
-	"--append":         {name: "append", value: true, candidates: liveWorkflowIDs},
+	"-a":               {name: "append", value: true, candidates: liveWorkflowIDs, scope: []string{"run", "fly"}},
+	"--append":         {name: "append", value: true, candidates: liveWorkflowIDs, scope: []string{"run", "fly"}},
 	"-p":               {name: "prefix", value: true},
 	"--prefix":         {name: "prefix", value: true},
-	"-cli":             {name: "cli", value: true},
-	"--cli":            {name: "cli", value: true},
+	"-cli":             {name: "cli", value: true, candidates: agentCompletionCandidates, scope: []string{"run", "fly"}},
+	"--cli":            {name: "cli", value: true, candidates: agentCompletionCandidates, scope: []string{"run", "fly"}},
 	"-folder":          {name: "folder", value: true},
 	"--folder":         {name: "folder", value: true},
-	"-dep":             {name: "depends", value: true, candidates: liveWorkflowIDs},
-	"--depends":        {name: "depends", value: true, candidates: liveWorkflowIDs},
+	"-dep":             {name: "depends", value: true, candidates: liveWorkflowIDs, scope: []string{"run", "fly"}},
+	"--depends":        {name: "depends", value: true, candidates: liveWorkflowIDs, scope: []string{"run", "fly"}},
 	"-task":            {name: "task", value: true},
 	"--task":           {name: "task", value: true},
-	"-t":               {name: "type", value: true},
-	"--type":           {name: "type", value: true},
+	"-t":               {name: "type", value: true, candidates: workerTypeCompletionCandidates, scope: []string{"worker"}},
+	"--type":           {name: "type", value: true, candidates: workerTypeCompletionCandidates, scope: []string{"worker"}},
 	"-d":               {name: "detach"},
 	"--detach":         {name: "detach"},
 	"--skip-preflight": {name: "skip-preflight"},
