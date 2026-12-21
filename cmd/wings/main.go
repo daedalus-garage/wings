@@ -42,6 +42,15 @@ func main() {
 		}
 		return
 	}
+	// Silent self-heal: place the zsh completion file if it is missing —
+	// the package-manager role `go install` lacks, so nothing post-install
+	// is ever required. Human invocations only (the probe above already
+	// returned; daemons and redirected output skip the terminal check). A
+	// first-time placement clears the compinit caches, which otherwise stay
+	// rescan-blind to new completion files.
+	if stdoutIsTerminal() && ensureCompletion() {
+		clearCompletionDumps()
+	}
 	configPath, args, err := parseFlags(os.Args[1:])
 	if err != nil {
 		usageFail("%v", err)
@@ -400,12 +409,19 @@ func main() {
 		}
 		runTaskLog(args[1], configPath.status)
 	case "completion":
-		// wings completion bash|zsh — print the tab-completion installer
-		// script for the named shell, for eval-ing into a shell rc: the
-		// script calls the __complete probe, so it self-updates with the
-		// binary and wings writes no files of its own.
+		// wings completion install — write the tab completion onto the
+		// shell's fpath (zsh): one file compinit autoloads, nothing in an
+		// rc, self-updating like the eval script. bash|zsh still print the
+		// eval script for inspection; the candidate logic is the binary
+		// either way.
+		if len(args) == 2 && args[1] == "install" {
+			if err := installCompletion(); err != nil {
+				fail("completion install", err)
+			}
+			return
+		}
 		if len(args) != 2 || (args[1] != "bash" && args[1] != "zsh") {
-			usageFail("completion takes bash or zsh")
+			usageFail("completion takes bash, zsh, or install")
 		}
 		fmt.Print(completionScript(args[1]))
 	case "metrics", "dash", "tower":
