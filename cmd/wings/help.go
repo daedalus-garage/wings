@@ -1,34 +1,38 @@
 package main
 
 // usage is the root help screen, printed for -h/--help/help and on any
-// argument error.
+// argument error. The themed verb aliases are the listed spellings (the
+// Q1 ruling): each command row is keyed to its alias — fly, witness, mend,
+// threads, vigil, melt, tower, steer — while the originals keep
+// dispatching, keep completing, and keep their own unchanged --help
+// screens behind their own spellings.
 var usage = `Wings — A local, sandboxed AI developer agent control plane.
 
 USAGE
   wings [global-flags] <command> [subcommand|arguments] [flags]
 
 WORKFLOW COMMANDS
-  run         Start an implementation pipeline for an issue
+  fly         Start an implementation pipeline for an issue
               flags: -w -d -p -cli -folder -dep -task -f -l -a --skip-preflight
-  continue    Resume a closed, failed, or parked session
+  mend        Resume a closed, failed, or parked session
               flags: -d -cli
-  guide       Send operator instructions to a running pipeline
+  steer       Send operator instructions to a running pipeline
               flags: none
-  attach      Reconnect to an in-flight or completed pipeline
+  witness     Reconnect to an in-flight or completed pipeline
               flags: none
-  list        Display past and current sessions on the task queue
+  threads     Display past and current sessions on the task queue
               flags: none
-  status      At-a-glance activity: active runs (queued count broken out) and live workers, or idle
+  vigil       At-a-glance activity: active runs (queued count broken out) and live workers, or idle
               flags: -v
   log         Show a session's captured task log (~/.local/state/wings/<workflow-id>.log)
               flags: --status -cot -cot-n
-  wipe        Erase a session's disk work entirely (worktree, branches, logs)
+  melt        Erase a session's disk work entirely (worktree, branches, logs)
               flags: --yes
 
 WORKER COMMANDS
   worker      Manage the Temporal worker daemon (start, stop, status, restart, foreground, wakeup, report)
               flags: -c -t --all -f per sub-action; "worker <action> --help" is exhaustive
-  dash        Manage the host metrics daemon — the usage relay, ledger, and dashboard
+  tower       Manage the host metrics daemon — the usage relay, ledger, and dashboard
               (start, stop, restart, status, list, foreground)
 
 UTILITY COMMANDS
@@ -60,13 +64,16 @@ and "wings worker <action> --help" for a worker sub-action's flag rules.
 `
 
 // dashHelp is the dash subcommand's detailed screen — the host metrics
-// daemon's management surface. The pre-dash "metrics" spelling maps to the
-// same text: it still dispatches and prints help identically as a hidden
-// compatibility alias, but is never offered by completion or the root
-// usage screen.
+// daemon's management surface. The pre-dash "metrics" spelling maps to
+// this text: it still dispatches and prints help identically as a hidden
+// compatibility alias, never offered by completion or the root usage
+// screen. The themed "tower" spelling is the listed alias (the Q1
+// ruling) — offered by both surfaces, answering --help with its own
+// pointer screen (commandHelp).
 var dashHelp = `wings dash — manage the host metrics daemon: the usage relay, the
 ledger, and the dashboard listener. The pre-dash "metrics" spelling
-remains accepted as a hidden compatibility alias.
+remains accepted as a hidden compatibility alias, and the themed
+"tower" spelling is its listed alias.
 
 USAGE
   wings [-c config.yaml] dash [start|stop|restart|status|list|foreground]
@@ -1095,6 +1102,69 @@ answers nothing (which serves -f/--file values and paths). The candidate
 logic lives in the binary the script calls, so an installed script
 self-updates with it: a command or flag added to wings is completed
 without reinstalling anything.
+`,
+	// The eight themed verb aliases (Q1 ruling, 2026-12-20): each is its
+	// own completion-offered key whose screen is a short pointer to its
+	// original's full reference — the pair's USAGE block copied verbatim.
+	// The originals keep their own keys and screens untouched, and the
+	// metrics key stays the one suppressed spelling (commandCandidates).
+	"fly": `wings fly — alias of wings run.
+
+USAGE
+  wings [-c config.yaml] [-w workflow] run [-d] [-p prefix] [-cli agent] [-dep workflow-id] [-task path] [-l task-ref] [--skip-preflight] <repo-path> <issue-id> "<prompt>"
+  wings [-c config.yaml] run -a <workflow-id> ["<prompt>"]   (append mode)
+
+Use "wings run --help" for the full reference.
+`,
+	"witness": `wings witness — alias of wings attach.
+
+USAGE
+  wings [-c config.yaml] attach <workflow-id>
+
+Use "wings attach --help" for the full reference.
+`,
+	"mend": `wings mend — alias of wings continue.
+
+USAGE
+  wings [-c config.yaml] continue <workflow-id> "<prompt>"
+
+Use "wings continue --help" for the full reference.
+`,
+	"threads": `wings threads — alias of wings list.
+
+USAGE
+  wings [-c config.yaml] list [max]
+
+Use "wings list --help" for the full reference.
+`,
+	"vigil": `wings vigil — alias of wings status.
+
+USAGE
+  wings [-c config.yaml] status [-v|--verbose]
+
+Use "wings status --help" for the full reference.
+`,
+	"melt": `wings melt — alias of wings wipe.
+
+USAGE
+  wings [-c config.yaml] wipe <workflow-id> [--yes]
+
+Use "wings wipe --help" for the full reference.
+`,
+	"tower": `wings tower — alias of wings dash.
+
+USAGE
+  wings [-c config.yaml] dash [start|stop|restart|status|list|foreground]
+  wings [-c config.yaml] dash start|restart [--no-auth|--reset-pw]
+
+Use "wings dash --help" for the full reference.
+`,
+	"steer": `wings steer — alias of wings guide.
+
+USAGE
+  wings [-c config.yaml] guide <workflow-id> "<message>"
+
+Use "wings guide --help" for the full reference.
 `,
 }
 
