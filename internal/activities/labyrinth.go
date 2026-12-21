@@ -1,8 +1,8 @@
 package activities
 
 import (
+	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -58,17 +58,14 @@ func LabyrinthStatusActivity(ctx context.Context, in LabyrinthStatusInput) error
 // nothing is parsed from stdout (both commands print nothing on
 // success).
 func labyrinthStatusCmd(ctx context.Context, cmd, ref, value, project string) error {
-	out, err := exec.CommandContext(ctx, "labyrinth", cmd, ref, value, "-p", project).CombinedOutput()
+	var stderr bytes.Buffer
+	command := exec.CommandContext(ctx, "labyrinth", cmd, ref, value, "-p", project)
+	command.Stderr = &stderr
+	err := command.Run()
 	if err == nil {
 		return nil
 	}
-	msg := strings.TrimSpace(string(out))
-	var ee *exec.ExitError
-	if errors.As(err, &ee) && len(ee.Stderr) > 0 {
-		if s := strings.TrimSpace(string(ee.Stderr)); s != "" {
-			msg = s
-		}
-	}
+	msg := strings.TrimSpace(stderr.String())
 	if msg == "" {
 		return fmt.Errorf("labyrinth %s %s: %v", cmd, ref, err)
 	}
