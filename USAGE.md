@@ -9,7 +9,7 @@ the help text are kept in agreement.
 
 | Command | Arguments | Flags | Purpose |
 |---|---|---|---|
-| `run` | `<repo-path> <issue-id> "<prompt>"` | `-w -d -p -cli -folder -dep -f -a` | Start an implementation pipeline for an issue |
+| `run` | `<repo-path> <issue-id> "<prompt>"` | `-w -d -p -cli -folder -dep -f -l -a` | Start an implementation pipeline for an issue |
 | `run -a <workflow-id>` | `<workflow-id> ["<prompt>"]` | `-f` | Append a prompt to an already-running pipeline (same as `guide`) |
 | `continue` | `<workflow-id> "<prompt>"` | `-d` | Resume a closed, failed, or parked session |
 | `guide` | `<workflow-id> "<message>"` | — | Send operator instructions to a running pipeline |
@@ -55,6 +55,7 @@ Flag reference:
 | `-dep, --depends <workflow-id>` | fresh `run` | Chain the run behind another; it starts from the dependency's preserved branch once that finishes approved. When the dependency stops without approval, the `dependency` config decides: refuse (the default, parked included) or release onto `dependency.fallback_branch` when the stopped state is skip-listed |
 | `-dep-force, --dep-force` | fresh `run` (with `-dep`) | Release this one chain past a dependency that already stopped without approval — parked, failed, timed out, canceled, terminated — whatever the config's skip flags say. A vanished dependency id still refuses, and the flag is rejected without `-dep/--depends` |
 | `-f, --file <path>` | `run` (fresh and `-a`) | Read the task description from a file (glob-expandable); replaces the `"<prompt>"` argument |
+| `-l, --labyrinth <task-ref>` | fresh `run` | Feed a labyrinth-managed task as the run's task description: `labyrinth show <task-ref> --json` is resolved once at submit and the task's title, brief, and full description compose into the prompt exactly like `-f` content — later labyrinth edits or pruning never touch the running pipeline. Requires `labyrinth.enabled: true` in the config (`labyrinth.project` names the `-p` project, else the repo root's basename). The run's workflow stamps the task worker-side as it progresses — `started` at the opening round, `implemented` at the implementation review's approval, `failed` on a park; `merged` stays the landing's state, and every status write fails open (a task-log note, never a failed run). Mutually exclusive with `-f` and the `"<prompt>"` argument; no folder is auto-granted (`--folder` works independently) |
 | `-a, --append <id>` | `run` | Append mode: fold the prompt into an already-running pipeline's next fix round |
 | `--status` | `log` | Print a maintainer-facing status brief instead of the raw log |
 | `-cot` | `log` | Print the run's chain-of-thought logs from Temporal history |

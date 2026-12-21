@@ -1238,3 +1238,56 @@ func TestWarnFolderOverlap(t *testing.T) {
 		warnFolderOverlap(mustClient(t, cfg), cfg, []string{"docs"}, nil)
 	})
 }
+
+// TestStartDispatchLabyrinth pins the -l/--labyrinth carry across the
+// seam: the request's task ref rides the workflow input verbatim — it is
+// the run's per-run write gate, so a dropped field would silently turn a
+// stamped run into an unstamped one — and the config's labyrinth.project
+// override is resolved into the input at start, the way every frozen-at-
+// start policy is. An unset ref leaves both fields empty: the dashboard's
+// form submit and every run without the flag dispatch no write gate at all.
+func TestStartDispatchLabyrinth(t *testing.T) {
+	t.Run("the ref and the project override ride the input verbatim", func(t *testing.T) {
+		repo := gitRepo(t, "main")
+		fake := &fakeFrontend{}
+		cfg := startFakeConfig(t, fake, "labyrinth:\n  enabled: true\n  project: proj-x\n")
+
+		req := Request{
+			WorkflowName:  "feature-dev",
+			RepoPath:      repo,
+			IssueID:       "iss1",
+			Prompt:        "do it",
+			LabyrinthTask: "task-9",
+		}
+		if _, err := Start(cfg, req); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		in := dispatchInput(t, fake.starts[0])
+		if in.LabyrinthTask != "task-9" {
+			t.Errorf("input LabyrinthTask = %q, want the -l ref verbatim — the ref is the run's write gate", in.LabyrinthTask)
+		}
+		if in.LabyrinthProject != "proj-x" {
+			t.Errorf("input LabyrinthProject = %q, want the config override frozen at start", in.LabyrinthProject)
+		}
+	})
+
+	t.Run("an unset ref leaves the input's labyrinth fields empty", func(t *testing.T) {
+		repo := gitRepo(t, "main")
+		fake := &fakeFrontend{}
+		cfg := startFake(t, fake)
+
+		req := Request{
+			WorkflowName: "feature-dev",
+			RepoPath:     repo,
+			IssueID:      "iss1",
+			Prompt:       "do it",
+		}
+		if _, err := Start(cfg, req); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		in := dispatchInput(t, fake.starts[0])
+		if in.LabyrinthTask != "" || in.LabyrinthProject != "" {
+			t.Errorf("input labyrinth fields = (%q, %q), want both empty — no ref stamps nothing", in.LabyrinthTask, in.LabyrinthProject)
+		}
+	})
+}

@@ -3,6 +3,7 @@ package workflows
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -137,6 +138,17 @@ type pipelineRun struct {
 	// version marker; the unchanged-diff probe dispatches an activity
 	// command and must stay off pre-marker replays (see vis).
 	swiftProbe bool
+
+	// labyrinth records whether this execution may stamp the run's
+	// labyrinth task status: the input carries a -l/--labyrinth task ref
+	// and the history recorded the labyrinthStatusChangeID marker. The
+	// ref is the per-run write gate (no extra flag rides the input);
+	// empty — every run without the flag, or a pre-field input — stamps
+	// nothing. Memoized at startRun beside the other markers, ref-check
+	// first so the GetVersion command is only ever issued by histories
+	// whose input carries a ref (deterministic per execution: the input
+	// is recorded history).
+	labyrinth bool
 
 	// reviewerSelfTest arms the test-review round's scoped suite self-run
 	// (runSelfTest, executed inside RunJailedReviewerActivity and rendered
@@ -517,6 +529,9 @@ func startRun(ctx workflow.Context, input PipelineInput) (*pipelineRun, func(), 
 	r.relayPoolProbe = workflow.GetVersion(ctx, relayPoolLivenessChangeID, workflow.DefaultVersion, 1) == 1
 	r.suiteGate = suiteFreshnessEnabled(ctx)
 	r.swiftProbe = swiftReviewProbeEnabled(ctx)
+	// The labyrinth status stamps (spec 004): ref presence is the write
+	// gate; the version marker keeps pre-marker replays byte-identical.
+	r.labyrinth = input.LabyrinthTask != "" && labyrinthStatusEnabled(ctx)
 	// The suite-freshness wedge fix (digest-gated approval stamp,
 	// post-suite digest baseline, re-entry cap, approval watchdog), memoized
 	// at the choke point like the markers above: a pre-fix recorded history
@@ -647,7 +662,73 @@ func (r *pipelineRun) park(reason string) error {
 // execution, and a record whose "did not execute" line could be followed
 // by a fresh attempt's "green".
 func (r *pipelineRun) parkRaw(reason string) error {
+	// The labyrinth failed stamp rides the park site: any run that stops
+	// without completing its implementation stamps failed, including one
+	// that parks before any agent round dispatched (filed → failed is
+	// legal in labyrinth's any-transition machine). Fail-open: the write
+	// sites absorb their own errors (task-log note), never control flow.
+	r.labyrinthStamp("failed", "")
 	return fmt.Errorf("%w: %s", ErrAwaitingMaintainer, reason)
+}
+
+// labyrinthStatusChangeID gates the labyrinth task-status stamps behind
+// workflow.GetVersion, for the same replay reason as every marker here:
+// the stamps schedule an activity command a pre-marker history does not
+// hold, so replaying one must keep them off. Evaluated once per
+// execution, at startRun beside the other markers — and only when the
+// input carries a -l/--labyrinth ref, so histories without one never
+// issue the marker command at all (deterministic: the input is recorded
+// history).
+const labyrinthStatusChangeID = "labyrinth-status-stamps"
+
+func labyrinthStatusEnabled(ctx workflow.Context) bool {
+	return workflow.GetVersion(ctx, labyrinthStatusChangeID, workflow.DefaultVersion, 1) == 1
+}
+
+// labyrinthStamp dispatches one labyrinth status write for a run carrying
+// -l/--labyrinth: `labyrinth state <ref> <state> -p <project>`, preceded
+// by the branch attach when branch is set. Project is the input's
+// LabyrinthProject override, else the repo-root basename (labyrinth's own
+// project convention). Fail-open is the contract: any failure — the
+// binary missing, the task unknown, a state the installed labyrinth does
+// not know yet — was appended to the task log by the activity and is
+// logged here; control flow never notices.
+func (r *pipelineRun) labyrinthStamp(state, branch string) {
+	if !r.labyrinth {
+		return
+	}
+	project := r.input.LabyrinthProject
+	if project == "" {
+		project = filepath.Base(r.input.RepoPath)
+	}
+	in := activities.LabyrinthStatusInput{
+		TaskRef: r.input.LabyrinthTask,
+		Project: project,
+		Branch:  branch,
+		State:   state,
+	}
+	if err := workflow.ExecuteActivity(r.ctx, activities.LabyrinthStatusActivity, in).Get(r.ctx, nil); err != nil {
+		r.logger.Warn("labyrinth status write failed; the run continues (fail-open)",
+			"Task", in.TaskRef, "State", state, "Error", err)
+	}
+}
+
+// labyrinthOpener stamps the flow's opening agent-round dispatch: the
+// run's branch is attached to the task, then the task moves to started.
+// Called at each flow's opening dispatch — structurally once per attempt;
+// review and fix re-dispatches never re-enter it. A continued run's
+// opening dispatch re-stamps started (idempotent — any transition is
+// legal and repeats are no-ops in labyrinth).
+func (r *pipelineRun) labyrinthOpener() {
+	r.labyrinthStamp("started", r.branchName)
+}
+
+// labyrinthImplemented stamps the implementation-loop exit — the
+// code-review APPROVED that ends a flow's impl↔review loop (dev-only's
+// run-finish exit included). A test-phase rebuild that re-enters and
+// re-exits the loop re-stamps the same value: idempotent, no guard state.
+func (r *pipelineRun) labyrinthImplemented() {
+	r.labyrinthStamp("implemented", "")
 }
 
 // suiteStale reports whether the run's last suite execution predates its

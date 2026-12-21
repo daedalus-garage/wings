@@ -38,6 +38,9 @@ func BugFixWorkflow(ctx workflow.Context, input PipelineInput) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("build bug-fix prompt: %w", err)
 	}
+	// The opening agent-round dispatch: attach the run's branch and stamp
+	// the labyrinth task started (once per attempt).
+	run.labyrinthOpener()
 	if _, err := run.runAgent(initialPrompt, "bug-fix", activities.RoleDev, &run.devSession); err != nil {
 		return "", fmt.Errorf("initial agent run: %w", err)
 	}
@@ -81,6 +84,7 @@ func BugFixWorkflow(ctx workflow.Context, input PipelineInput) (string, error) {
 			}
 			if result.Passed && verdict.Approved {
 				run.logger.Info("Tests pass and code review approved")
+				run.labyrinthImplemented()
 				return run.finalize()
 			}
 		}

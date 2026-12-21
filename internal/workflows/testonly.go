@@ -53,6 +53,10 @@ func TestOnlyWorkflow(ctx workflow.Context, input PipelineInput) (string, error)
 	if err != nil {
 		return "", fmt.Errorf("build tests prompt: %w", err)
 	}
+	// The opening agent-round dispatch: attach the run's branch and stamp
+	// the labyrinth task started (once per attempt). The flow's
+	// implementation-loop exit rides the shared codeReviewLoop approval.
+	run.labyrinthOpener()
 	testerReply, err := run.runAgent(initialPrompt, "tests", activities.RoleTest, &run.testSession, run.runAgentSelfTest())
 	if err != nil {
 		return "", fmt.Errorf("initial agent run: %w", err)

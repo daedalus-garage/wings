@@ -137,6 +137,10 @@ func TinyWorkflow(ctx workflow.Context, input PipelineInput) (string, error) {
 	// contract without a -cli override, and every other CLI drops the
 	// flag instead of failing on it.
 	run.input.ExtraArgs = []string{"--skip-tool-check"}
+	// The opening agent-round dispatch (the planner opens the flow):
+	// attach the run's branch and stamp the labyrinth task started (once
+	// per attempt).
+	run.labyrinthOpener()
 	var salvaged string
 	run.noDeliverySalvage = &salvaged
 	planReply, err := run.runAgent(planPrompt, "tiny-plan", activities.RolePlanner, &run.plannerSession)
@@ -510,6 +514,10 @@ func (r *pipelineRun) tinyStep(st template.TinySubtask, index, total int, comman
 				r.tinyScopeAccepted = append(r.tinyScopeAccepted, st.TargetFiles...)
 			}
 			r.logger.Info("Tiny subtask accepted", "ID", st.ID, "Index", index, "Of", total)
+			// The sub-task's impl↔review loop exit: the run's labyrinth
+			// task moves to implemented here (and again at every later
+			// sub-task's exit — idempotent, no guard state).
+			r.labyrinthImplemented()
 			return nil
 		}
 		logs, comments := "", ""

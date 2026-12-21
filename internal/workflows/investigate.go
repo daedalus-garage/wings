@@ -37,6 +37,9 @@ func InvestigateWorkflow(ctx workflow.Context, input PipelineInput) (string, err
 	if err != nil {
 		return "", fmt.Errorf("build investigate prompt: %w", err)
 	}
+	// The opening agent-round dispatch: attach the run's branch and stamp
+	// the labyrinth task started (once per attempt).
+	run.labyrinthOpener()
 	if _, err := run.runAgent(initialPrompt, "investigate", activities.RoleDev, &run.devSession); err != nil {
 		return "", fmt.Errorf("initial agent run: %w", err)
 	}
@@ -53,6 +56,7 @@ func InvestigateWorkflow(ctx workflow.Context, input PipelineInput) (string, err
 		}
 		if verdict.Approved {
 			run.logger.Info("Docs review approved")
+			run.labyrinthImplemented()
 			break
 		}
 		run.logger.Info("Docs review requested changes")

@@ -7,8 +7,11 @@
 package main
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -303,9 +306,18 @@ func main() {
 				fail("run", err)
 			}
 		} else {
-			prompt, err := runPrompt(configPath.taskFile, args[1:])
+			prompt, err := runPrompt(configPath.taskFile, configPath.labyrinthRef, args[1:])
 			if err != nil {
 				usageFail("%v", err)
+			}
+			if configPath.labyrinthRef != "" {
+				if !cfg.Labyrinth.Enabled {
+					usageFail("-l/--labyrinth requires labyrinth.enabled: true in the config")
+				}
+				prompt, err = resolveLabyrinthTask(configPath.labyrinthRef, cfg, args[1])
+				if err != nil {
+					usageFail("%v", err)
+				}
 			}
 			folders, err := resolveFolderGrants(configPath.folders, configPath.taskFile)
 			if err != nil {
@@ -328,7 +340,7 @@ func main() {
 					exitf("%v", err)
 				}
 			}
-			err = startPipelineFolders(cfg, configPath.configPath, workflowName, args[1], args[2], prompt, configPath.taskFile, configPath.taskPath, configPath.detach,
+			err = startPipelineFolders(cfg, configPath.configPath, workflowName, args[1], args[2], prompt, configPath.taskFile, configPath.taskPath, configPath.labyrinthRef, configPath.detach,
 				configPath.skipPreflight, configPath.depForce, resolveBranchPrefix(configPath.branchPrefix, cfg.BranchPrefix), configPath.agentCLI, folders, configPath.depends)
 			if err != nil {
 				fail("run", err)
@@ -483,6 +495,57 @@ func main() {
 	default:
 		usageFail("unknown subcommand %q", args[0])
 	}
+}
+
+// labyrinthTask is the machine face of `labyrinth show <ref> --json`:
+// one indented JSON task object, parsed as a whole document. Only the
+// fields the prompt composition consumes are named.
+type labyrinthTask struct {
+	Title    string `json:"title"`
+	Brief    string `json:"brief"`
+	FullDesc string `json:"full_desc"`
+}
+
+// resolveLabyrinthTask resolves a `-l/--labyrinth <task-ref>` reference
+// into the run's prompt text: it execs `labyrinth show <ref> --json
+// -p <project>` — the project being the config's labyrinth.project
+// override, else the repo root's basename (labyrinth's own project
+// convention) — and composes the task's title, brief, and full
+// description into the prompt. Resolution happens once, at submit: the
+// prompt is a snapshot, so later labyrinth edits or retention pruning
+// never touch the running pipeline. The error face mirrors the -f seam
+// ("read task file: …"): every failure reads "read labyrinth task: …".
+func resolveLabyrinthTask(ref string, cfg config.Config, repoPath string) (string, error) {
+	project := cfg.Labyrinth.Project
+	if project == "" {
+		abs, err := filepath.Abs(repoPath)
+		if err != nil {
+			return "", fmt.Errorf("read labyrinth task: resolve repo path: %w", err)
+		}
+		project = filepath.Base(abs)
+	}
+	out, err := exec.Command("labyrinth", "show", ref, "--json", "-p", project).Output()
+	if err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) && len(ee.Stderr) > 0 {
+			return "", fmt.Errorf("read labyrinth task: %s", strings.TrimSpace(string(ee.Stderr)))
+		}
+		return "", fmt.Errorf("read labyrinth task: %v", err)
+	}
+	var task labyrinthTask
+	if err := json.Unmarshal(out, &task); err != nil {
+		return "", fmt.Errorf("read labyrinth task: parse %s: %w", ref, err)
+	}
+	var parts []string
+	for _, s := range []string{task.Title, task.Brief, task.FullDesc} {
+		if t := strings.TrimSpace(s); t != "" {
+			parts = append(parts, t)
+		}
+	}
+	if len(parts) == 0 {
+		return "", fmt.Errorf("read labyrinth task: %s: the task carries no title, brief, or full description", ref)
+	}
+	return strings.Join(parts, "\n\n"), nil
 }
 
 // writeProfiledExample regenerates ./config-example.yaml as the base
