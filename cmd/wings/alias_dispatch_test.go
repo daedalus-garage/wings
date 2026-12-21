@@ -291,11 +291,13 @@ func TestAliasCompletionProbe(t *testing.T) {
 }
 
 // TestAliasHelpSurfaces pins the help posture under the Q1 ruling: the
-// root usage screen lists the eight themed aliases and none of the eight
-// original command words (rows and invocation examples alike), every
-// alias carries its own --help screen — a pointer to its original's
-// full reference — and the originals' screens stay untouched behind
-// their own spellings. The dash screen's compatibility sentence covers
+// root usage screen's command rows are keyed to the eight themed aliases
+// and none of the eight original command words appears as a row — but
+// unlisted is not scrubbed: the originals stay in the screen's prose (the
+// EXAMPLES keep their canonical invocations) and every original keeps
+// dispatching with its own unchanged --help screen behind its own
+// spelling. Each alias answers --help with a pointer to its original's
+// full reference, and the dash screen's compatibility sentence covers
 // tower alongside metrics.
 func TestAliasHelpSurfaces(t *testing.T) {
 	t.Run("the root usage screen lists the aliases, not the originals", func(t *testing.T) {
@@ -307,9 +309,13 @@ func TestAliasHelpSurfaces(t *testing.T) {
 			if regexp.MustCompile(`(?m)^  ` + regexp.QuoteMeta(original) + `\b`).MatchString(usage) {
 				t.Errorf("the root usage screen still lists the original command %q — the aliases are the listed spellings", original)
 			}
-			if regexp.MustCompile(`wings ` + regexp.QuoteMeta(original) + `\b`).MatchString(usage) {
-				t.Errorf("the root usage screen still invokes wings %q — examples and prose carry the alias spellings", original)
-			}
+		}
+		// Unlisted is not removed: the Q1 ruling keeps the originals'
+		// --help screens and prose untouched — only the root screen's
+		// rows move to the alias spellings. The screen's EXAMPLES still
+		// invoke the canonical words.
+		if !strings.Contains(usage, "wings run ./my-repo") {
+			t.Error("the root usage screen scrubbed the canonical example — originals are unlisted as rows, not removed from the screen's prose")
 		}
 	})
 
