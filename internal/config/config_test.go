@@ -80,6 +80,74 @@ func TestLoadDefaults(t *testing.T) {
 	}
 }
 
+// TestLoadLabyrinth pins the labyrinth integration's config surface: the
+// section absent loads the armed-off defaults (`run -l` refused, the
+// project override empty), the section's two keys load verbatim, a typo'd
+// key fails the strict decode like every other section's, and a set
+// section renders and round-trips byte for byte.
+func TestLoadLabyrinth(t *testing.T) {
+	t.Run("the section absent is armed off", func(t *testing.T) {
+		cfg, err := Load(writeConfig(t, ""))
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if cfg.Labyrinth != (LabyrinthConfig{}) {
+			t.Errorf("Labyrinth = %+v, want the zero value (enabled false, project empty)", cfg.Labyrinth)
+		}
+	})
+
+	t.Run("enabled and project load verbatim", func(t *testing.T) {
+		cfg, err := Load(writeConfig(t, "labyrinth:\n  enabled: true\n  project: proj-x\n"))
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if !cfg.Labyrinth.Enabled || cfg.Labyrinth.Project != "proj-x" {
+			t.Errorf("Labyrinth = %+v, want enabled true with the project override carried", cfg.Labyrinth)
+		}
+	})
+
+	t.Run("a typo'd key fails the strict decode", func(t *testing.T) {
+		_, err := Load(writeConfig(t, "labyrinth:\n  enabeled: true\n"))
+		if err == nil || !strings.Contains(err.Error(), "field enabeled not found") {
+			t.Errorf("Load(typo'd labyrinth key) err = %v, want the field-not-found rejection", err)
+		}
+	})
+
+	t.Run("the render round-trips the section byte for byte", func(t *testing.T) {
+		raw, err := LoadRaw(writeConfig(t, "labyrinth:\n  enabled: true\n  project: proj-x\n"))
+		if err != nil {
+			t.Fatalf("LoadRaw: %v", err)
+		}
+		out, err := raw.RenderYAML()
+		if err != nil {
+			t.Fatalf("RenderYAML: %v", err)
+		}
+		for _, want := range []string{"labyrinth:", "enabled: true", "project: proj-x"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("RenderYAML output is missing %q:\n%s", want, out)
+			}
+		}
+		back, err := LoadRaw(writeConfig(t, out))
+		if err != nil {
+			t.Fatalf("parse RenderYAML output: %v\n%s", err, out)
+		}
+		roundTrip, err := back.RenderYAML()
+		if err != nil {
+			t.Fatalf("RenderYAML round-trip: %v", err)
+		}
+		if roundTrip != out {
+			t.Errorf("RenderYAML round-trip =\n%s\nwant\n%s", roundTrip, out)
+		}
+		reloaded, err := Load(writeConfig(t, out))
+		if err != nil {
+			t.Fatalf("Load(render output): %v\n%s", err, out)
+		}
+		if !reloaded.Labyrinth.Enabled || reloaded.Labyrinth.Project != "proj-x" {
+			t.Errorf("Labyrinth(render output) = %+v, want the section through the round-trip", reloaded.Labyrinth)
+		}
+	})
+}
+
 // TestLoadAgent pins the accepted agent values: every shipped agent loads,
 // anything else is rejected with the available choices named.
 func TestLoadAgent(t *testing.T) {
@@ -1835,6 +1903,12 @@ func TestExampleYAML(t *testing.T) {
 	// nothing).
 	if cfg.AIMemory != (AIMemoryConfig{}) {
 		t.Errorf("ExampleYAML ai_memory section = %+v, want the armed-off defaults", cfg.AIMemory)
+	}
+	// The labyrinth integration ships armed off too: the section present
+	// (documented), the gate closed (run -l refused), the project override
+	// empty (the repo-root basename derives at the call site).
+	if cfg.Labyrinth != (LabyrinthConfig{}) {
+		t.Errorf("ExampleYAML labyrinth section = %+v, want the armed-off defaults", cfg.Labyrinth)
 	}
 	if dir, err := cfg.AIMemoryStateDir(); err != nil || dir != "" {
 		t.Errorf("ExampleYAML ai_memory resolves (%q, %v), want (\"\", nil) — the example's off shape exports nothing", dir, err)
@@ -4264,7 +4338,13 @@ func TestRenderYAMLDefaultedPointerKeys(t *testing.T) {
 		if !strings.Contains(out, "dependency:") {
 			t.Fatalf("RenderYAML output dropped the dependency section:\n%s", out)
 		}
+		// Scope the scan to the dependency block: the render continues
+		// below it (labyrinth's own enabled is a value-typed sibling, not
+		// the defaulted dependency.enabled this contract pins).
 		dep := out[strings.Index(out, "dependency:"):]
+		if idx := strings.Index(dep, "\nlabyrinth:"); idx >= 0 {
+			dep = dep[:idx]
+		}
 		for _, key := range []string{"enabled", "skip_parked"} {
 			if strings.Contains(dep, key) {
 				t.Errorf("RenderYAML output prints the unset dependency.%s:\n%s", key, out)

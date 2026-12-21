@@ -98,6 +98,21 @@ type PipelineInput struct {
 	// Pure metadata for visibility: nothing here reads the file, and the
 	// -f brief keeps its own folder-grant path (Request.TaskFile).
 	TaskFile string
+	// LabyrinthTask is the -l/--labyrinth task reference the run was
+	// submitted with, verbatim. Its presence is the per-run write gate
+	// for the workflow's labyrinth status stamps (started at the opening
+	// agent-round dispatch, implemented at the implementation-loop exit,
+	// failed at the park site) — empty (unset, the dashboard's form, or a
+	// run whose input predates the field) stamps nothing, and no extra
+	// flag rides beside it. The prompt itself was resolved from the task
+	// at submit and rides in Prompt; nothing here re-reads labyrinth.
+	LabyrinthTask string
+	// LabyrinthProject is the labyrinth.project config override resolved
+	// at start; the status write sites pass it as every call's -p. Empty
+	// (no override, or a run whose input predates the field) makes them
+	// derive the repo-root basename from RepoPath — labyrinth's own
+	// project convention.
+	LabyrinthProject string
 	// TestTimeout bounds one execution of the native test suite (config
 	// tests_timeout). Zero — a run whose input predates the field, replayed
 	// by a newer worker — falls back to config.DefaultTestsTimeout.
@@ -817,6 +832,10 @@ func (r *pipelineRun) codeReviewLoop(touchesJail bool) error {
 			}
 		}
 	}
+	// The implementation-loop exit: every reviewer of the impl↔review
+	// chain approved. A test-phase rebuild that re-enters this loop
+	// re-stamps the same value — idempotent, no guard state.
+	r.labyrinthImplemented()
 	return nil
 }
 
@@ -932,6 +951,10 @@ func FeatureDevWorkflow(ctx workflow.Context, input PipelineInput) (string, erro
 	if err != nil {
 		return "", fmt.Errorf("build implement prompt: %w", err)
 	}
+	// The opening agent-round dispatch: attach the run's branch and stamp
+	// the labyrinth task started (once per attempt — review and fix
+	// re-dispatches never re-enter this site).
+	run.labyrinthOpener()
 	implReply, err := run.runAgent(initialPrompt, "implement", activities.RoleDev, &run.devSession)
 	if err != nil {
 		return "", fmt.Errorf("initial agent run: %w", err)
@@ -961,6 +984,11 @@ func FeatureDevWorkflow(ctx workflow.Context, input PipelineInput) (string, erro
 		handoff = verdict.Approved
 		if handoff {
 			run.logger.Info("Test-only hand-off confirmed; advancing to the test phase")
+			// The hand-off approval is this run's impl↔review exit — the
+			// code review confirmed there is nothing to implement — so the
+			// labyrinth task moves to implemented here too (idempotent with
+			// any later post-rebuild loop exit).
+			run.labyrinthImplemented()
 		} else {
 			// A rejected hand-off is a review verdict like any other: the
 			// reviewer's findings say exactly what implementation change is

@@ -43,6 +43,9 @@ func DevOnlyWorkflow(ctx workflow.Context, input PipelineInput) (string, error) 
 	if err != nil {
 		return "", fmt.Errorf("build implement prompt: %w", err)
 	}
+	// The opening agent-round dispatch: attach the run's branch and stamp
+	// the labyrinth task started (once per attempt).
+	run.labyrinthOpener()
 	if _, err := run.runAgent(initialPrompt, "implement", activities.RoleDev, &run.devSession); err != nil {
 		return "", fmt.Errorf("initial agent run: %w", err)
 	}
@@ -59,6 +62,8 @@ func DevOnlyWorkflow(ctx workflow.Context, input PipelineInput) (string, error) 
 		}
 		if verdict.Approved {
 			run.logger.Info("Code review approved")
+			// Dev-only's implementation-loop exit is the run's finish.
+			run.labyrinthImplemented()
 			return run.finalize()
 		}
 		run.logger.Info("Code review requested changes")

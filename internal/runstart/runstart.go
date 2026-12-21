@@ -97,12 +97,22 @@ type Request struct {
 	// distinct from TaskFile (the -f brief, whose folder-grant semantics
 	// must not reach a record-only path). The dashboard has no task-record
 	// input and leaves it empty.
-	TaskPath     string
-	BranchPrefix string
-	Agent        string
-	Folders      []string
-	Depends      string
-	Warn         io.Writer
+	TaskPath string
+	// LabyrinthTask carries the -l/--labyrinth task reference a CLI run
+	// was submitted with. The prompt already embeds the task's
+	// title/brief/full description (resolved at submit by the CLI), so
+	// nothing re-reads labyrinth here — the field rides the input because
+	// the run's workflow stamps the task's lifecycle status worker-side
+	// (started/implemented/failed). Empty — the dashboard's form submit,
+	// or a run without the flag — stamps nothing. Optional pass-through,
+	// validated nowhere: a bad ref fails open at the write sites, never
+	// the run.
+	LabyrinthTask string
+	BranchPrefix  string
+	Agent         string
+	Folders       []string
+	Depends       string
+	Warn          io.Writer
 	// DirtyOK carries the CLI's affirmed dirty-repo confirm across the
 	// seam: Start skips checkCleanRepo when it is set, so an operator who
 	// answered "y" is not refused by the gate they just passed. The
@@ -453,6 +463,13 @@ func Start(cfg config.Config, req Request) (Run, error) {
 		// The -task task-file record, verbatim; empty (unset) stamps no
 		// WingsTaskFile attribute at start.
 		TaskFile: req.TaskPath,
+		// The -l/--labyrinth task reference and the labyrinth.project
+		// config override, verbatim. The ref is the per-run write gate for
+		// the workflow's status stamps (empty stamps nothing); an empty
+		// project makes the write sites derive the repo-root basename —
+		// labyrinth's own project convention.
+		LabyrinthTask:    req.LabyrinthTask,
+		LabyrinthProject: cfg.Labyrinth.Project,
 	})
 	if err != nil {
 		return Run{}, fmt.Errorf("start workflow: %w", err)

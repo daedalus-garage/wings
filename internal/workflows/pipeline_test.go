@@ -216,10 +216,15 @@ type agentRecorder struct {
 	result  activities.AgentRunResult
 	script  []agentStep
 	stubErr error
+	// maybe marks the registration optional: scenarios that park or fail
+	// ahead of the first agent round — preflight-gate parks — never
+	// dispatch one; those tests record inputs to prove zero without
+	// requiring a call.
+	maybe bool
 }
 
 func (r *agentRecorder) record() {
-	r.env.OnActivity(activities.RunJailedAgentActivity, mock.Anything, mock.Anything).
+	call := r.env.OnActivity(activities.RunJailedAgentActivity, mock.Anything, mock.Anything).
 		Run(func(args mock.Arguments) {
 			for _, a := range args {
 				if in, ok := a.(activities.AgentRunInput); ok {
@@ -238,6 +243,9 @@ func (r *agentRecorder) record() {
 			}
 			return r.result, r.stubErr
 		})
+	if r.maybe {
+		call.Maybe()
+	}
 }
 
 // reviewStep is one scripted reviewer-round outcome: the recorder plays the

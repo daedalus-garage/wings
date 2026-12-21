@@ -58,7 +58,13 @@ type flags struct {
 	// explicit one always wins (see the run path in main.go).
 	workflowSet bool
 	taskFile    string
-	detach      bool
+	// labyrinthRef, set via -l/--labyrinth on `run`, names a
+	// labyrinth-managed task: its brief becomes the run's prompt (resolved
+	// at submit, exactly like -f's file content) and the run's lifecycle
+	// stamps the task's status worker-side. Requires labyrinth.enabled in
+	// the config; mutually exclusive with -f and the positional prompt.
+	labyrinthRef string
+	detach       bool
 	// branchPrefix, set via -p/--prefix on `run`, overrides the config's
 	// branch_prefix for that run's preserved branch.
 	branchPrefix string
@@ -159,6 +165,8 @@ var flagTable = map[string]flagSpec{
 	"--workflow":       {name: "workflow", value: true},
 	"-f":               {name: "file", value: true},
 	"--file":           {name: "file", value: true},
+	"-l":               {name: "labyrinth", value: true},
+	"--labyrinth":      {name: "labyrinth", value: true},
 	"-a":               {name: "append", value: true, candidates: liveWorkflowIDs},
 	"--append":         {name: "append", value: true, candidates: liveWorkflowIDs},
 	"-p":               {name: "prefix", value: true},
@@ -201,6 +209,8 @@ func parseFlags(args []string) (f flags, rest []string, err error) {
 			f.configSet = true
 		case "file":
 			f.taskFile = value
+		case "labyrinth":
+			f.labyrinthRef = value
 		case "append":
 			f.appendID = value
 		case "workflow":
@@ -368,6 +378,15 @@ parse:
 	// glob) and drop it without a word.
 	if f.taskFile != "" && len(rest) > 0 && rest[0] != "run" {
 		return f, nil, errors.New("-f/--file only applies to run")
+	}
+	// Likewise -l/--labyrinth: the task reference resolves only in the
+	// fresh-run dispatch (a submit-time prompt replacement, like -f) —
+	// append mode folds guidance prompts into a pipeline whose task is
+	// already fixed, and `continue` inherits the ref from the recorded
+	// input, so any other command would parse the ref and drop it without
+	// a word.
+	if f.labyrinthRef != "" && len(rest) > 0 && (rest[0] != "run" || f.appendID != "") {
+		return f, nil, errors.New("-l/--labyrinth only applies to a fresh run")
 	}
 	// Likewise -a/--append: targeting an already-running pipeline is the
 	// run dispatch's append mode alone — guide addresses a pipeline by
@@ -684,17 +703,26 @@ func readTaskFile(pattern string) (string, error) {
 }
 
 // runPrompt resolves the task description for `wings run`: the content of
-// the file given via -f/--file, or the trailing positional argument — exactly
-// one of the two. args are the positional arguments after the subcommand
-// (<repo-path> <issue-id> ["<prompt>"]).
-func runPrompt(taskFile string, args []string) (string, error) {
+// the file given via -f/--file, the -l/--labyrinth task reference (whose
+// prompt text the dispatch resolves against labyrinth), or the trailing
+// positional argument — exactly one of the three. args are the positional
+// arguments after the subcommand (<repo-path> <issue-id> ["<prompt>"]).
+// A ("", nil) return with a labyrinthRef means -l is the content source
+// and the dispatch resolves the prompt text against labyrinth.
+func runPrompt(taskFile, labyrinthRef string, args []string) (string, error) {
 	switch {
+	case taskFile != "" && labyrinthRef != "":
+		return "", errors.New(`-f/--file and -l/--labyrinth are mutually exclusive — pass one task source, not both`)
 	case taskFile != "" && len(args) == 2:
 		return readTaskFile(taskFile)
-	case taskFile == "" && len(args) == 3:
-		return args[2], nil
 	case taskFile != "":
 		return "", errors.New(`-f/--file replaces the "<prompt>" argument — pass either, not both`)
+	case labyrinthRef != "" && len(args) == 2:
+		return "", nil
+	case labyrinthRef != "":
+		return "", errors.New(`-l/--labyrinth replaces the "<prompt>" argument — pass one task source, not both`)
+	case len(args) == 3:
+		return args[2], nil
 	default:
 		return "", errors.New(`run takes <repo-path> <issue-id> "<prompt>"`)
 	}

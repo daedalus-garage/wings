@@ -9,7 +9,7 @@ USAGE
 
 WORKFLOW COMMANDS
   run         Start an implementation pipeline for an issue
-              flags: -w -d -p -cli -folder -dep -task -f -a --skip-preflight
+              flags: -w -d -p -cli -folder -dep -task -f -l -a --skip-preflight
   continue    Resume a closed, failed, or parked session
               flags: -d -cli
   guide       Send operator instructions to a running pipeline
@@ -186,7 +186,7 @@ var commandHelp = map[string]string{
 	"run": `wings run — start an implementation pipeline for an issue.
 
 USAGE
-  wings [-c config.yaml] [-w workflow] run [-d] [-p prefix] [-cli agent] [-dep workflow-id] [-task path] [--skip-preflight] <repo-path> <issue-id> "<prompt>"
+  wings [-c config.yaml] [-w workflow] run [-d] [-p prefix] [-cli agent] [-dep workflow-id] [-task path] [-l task-ref] [--skip-preflight] <repo-path> <issue-id> "<prompt>"
   wings [-c config.yaml] run -a <workflow-id> ["<prompt>"]   (append mode)
 
 ARGUMENTS
@@ -306,6 +306,24 @@ FLAGS
                           folder is also granted read-write (see -folder), so
                           the run can retire the brief itself; a glob whose
                           directory part carries metachars cannot be granted.
+  -l, --labyrinth <task-ref>
+                          Feed a labyrinth-managed task as the task
+                          description: resolved once at submit ("labyrinth
+                          show <ref> --json"), the task's title, brief, and
+                          full description compose into the prompt exactly
+                          like -f content — later labyrinth edits or pruning
+                          never touch the running pipeline. Requires
+                          labyrinth.enabled: true in the config
+                          (labyrinth.project names the -p project, else the
+                          repo root's basename). The run's workflow stamps the
+                          task worker-side as it progresses (started at the
+                          opening round, implemented at the implementation
+                          review's approval, failed on a park; merged stays
+                          the landing's state), and every stamp fails open —
+                          a task-log note, never a failed run. Mutually
+                          exclusive with -f and the "<prompt>" argument; no
+                          folder is auto-granted (a labyrinth task has none).
+                          Fresh runs only — rejected in append mode.
   -a, --append <id>       Append mode: target an already-running pipeline instead
                           of starting a new run — the prompt is folded into the
                           agent's next fix round (same as "wings guide").

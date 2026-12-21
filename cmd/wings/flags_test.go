@@ -622,3 +622,50 @@ func TestRestartForceHelpers(t *testing.T) {
 		t.Error("isRestartNamed(force flags alone) should not match — there is no worker name")
 	}
 }
+
+// TestParseFlagsLabyrinth pins the -l/--labyrinth parse surface: both
+// spellings parse as a value-taking flag into labyrinthRef anywhere a
+// global flag may sit (including before the command word), and the
+// fresh-run-only sweep mirrors -w/--workflow's — append mode steers a
+// pipeline whose task is already fixed, continue inherits the ref from the
+// recorded input, and no other command resolves one, so each of them is
+// rejected at parse time instead of parsing and dropping it without a word.
+func TestParseFlagsLabyrinth(t *testing.T) {
+	t.Run("accepted spellings set labyrinthRef", func(t *testing.T) {
+		for _, c := range [][]string{
+			{"run", "-l", "task-9", "/repo", "42"},
+			{"run", "--labyrinth", "task-9", "/repo", "42"},
+			{"-l", "task-9", "run", "/repo", "42"},
+			{"--labyrinth=task-9", "run", "/repo", "42"},
+		} {
+			f, _, err := parseFlags(c)
+			if err != nil {
+				t.Errorf("parseFlags(%v): %v", c, err)
+				continue
+			}
+			if f.labyrinthRef != "task-9" {
+				t.Errorf("parseFlags(%v) labyrinthRef = %q, want task-9", c, f.labyrinthRef)
+			}
+		}
+	})
+
+	const rejection = "-l/--labyrinth only applies to a fresh run"
+	for _, args := range [][]string{
+		// Append mode folds its prompt into a pipeline whose task — and
+		// task ref — are already fixed.
+		{"run", "-a", "wf-1", "-l", "task-9", "steer it"},
+		{"-l", "task-9", "run", "-a", "wf-1", "steer it"},
+		// A continue re-inherits the aborted attempt's ref beside its
+		// TaskFile; a guide addresses a running pipeline by id.
+		{"continue", "-l", "task-9", "wf-1", "resume it"},
+		{"-l", "task-9", "continue", "wf-1", "resume it"},
+		{"guide", "-l", "task-9", "wf-1", "hello"},
+		// No other command reads a task ref.
+		{"-l", "task-9", "list"},
+		{"wipe", "-l", "task-9", "wf-1"},
+	} {
+		if _, _, err := parseFlags(args); err == nil || err.Error() != rejection {
+			t.Errorf("parseFlags(%v) err = %v, want %q", args, err, rejection)
+		}
+	}
+}

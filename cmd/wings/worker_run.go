@@ -812,6 +812,7 @@ func runWorker(cfg config.Config, workerType string) error {
 		w.RegisterActivity(activities.VerifyWriteScopeActivity)
 		w.RegisterActivity(activities.ReproFirstGateActivity)
 		w.RegisterActivity(activities.TinyParseSalvageActivity)
+		w.RegisterActivity(activities.LabyrinthStatusActivity)
 		// The dependency probe is a closure over this daemon's client (c is
 		// dialed above, before registration) — no second dial, no env
 		// channel. Its name is pinned as a string on both ends. The

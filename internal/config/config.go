@@ -1012,6 +1012,25 @@ type TestOutputConfig struct {
 	Mirror string `yaml:"mirror"`
 }
 
+// LabyrinthConfig is the labyrinth task-manager integration section
+// (config labyrinth). Off by default (the section absent, or enabled:
+// false — the defaults): `wings run -l/--labyrinth <task-ref>` is a
+// usage error while disabled. On, the flag resolves the referenced task
+// at submit (`labyrinth show <ref> --json`) and its title, brief, and
+// full description compose into the run's prompt exactly like `-f`
+// file content; the worker-side status activity then stamps the task's
+// lifecycle as the run progresses (started / implemented / failed —
+// never merged, which is the landing's state). Project is the `-p`
+// value passed on every wings→labyrinth call; empty (the default)
+// means the repo root's basename, labyrinth's own project convention.
+type LabyrinthConfig struct {
+	// Enabled gates the whole section: false (the default) refuses -l.
+	Enabled bool `yaml:"enabled"`
+	// Project is the labyrinth project every call addresses (-p). Empty
+	// derives the repo-root basename at the call site.
+	Project string `yaml:"project"`
+}
+
 // DependencyConfig governs what a run does when its `depends_on`
 // dependency stops without approval. The default posture is still the
 // refusal the gate has always had — the run fails before anything was
@@ -1766,6 +1785,10 @@ type Config struct {
 	// AIMemory is the jailed ai-memory option (see AIMemoryConfig); off —
 	// the section absent — is the default and mounts nothing.
 	AIMemory AIMemoryConfig `yaml:"ai_memory"`
+	// Labyrinth is the labyrinth task-manager integration (see
+	// LabyrinthConfig); off — the section absent — is the default and
+	// refuses `run -l/--labyrinth`.
+	Labyrinth LabyrinthConfig `yaml:"labyrinth"`
 	// Metrics is the metrics-subsystem gate; on unless Enabled is
 	// explicitly false (see MetricsConfig). Global daemon, per-project
 	// switch: the daemon is host-global (one port pair, one process),
@@ -2014,6 +2037,7 @@ type renderConfig struct {
 	BugFiling              BugFilingConfig     `yaml:"bug_filing"`
 	TestOutput             TestOutputConfig    `yaml:"test_output"`
 	Dependency             DependencyConfig    `yaml:"dependency"`
+	Labyrinth              LabyrinthConfig     `yaml:"labyrinth"`
 	Metrics                metricsRender       `yaml:"metrics"`
 	Prompt                 string              `yaml:"prompt"`
 }
@@ -2054,6 +2078,7 @@ func (c Config) RenderYAML() (string, error) {
 		BugFiling:              c.BugFiling,
 		TestOutput:             c.TestOutput,
 		Dependency:             c.Dependency,
+		Labyrinth:              c.Labyrinth,
 		Metrics:                metricsRenderOf(c.Metrics),
 		Prompt:                 c.Prompt,
 	})
