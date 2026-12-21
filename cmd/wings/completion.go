@@ -187,8 +187,14 @@ func complete(words []string) []string {
 	if n := len(typed); n > 0 {
 		prev := typed[n-1]
 		if s, ok := flagTable[prev]; ok && s.value && !(prev == "-f" && n-1 >= restartForceFrom(typed)) {
-			if s.candidates != nil && (commandWord(typed) == "run" || commandWord(typed) == "fly") {
+			if s.candidates != nil && (commandWord(typed) == "" || inScope(s, commandWord(typed))) && (s.name != "type" || commandWord(typed) == "" || slices.Contains([]string{"worker", "worker start", "worker foreground"}, completionFlagSetKey(typed)) || (completionFlagSetKey(typed) == "worker restart" && len(positionalWords(stripRestartForce(typed))) == 2)) && !(s.name == "depends" && hasFlagName(typed, "append")) {
 				return prefixed(s.candidates(cfgPath), toComplete)
+			}
+			return nil
+		}
+		if s, ok := localFlagFor(typed, prev); ok && s.value {
+			if s.candidates != nil {
+				return prefixed(s.candidates(), toComplete)
 			}
 			return nil
 		}
@@ -383,16 +389,139 @@ func positionalWords(words []string) []string {
 // flagCandidates lists every flag spelling matching the prefix, each once:
 // a flag already used — by either of its spellings — is suppressed, so a
 // repeated flag is never offered twice.
+type localFlagSpec struct {
+	name       string
+	value      bool
+	candidates func() []string
+}
+
+var localFlagSpecs = map[string]localFlagSpec{
+	"--json":        {name: "json"},
+	"--table":       {name: "table"},
+	"--worker":      {name: "worker", value: true, candidates: func() []string { names, _ := recordedWorkers(); return names }},
+	"--page":        {name: "page", value: true},
+	"--no-auth":     {name: "no-auth"},
+	"--reset-pw":    {name: "reset-pw"},
+	"--rotate-keys": {name: "rotate-keys"},
+	"--all":         {name: "all"},
+	"--force":       {name: "force"},
+}
+
+var commandFlagSets = map[string][]string{
+	"run":               {"-c", "--config", "-w", "--workflow", "-d", "--detach", "-p", "--prefix", "-cli", "--cli", "-folder", "--folder", "-dep", "--depends", "-task", "--task", "-f", "--file", "-l", "--labyrinth", "-a", "--append", "--skip-preflight", "-dep-force", "--dep-force"},
+	"continue":          {"-c", "--config", "-d", "--detach", "-cli", "--cli"},
+	"guide":             {"-c", "--config"},
+	"attach":            {"-c", "--config"},
+	"list":              {"-c", "--config"},
+	"status":            {"-c", "--config", "-v", "--verbose"},
+	"log":               {"-cot", "--cot", "-cot-n", "--cot-n", "--status"},
+	"wipe":              {"-c", "--config", "--yes"},
+	"worker":            {"-c", "--config", "-t", "--type"},
+	"worker start":      {"-c", "--config", "-t", "--type"},
+	"worker stop":       {"-c", "--config"},
+	"worker status":     {},
+	"worker restart":    {"-c", "--config", "-t", "--type", "--all", "-f", "--force"},
+	"worker foreground": {"-c", "--config", "-t", "--type"},
+	"worker wakeup":     {"-c", "--config"},
+	"worker report":     {"-c", "--config", "--json", "--table"},
+	"dash":              {"-c", "--config", "--no-auth", "--reset-pw", "--rotate-keys"},
+	"dash start":        {"-c", "--config", "--no-auth", "--reset-pw", "--rotate-keys"},
+	"dash restart":      {"-c", "--config", "--no-auth", "--reset-pw", "--rotate-keys"},
+	"dash status":       {},
+	"dash stop":         {},
+	"dash list":         {"--worker", "--page", "--json"},
+	"dash foreground":   {},
+	"init":              {}, "config": {}, "version": {}, "completion": {},
+}
+
+func inScope(s flagSpec, command string) bool {
+	return slices.Contains(s.scope, command)
+}
+
+func hasFlagName(typed []string, name string) bool {
+	for _, spelling := range typed {
+		if strings.HasPrefix(spelling, "--") {
+			spelling, _, _ = strings.Cut(spelling, "=")
+		}
+		if s, ok := flagTable[spelling]; ok && s.name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func localFlagFor(typed []string, spelling string) (localFlagSpec, bool) {
+	key := completionFlagSetKey(typed)
+	if !slices.Contains(commandFlagSets[key], spelling) {
+		return localFlagSpec{}, false
+	}
+	s, ok := localFlagSpecs[spelling]
+	return s, ok
+}
+
+func completionFlagSetKey(typed []string) string {
+	words := positionalWords(typed)
+	if len(words) == 0 {
+		return ""
+	}
+	switch words[0] {
+	case "fly":
+		words[0] = "run"
+	case "mend":
+		words[0] = "continue"
+	case "steer":
+		words[0] = "guide"
+	case "witness":
+		words[0] = "attach"
+	case "threads":
+		words[0] = "list"
+	case "vigil":
+		words[0] = "status"
+	case "melt":
+		words[0] = "wipe"
+	case "tower", "metrics":
+		words[0] = "dash"
+	}
+	if (words[0] == "worker" || words[0] == "dash") && len(words) > 1 {
+		command := words[0]
+		return command + " " + words[1]
+	}
+	return words[0]
+}
+
 func flagCandidates(typed []string, prefix string) []string {
 	used := map[string]bool{}
 	for _, w := range typed {
 		if s, ok := flagTable[w]; ok {
 			used[s.name] = true
 		}
+		if s, ok := localFlagSpecs[w]; ok {
+			used[s.name] = true
+		}
+	}
+	spellings := make([]string, 0, len(flagTable))
+	if key := completionFlagSetKey(typed); key != "" {
+		spellings = append(spellings, commandFlagSets[key]...)
+		spellings = append(spellings, "-h", "--help")
+	} else {
+		for spelling := range flagTable {
+			spellings = append(spellings, spelling)
+		}
 	}
 	var out []string
-	for spelling, s := range flagTable {
-		if !used[s.name] && strings.HasPrefix(spelling, prefix) {
+	seen := map[string]bool{}
+	for _, spelling := range spellings {
+		if seen[spelling] {
+			continue
+		}
+		seen[spelling] = true
+		name := spelling
+		if global, ok := flagTable[spelling]; ok {
+			name = global.name
+		} else if local, ok := localFlagSpecs[spelling]; ok {
+			name = local.name
+		}
+		if !used[name] && strings.HasPrefix(spelling, prefix) {
 			out = append(out, spelling)
 		}
 	}
