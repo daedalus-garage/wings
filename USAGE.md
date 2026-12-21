@@ -48,7 +48,7 @@ Flag reference:
 | Flag | Accepted by | Meaning |
 |---|---|---|
 | `-w, --workflow <name>` | `run` (fresh runs) | Flow to run: `feature-dev` (default), `dev-only`, `tiny`, `investigate`, `test-only`, `refactor`, `bug-fix`. Rejected on every other command — including `run -a`, where the pipeline keeps the flow it started with |
-| `-d, --detach` | `run`, `continue` | Start the pipeline and return immediately; `wings attach` reconnects |
+| `-d, --detach` | `run`, `continue` | Start the pipeline and return immediately; `wings attach` (alias `witness`) reconnects |
 | `-p, --prefix <prefix>` | fresh `run` | Name the preserved branch `<prefix>/issue-<id>-<timestamp>`, overriding the config's `branch_prefix` |
 | `-cli, --cli <agent>` | fresh `run` | Jailed agent for this run: `claude`, `opencode`, `amp`, `pi`, `aider` (deprecated), `codex` |
 | `-folder, --folder <path>` | fresh `run` (repeatable) | Grant the run read-write access to a host folder, mounted at `.wings-folders/<basename>` |
@@ -72,6 +72,16 @@ Flag reference:
 
 Command notes the table compresses:
 
+- **Themed verb aliases.** Eight commands carry a second, themed spelling
+  that dispatches identically to its original — `run|fly`,
+  `attach|witness`, `continue|mend`, `list|threads`, `status|vigil`,
+  `wipe|melt`, `dash|tower`, `guide|steer` — same handler, same
+  arguments, same flags, originals kept. As with the kept `metrics`
+  spelling of `dash`, diagnostics print the canonical command word: a
+  failure through an alias names the original (`wings melt` with no id
+  fails with the `wipe takes <workflow-id>` diagnostic). And the
+  repo-local config preference carries over: `fly` prefers
+  `<repo-path>/.wings/config.yaml` exactly like `run`.
 - **`dash` is the metrics commands' current spelling.** Every `metrics`
   row above is also spelled `dash start|stop|restart|status|list|foreground`
   — `metrics …` is the kept pre-`dash` alias for the same actions. The

@@ -187,7 +187,7 @@ func complete(words []string) []string {
 	if n := len(typed); n > 0 {
 		prev := typed[n-1]
 		if s, ok := flagTable[prev]; ok && s.value && !(prev == "-f" && n-1 >= restartForceFrom(typed)) {
-			if s.candidates != nil && commandWord(typed) == "run" {
+			if s.candidates != nil && (commandWord(typed) == "run" || commandWord(typed) == "fly") {
 				return prefixed(s.candidates(cfgPath), toComplete)
 			}
 			return nil
@@ -254,7 +254,7 @@ func complete(words []string) []string {
 		}
 	}
 	switch typed[pos] {
-	case "guide", "attach":
+	case "guide", "steer", "attach", "witness":
 		// The workflow id, running-only: guidance lands on a live round
 		// and attach reconnects to a live run (a finished one reports its
 		// outcome, but a running one is what reattaching means). A second
@@ -263,7 +263,7 @@ func complete(words []string) []string {
 		if len(rest) == 0 {
 			return prefixed(liveWorkflowIDs(cfgPath), toComplete)
 		}
-	case "continue", "log", "wipe":
+	case "continue", "mend", "log", "wipe", "melt":
 		// The workflow id from the recent set: all three address closed
 		// sessions as readily as running ones, and the freshness bound
 		// keeps the listing from aging into noise. `log -cot` also
@@ -295,11 +295,12 @@ func complete(words []string) []string {
 			}
 			return prefixed(left, toComplete)
 		}
-	case "metrics", "dash":
+	case "metrics", "dash", "tower":
 		// The action argument; the actions take no further positionals
 		// (list's flags complete no differently than worker's — not at
-		// all). Both spellings complete identically — metrics is the
-		// dash command's hidden compatibility alias.
+		// all). Every spelling completes identically — metrics is the
+		// dash command's hidden compatibility alias, tower its themed
+		// one.
 		rest := positionalWords(typed[pos+1:])
 		if len(rest) == 0 {
 			return prefixed(metricsActions, toComplete)

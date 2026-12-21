@@ -145,7 +145,7 @@ func main() {
 			fail("config", err)
 		}
 		fmt.Print(out)
-	case "list":
+	case "list", "threads":
 		// wings list [max] — the most recent sessions, newest first.
 		max := 10
 		if len(args) == 2 {
@@ -161,7 +161,7 @@ func main() {
 		if err := listPipelines(cfg, max); err != nil {
 			fail("list", err)
 		}
-	case "status":
+	case "status", "vigil":
 		// wings status [-v] — the at-a-glance liveness read for this
 		// config's task queue: active runs (running + queued, with the
 		// queued count broken out) and live workers, or one idle line.
@@ -277,7 +277,7 @@ func main() {
 		default:
 			usageFail("unknown worker action %q (%s)", action, strings.Join(workerActions, ", "))
 		}
-	case "run":
+	case "run", "fly":
 		cfg := loadConfig(configPath.configPath)
 		if configPath.appendID != "" {
 			// Append mode: no repo path or issue id — just a prompt (or
@@ -346,7 +346,7 @@ func main() {
 				fail("run", err)
 			}
 		}
-	case "guide":
+	case "guide", "steer":
 		if len(args) != 3 {
 			usageFail(`guide takes <workflow-id> "<message>"`)
 		}
@@ -354,7 +354,7 @@ func main() {
 		if err := guidePipeline(cfg, args[1], args[2]); err != nil {
 			fail("guide", err)
 		}
-	case "continue":
+	case "continue", "mend":
 		if len(args) != 3 {
 			usageFail(`continue takes <workflow-id> "<prompt>"`)
 		}
@@ -362,7 +362,7 @@ func main() {
 		if err := continuePipeline(cfg, args[1], args[2], configPath.detach, configPath.agentCLI); err != nil {
 			fail("continue", err)
 		}
-	case "attach":
+	case "attach", "witness":
 		if len(args) != 2 {
 			usageFail("attach takes <workflow-id>")
 		}
@@ -370,7 +370,7 @@ func main() {
 		if err := attachPipeline(cfg, args[1]); err != nil {
 			fail("attach", err)
 		}
-	case "wipe":
+	case "wipe", "melt":
 		// wings wipe <workflow-id> — stop the run if it is still
 		// executing, then erase everything wings put on disk for it
 		// (worktree, branches, session record, task log). Needs the config
@@ -408,7 +408,7 @@ func main() {
 			usageFail("completion takes bash or zsh")
 		}
 		fmt.Print(completionScript(args[1]))
-	case "metrics", "dash":
+	case "metrics", "dash", "tower":
 		// wings dash [start|stop|restart|status|list|foreground] —
 		// the host-global metrics daemon. start (the default) launches it
 		// detached; stop, status, and list are record-driven, reading the
