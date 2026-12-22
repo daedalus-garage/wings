@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -813,8 +814,14 @@ func TestKeysSaveCreateAndEdit(t *testing.T) {
 		h := newKeysHarness(t)
 		enrollKey(t, h, "k-f", nil)
 		page := h.get(t, "/keys?edit=k-f")
-		if !strings.Contains(page, `<input type="hidden" name="alias" value="k-f">`) {
-			t.Errorf("the edit form lost its fixed alias:\n%s", page)
+		// The rename form (2026-12-22): the hidden field is the stored
+		// identity the edit rides — the rename's source — and the alias
+		// input is editable, the entry renamable without delete + re-add.
+		if !strings.Contains(page, `<input type="hidden" name="original_alias" value="k-f">`) {
+			t.Errorf("the edit form lost the rename's hidden source alias:\n%s", page)
+		}
+		if !strings.Contains(page, `<input id="kf-alias" name="alias" class="inp mono" value="k-f">`) {
+			t.Errorf("the edit form lost its editable alias input:\n%s", page)
 		}
 		if !strings.Contains(page, `hx-target="#key-form" hx-swap="outerHTML" hx-confirm="`+keyEditConfirm+`"`) {
 			t.Errorf("the edit form lost the D18 confirm:\n%s", page)
@@ -829,6 +836,131 @@ func TestKeysSaveCreateAndEdit(t *testing.T) {
 		blank := h.get(t, "/keys")
 		if !strings.Contains(blank, `<form hx-post="/keys" hx-target="#key-form" hx-swap="outerHTML">`) {
 			t.Errorf("the create form grew an edit confirm:\n%s", blank)
+		}
+	})
+}
+
+// TestKeysTableModelsColumn pins the keys table's two 2026-12-22 changes:
+// the Models column lands fourth — its header right after the URL's, its
+// cell right after the host cell, comma-joined — with the empty list's
+// muted "all models" face (an empty list serves everything, so it is
+// present, not blank), and the actions cell wraps its buttons in a capped
+// flex container instead of one nowrap line. The empty store's rows span
+// the new column count.
+func TestKeysTableModelsColumn(t *testing.T) {
+	t.Run("the models cell rides the host cell with the all-models face", func(t *testing.T) {
+		h := newKeysHarness(t)
+		enrollKey(t, h, "k-models", func(k *metricsrelay.ManagedKey) {
+			k.Wire = metricsrelay.WireOpenAI
+			k.URL = "http://127.0.0.1:9301"
+			k.Models = []string{"m-a", "m-b"}
+		})
+		enrollKey(t, h, "k-open", func(k *metricsrelay.ManagedKey) {
+			k.Wire = metricsrelay.WireOpenAI
+			k.URL = "http://127.0.0.1:9302"
+		})
+
+		page := h.get(t, "/keys")
+		// The header: Models sits right after URL, before Key.
+		if !strings.Contains(page, `<th scope="col">URL</th><th scope="col">Models</th><th scope="col">Key</th>`) {
+			t.Errorf("the Models header is not right after the URL header:\n%s", page)
+		}
+		// The listed entry renders comma-joined right after its host cell.
+		// The template lays each cell out on its own line, so the pin is
+		// on the faces and the adjacency, not on the whitespace between
+		// them.
+		cells := regexp.MustCompile(`<td class="mono text-xs pt-3">127\.0\.0\.1:9301</td>\s*<td class="mono text-xs pt-3">m-a, m-b</td>`)
+		if !cells.MatchString(page) {
+			t.Errorf("the listed entry lost its models cell beside the host:\n%s", page)
+		}
+		// The empty list is the muted all-models face — present, not blank.
+		if !strings.Contains(page, `<span class="text-slate-500" title="an empty models list serves every model">all models</span>`) {
+			t.Errorf("the empty-list entry lost the all-models face:\n%s", page)
+		}
+		// The wrapping actions cell: the buttons container flexes and
+		// wraps, scoped to this one cell — the old nowrap cell is gone.
+		if !strings.Contains(page, `<td class="p-3"><div class="flex flex-wrap gap-1 max-w-[240px]">`) {
+			t.Errorf("the actions cell lost its wrapping container:\n%s", page)
+		}
+	})
+
+	t.Run("the empty rows span the fifteen columns", func(t *testing.T) {
+		h := newKeysHarness(t)
+		page := h.get(t, "/keys")
+		if strings.Contains(page, `colspan="14"`) || !strings.Contains(page, `colspan="15"`) {
+			t.Errorf("the empty-table rows do not span the new column count:\n%s", page)
+		}
+	})
+}
+
+// TestKeysSaveRenamesAlias pins the dash's forward-only rename (item 2,
+// 2026-12-22): an edit whose alias input changed renames first — the
+// cascade re-points the assignments and the seat bindings — then lands
+// the field edit under the new name, and a collision renders the store's
+// refusal with both entries intact and the form still pointing at the
+// source alias.
+func TestKeysSaveRenamesAlias(t *testing.T) {
+	renameForm := func(alias, original, key string) url.Values {
+		f := keyUpsertForm(alias, metricsrelay.WireAnthropic, "http://u.example", key, "", "2", "", "", "", true)
+		f.Set("original_alias", original)
+		return f
+	}
+
+	t.Run("a rename moves the entry and its references", func(t *testing.T) {
+		h := newKeysHarness(t)
+		k := enrollKey(t, h, "k-old", nil)
+		if err := h.store.SetAssignment("w-9", metricsrelay.WireAnthropic, metricsrelay.ClassDev, "k-old"); err != nil {
+			t.Fatalf("SetAssignment: %v", err)
+		}
+		if err := h.store.PutSeat(metricsrelay.Seat{Name: "ci", BoundAlias: "k-old", Priority: 1, Enabled: true}); err != nil {
+			t.Fatalf("PutSeat: %v", err)
+		}
+
+		// The blank key rides the edit semantics: the stored material is
+		// kept through the rename.
+		code, hdr, _ := h.postForm(t, "/keys", renameForm("k-new", "k-old", ""))
+		if code != http.StatusSeeOther {
+			t.Fatalf("rename save = %d, want the 303", code)
+		}
+		if loc := hdr.Get("Location"); loc != "/keys?saved=k-new" {
+			t.Errorf("Location = %q, want the saved flash under the new alias", loc)
+		}
+		if _, found, _ := h.store.Key("k-old"); found {
+			t.Error("the old alias survived the rename")
+		}
+		got, found, err := h.store.Key("k-new")
+		if err != nil || !found {
+			t.Fatalf("read k-new: found %v, err %v", found, err)
+		}
+		if got.Key != k.Key || got.Tier != 2 {
+			t.Errorf("renamed entry = (key %q, tier %d), want the stored shape carried with the blank key keeping the material", got.Key, got.Tier)
+		}
+		if alias, found, _ := h.store.Assignment("w-9", metricsrelay.WireAnthropic, metricsrelay.ClassDev); !found || alias != "k-new" {
+			t.Errorf("assignment = (%q, %v), want it re-pointed", alias, found)
+		}
+		if seat, found, _ := h.store.Seat("ci"); !found || seat.BoundAlias != "k-new" {
+			t.Errorf("seat binding = (%q, %v), want it re-pointed", seat.BoundAlias, found)
+		}
+	})
+
+	t.Run("a collision renders the refusal and keeps both entries", func(t *testing.T) {
+		h := newKeysHarness(t)
+		enrollKey(t, h, "k-old", nil)
+		enrollKey(t, h, "k-mate", nil)
+		code, _, body := h.postHX(t, "/keys", renameForm("k-mate", "k-old", ""))
+		if code != http.StatusOK || !strings.Contains(body, "already enrolled under") {
+			t.Errorf("collision rename = (%d, %q), want the re-render naming the refusal", code, body)
+		}
+		if _, found, _ := h.store.Key("k-old"); !found {
+			t.Error("the collision attempt consumed the source entry")
+		}
+		if _, found, _ := h.store.Key("k-mate"); !found {
+			t.Error("the collision attempt consumed the target entry")
+		}
+		// The re-render's hidden source still points at the stored row, so
+		// a fixed resubmit reads and saves under the right identity.
+		if !strings.Contains(body, `name="original_alias" value="k-old"`) {
+			t.Errorf("the failed rename's re-render lost its source alias:\n%s", body)
 		}
 	})
 }

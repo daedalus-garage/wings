@@ -308,6 +308,27 @@ func parseVersion(out string) ([]int, bool) {
 	return v, len(v) > 0
 }
 
+// stagingClass maps a round's role onto the pool key class its model
+// discovery scans — the worker-side mirror of the relay's classForRole:
+// the review conversations acquire the reviewer class, everything else
+// the dev class, and a closed tiny.final_review gate routes
+// RoleFinalReview at dev like any other round (the same os.Getenv read
+// reviewerEnv's gate applies; the relay reads the same resolution off
+// the registration). Without the class the discovery would pin the
+// wire's first eligible entry's model regardless of who serves it — a
+// dev round in a reviewer-first pool would stage a reviewer model its
+// class never acquires, and the mirror shape would re-route review
+// rounds onto dev models through acquire's fallback.
+func stagingClass(role SessionRole) string {
+	if !reviewRole(role) {
+		return metricsrelay.ClassDev
+	}
+	if role == RoleFinalReview && os.Getenv(config.TinyFinalReviewEnv) == "false" {
+		return metricsrelay.ClassDev
+	}
+	return metricsrelay.ClassReviewer
+}
+
 // metricsRelayEnv stages a round's provider environment onto the metrics
 // relay. Called from runJailedRoundFolders right after reviewerEnv and
 // wireThinkingEnv, before any provider staging reads the env; a no-op
@@ -370,6 +391,33 @@ func metricsRelayEnv(ctx context.Context, env []string, role SessionRole) []stri
 			env = stageManagedWire(env, root, worker, metricsrelay.WireOpenAI,
 				"OPENAI_BASE_URL", "OPENAI_API_KEY", key)
 			env = setEnvVar(env, "OPENAI_API_BASE", envLookup(env, "OPENAI_BASE_URL"))
+			// The model discovery (Q1, 2026-12-22): a managed section
+			// stages no model of its own — the pool entries own the model
+			// the same way they own the endpoint — so when the config and
+			// every role override left the slot empty, the round stages
+			// its key class's serving model (stagingClass — the class
+			// acquire scopes this round's candidates by), fetched from
+			// the relay's entry-info surface under this worker's
+			// registration token. Best-effort: a miss (relay down, no
+			// eligible entry of the class listing a model) stages nothing
+			// and the provider staging's url-without-model refusal stays
+			// the loud face — a round that would dial the bridge with the
+			// CLI's default model must not launch silently. A config
+			// model (or an override that set OPENAI_MODEL above) never
+			// reaches this branch: the slot is already filled and the
+			// config wins.
+			if envLookup(env, "OPENAI_MODEL") == "" {
+				if token := envLookup(env, config.MetricsRelayTokenEnv); token != "" {
+					model, err := metricsrelay.FetchEntryModel(ctx, root, worker, token, metricsrelay.WireOpenAI, stagingClass(role))
+					switch {
+					case err != nil:
+						activityLogger(ctx).Warn("pool model discovery failed — the round stages no model",
+							"Worker", worker, "Error", err)
+					case model != "":
+						env = setEnvVar(env, "OPENAI_MODEL", model)
+					}
+				}
+			}
 		}
 	} else {
 		base := envLookup(env, "OPENAI_BASE_URL")

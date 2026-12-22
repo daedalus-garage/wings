@@ -1,12 +1,18 @@
 package activities
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/testsuite"
@@ -345,13 +351,22 @@ func TestMetricsRelayEnvStagesManagedWire(t *testing.T) {
 	t.Run("the openai wire stages both URL vars from the root alone", func(t *testing.T) {
 		env := metricsRoundBaseEnv()
 		env = removeEnvVar(env, "OPENAI_API_KEY")
+		// The relay root is a dead loopback port — both root vars carry
+		// it, since one root serves both wires and the resolver reads the
+		// anthropic var first: a live root would hand the round a serving
+		// model, and the base env's root would dial the host's daemon.
+		// This subtest pins the URL-var staging, and the model discovery
+		// (Q1, 2026-12-22) rides the same root — the miss stages no model
+		// and the pins below are untouched.
+		env = setEnvVar(env, config.MetricsRelayAnthropicEnv, "http://127.0.0.1:1")
+		env = setEnvVar(env, config.MetricsRelayOpenAIEnv, "http://127.0.0.1:1")
 		env = append(env, config.ManagedWiresEnv+"=openai")
 
 		got := keyedRoundEnv(t, func(ctx context.Context) []string {
 			out := metricsRelayEnv(ctx, env, RoleDev)
 			return append(out, "WINGS_TEST_ATTRIBUTION="+metricsAttributionKey(ctx, RoleDev))
 		})
-		wantOpenAI := metricsrelay.StagedManagedBase("http://127.0.0.1:7778", "w-metrics", metricsrelay.WireOpenAI)
+		wantOpenAI := metricsrelay.StagedManagedBase("http://127.0.0.1:1", "w-metrics", metricsrelay.WireOpenAI)
 		for _, name := range []string{"OPENAI_BASE_URL", "OPENAI_API_BASE"} {
 			if gotVal := envValue(got, name); gotVal != wantOpenAI {
 				t.Errorf("%s = %q, want the managed staged %q (versions disagree on which they honor)", name, gotVal, wantOpenAI)
@@ -386,6 +401,141 @@ func TestMetricsRelayEnvStagesManagedWire(t *testing.T) {
 		}
 		if got := managedWiresOf([]string{"OTHER=x"}); len(got) != 0 {
 			t.Errorf("managedWiresOf without the export = %v, want empty", got)
+		}
+	})
+}
+
+// startEntryInfoRelay binds a real relay with one pooled openai entry
+// carrying models and one registered worker, returning the root URL — the
+// entry-info surface's live half, which the staging's model discovery
+// fetches through. The port comes from a listener this helper opens and
+// closes (the relay's own is unexported), mirroring cmd/wings'
+// startPoolRelay.
+func startEntryInfoRelay(t *testing.T, models []string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("pick a loopback port: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	if err := ln.Close(); err != nil {
+		t.Fatalf("free the picked port: %v", err)
+	}
+	s, err := metricsrelay.OpenStore(filepath.Join(t.TempDir(), "metrics.db"), 0)
+	if err != nil {
+		t.Fatalf("open the pool store: %v", err)
+	}
+	t.Cleanup(func() { s.Close() })
+	k := metricsrelay.ManagedKey{
+		Alias: "k-entry", Wire: metricsrelay.WireOpenAI, URL: "http://127.0.0.1:9401",
+		Key: "sk-entry", Models: models, Tier: 2, Enabled: true,
+	}
+	if err := s.PutKey(k); err != nil {
+		t.Fatalf("PutKey: %v", err)
+	}
+	r, err := metricsrelay.Start(port, &metricsrelay.Ledger{}, metricsrelay.NewRegistry(time.Minute),
+		metricsrelay.WithPool(metricsrelay.NewPool(s)))
+	if err != nil {
+		t.Fatalf("start the relay: %v", err)
+	}
+	t.Cleanup(func() { r.Close() })
+	root := "http://127.0.0.1:" + strconv.Itoa(port)
+	// The worker registers over the real /register endpoint — its
+	// restoration token is what auth's the discovery GET.
+	body, err := json.Marshal(map[string]any{
+		"worker":    "w-metrics",
+		"queue":     "q7",
+		"upstreams": map[string]string{metricsrelay.WireOpenAI: "https://up.example"},
+		"managed":   map[string]string{metricsrelay.WireOpenAI: "pool"},
+		"token":     "regtok",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Post(root+"/register", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("register status %d, want 204", resp.StatusCode)
+	}
+	return root
+}
+
+// managedOpenAIRoundEnv is the pooled openai round's env: the relay roots
+// pointed at root, the worker's name and token riding, the openai wire
+// managed, and no model in the slot unless the caller adds one.
+func managedOpenAIRoundEnv(t *testing.T, root string, extra ...string) []string {
+	t.Helper()
+	env := metricsRoundBaseEnv()
+	env = setEnvVar(env, config.MetricsRelayAnthropicEnv, root)
+	env = setEnvVar(env, config.MetricsRelayOpenAIEnv, root)
+	env = append(env, config.ManagedWiresEnv+"=openai")
+	return append(env, extra...)
+}
+
+// TestMetricsRelayEnvResolvesPoolModel pins the pool-mode model source
+// (Q1, 2026-12-22): a managed openai section stages no model of its own —
+// when the config left the slot empty, the round stages the serving
+// entry's first model, fetched worker-side from the relay's entry-info
+// surface under the registration token. A config model never reaches the
+// fetch and wins. A miss stages nothing and the provider staging's
+// url-without-model refusal stays the loud backstop (the unmanaged
+// refusals themselves are pinned unchanged in the provider tests).
+func TestMetricsRelayEnvResolvesPoolModel(t *testing.T) {
+	t.Run("an empty model slot stages the serving entry's first model", func(t *testing.T) {
+		root := startEntryInfoRelay(t, []string{"glm-x", "glm-y"})
+		env := managedOpenAIRoundEnv(t, root)
+
+		got := keyedRoundEnv(t, func(ctx context.Context) []string {
+			return metricsRelayEnv(ctx, env, RoleDev)
+		})
+		if model := envValue(got, "OPENAI_MODEL"); model != "glm-x" {
+			t.Errorf("OPENAI_MODEL = %q, want the serving entry's first model staged", model)
+		}
+		wantBase := metricsrelay.StagedManagedBase(root, "w-metrics", metricsrelay.WireOpenAI)
+		if base := envValue(got, "OPENAI_BASE_URL"); base != wantBase {
+			t.Errorf("OPENAI_BASE_URL = %q, want the managed staged %q", base, wantBase)
+		}
+		// The acceptance face: the opencode round stages whole — no
+		// url-without-model refusal, the discovered model riding -m.
+		path, args, err := stageOpencodeProvider(got, gitRepo(t))
+		if err != nil {
+			t.Fatalf("stageOpencodeProvider: %v", err)
+		}
+		if path == "" || len(args) != 2 || args[1] != opencodeProviderID+"/glm-x" {
+			t.Errorf("opencode staging = (%q, %v), want the discovered model in the -m flag", path, args)
+		}
+	})
+
+	t.Run("a config model wins untouched", func(t *testing.T) {
+		root := startEntryInfoRelay(t, []string{"glm-x"})
+		env := managedOpenAIRoundEnv(t, root, "OPENAI_MODEL=cfg-model")
+
+		got := keyedRoundEnv(t, func(ctx context.Context) []string {
+			return metricsRelayEnv(ctx, env, RoleDev)
+		})
+		// The relay stands live carrying glm-x: the config model surviving
+		// it is the proof the filled slot is never re-fetched.
+		if model := envValue(got, "OPENAI_MODEL"); model != "cfg-model" {
+			t.Errorf("OPENAI_MODEL = %q, want the config model kept", model)
+		}
+	})
+
+	t.Run("a discovery miss stages nothing and the refusal stands", func(t *testing.T) {
+		env := managedOpenAIRoundEnv(t, "http://127.0.0.1:1") // a dead root: the fetch fails fast
+
+		got := keyedRoundEnv(t, func(ctx context.Context) []string {
+			return metricsRelayEnv(ctx, env, RoleDev)
+		})
+		if model := envValue(got, "OPENAI_MODEL"); model != "" {
+			t.Fatalf("OPENAI_MODEL = %q, want nothing staged off a dead relay", model)
+		}
+		wt := gitRepo(t)
+		_, _, err := stageOpencodeProvider(got, wt)
+		if err == nil || !strings.Contains(err.Error(), "without openai.model") {
+			t.Errorf("opencode staging err = %v, want the url-without-model refusal standing", err)
 		}
 	})
 }

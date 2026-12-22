@@ -822,6 +822,20 @@ func classWord(class string) string {
 	return ClassDev
 }
 
+// classServes reports whether any entry in the candidate slice carries
+// the requested model in its models list — the cannot-serve shape test
+// behind the reviewer fallback's widened trigger. An empty model
+// request is served by any entry (ServesModel's contract), so this is
+// true whenever the slice holds an entry at all.
+func classServes(classed []*ManagedKey, model string) bool {
+	for _, k := range classed {
+		if k.ServesModel(model) {
+			return true
+		}
+	}
+	return false
+}
+
 // reviewRoles are the attribution roles a reviewer round rides — the
 // worker-side reviewRole set, mirrored here by string because importing
 // activities from the relay would cycle. These rounds acquire
@@ -871,17 +885,27 @@ func (p *Pool) acquire(consumer, wire, model, preferred, class string, priority 
 
 	// Class scope: the candidates are the wire's entries of the requested
 	// class only — dev rounds never acquire a reviewer entry, and a
-	// reviewer round never a dev one. An empty reviewer class falls back
-	// to the dev class with one log line per fallback round (Q4=A),
-	// mirroring config.yaml's unset-group→serving semantics.
+	// reviewer round never a dev one. A reviewer class that cannot serve
+	// the requested model — empty, or enrolled with entries whose models
+	// all miss — falls back to the dev class with one log line per
+	// fallback round (Q4=A; the model-miss widening ruled 2026-12-22),
+	// mirroring config.yaml's unset-group→serving semantics. The trigger
+	// reads the models lists only: reviewer entries that serve the model
+	// but are dry, disabled, or expired stay the waiting face (D18) —
+	// the fallback is for the cannot-serve shape, never the
+	// temporarily-unavailable one.
 	classed := make([]*ManagedKey, 0, len(keys))
 	for i := range keys {
 		if classMatches(&keys[i], class) {
 			classed = append(classed, &keys[i])
 		}
 	}
-	if class == ClassReviewer && len(classed) == 0 {
-		log.Printf("metricsrelay: pool: reviewer class empty on wire %s — dev-class keys serve review rounds", wire)
+	if class == ClassReviewer && !classServes(classed, model) {
+		if len(classed) == 0 {
+			log.Printf("metricsrelay: pool: reviewer class empty on wire %s — dev-class keys serve review rounds", wire)
+		} else {
+			log.Printf("metricsrelay: pool: reviewer class on wire %s cannot serve model %q — dev-class keys serve review rounds", wire, model)
+		}
 		for i := range keys {
 			if classMatches(&keys[i], ClassDev) {
 				classed = append(classed, &keys[i])
@@ -988,17 +1012,19 @@ func (p *Pool) acquire(consumer, wire, model, preferred, class string, priority 
 // The saturation case keeps the pool_dry code (the waiting face's one
 // wire code) and stamps the saturated marker for the FIFO feed's
 // pool-saturated label. Every message names the class, and the
-// parenthetical counts ride the classed slice — the requested class's
-// entries, never the whole wire.
+// parenthetical counts ride the classed slice — the entries acquire
+// actually scanned, which after a reviewer fallback is the widened dev
+// scope, so a fallback round that found serving dev keys only to lose
+// them at the cap reads as the waiting face, never as a false
+// config-error.
 func (p *Pool) classifyRefusal(keys []ManagedKey, classed []*ManagedKey, wire, model, class string, now time.Time) *poolRefusal {
 	if len(keys) == 0 {
 		return &poolRefusal{http.StatusBadRequest, poolCodeConfig,
 			fmt.Sprintf("no %s-class managed keys are enrolled for wire %s", classWord(class), wire), false}
 	}
 	ready, serving := 0, 0
-	for i := range keys {
-		k := &keys[i]
-		if !classMatches(k, class) || !k.Enabled || k.DryKind != "" || k.Expired(now) {
+	for _, k := range classed {
+		if !k.Enabled || k.DryKind != "" || k.Expired(now) {
 			continue
 		}
 		ready++

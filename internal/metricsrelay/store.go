@@ -1331,6 +1331,68 @@ func (s *Store) DeleteKey(alias string) error {
 	return nil
 }
 
+// RenameKey moves one pool entry's identity from one alias to another in
+// a single transaction: the managed_keys row's alias, every referencing
+// key_assignments.alias, and every seats.bound_alias — the references
+// follow the entry instead of breaking (the forward-only cascade,
+// 2026-12-22). The ledger is deliberately untouched: rows written before
+// the rename keep the old alias as history, rows after it stamp the new
+// one, and the usage fold may show both names across the boundary. The
+// reserved-alias rules stand: the Decision API entry itself does not
+// rename (its section owns the row), a pool key never takes the
+// reserved alias, and the same non-empty, no-'/' rules as PutKey hold.
+// Renaming onto an existing alias refuses — the collision the upsert
+// would otherwise silently resolve by clobbering.
+func (s *Store) RenameKey(oldAlias, newAlias string) error {
+	if oldAlias == "" || newAlias == "" || strings.ContainsAny(newAlias, "/\x00") {
+		return fmt.Errorf("managed key rename %q → %q: both aliases must be non-empty with no '/'", oldAlias, newAlias)
+	}
+	if oldAlias == newAlias {
+		return nil
+	}
+	if newAlias == DecisionAlias {
+		return fmt.Errorf("managed key rename %q → %q: the alias is the Decision API entry's reserved alias — pool keys may not take it", oldAlias, newAlias)
+	}
+	old, found, err := s.Key(oldAlias)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("managed key rename: no such key %q", oldAlias)
+	}
+	if old.Wire == WireDecision {
+		return fmt.Errorf("managed key rename: %q is the Decision API entry — not a pool key; the dash's Decision API section owns the row", oldAlias)
+	}
+	if _, clash, err := s.Key(newAlias); err != nil {
+		return err
+	} else if clash {
+		return fmt.Errorf("managed key rename %q → %q: an entry is already enrolled under %q — aliases are unique", oldAlias, newAlias, newAlias)
+	}
+	now := time.Now().UnixNano()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("metricsrelay: managed key rename %q → %q: begin: %w", oldAlias, newAlias, err)
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE managed_keys SET alias = ?, updated_at = ? WHERE alias = ?`, newAlias, now, oldAlias)
+	if err != nil {
+		return fmt.Errorf("metricsrelay: managed key rename %q → %q: %w", oldAlias, newAlias, err)
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return fmt.Errorf("managed key rename: no such key %q", oldAlias)
+	}
+	if _, err := tx.Exec(`UPDATE key_assignments SET alias = ? WHERE alias = ?`, newAlias, oldAlias); err != nil {
+		return fmt.Errorf("metricsrelay: managed key rename %q → %q: assignments: %w", oldAlias, newAlias, err)
+	}
+	if _, err := tx.Exec(`UPDATE seats SET bound_alias = ? WHERE bound_alias = ?`, newAlias, oldAlias); err != nil {
+		return fmt.Errorf("metricsrelay: managed key rename %q → %q: seats: %w", oldAlias, newAlias, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("metricsrelay: managed key rename %q → %q: commit: %w", oldAlias, newAlias, err)
+	}
+	return nil
+}
+
 // MarkKeyUsed stamps an entry's last-used time — the LRU dimension of the
 // redirect order. Operational, not a config edit: updated_at moves only
 // because the row moved.
