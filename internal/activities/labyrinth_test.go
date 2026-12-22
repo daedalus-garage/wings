@@ -24,6 +24,7 @@ func stubLabyrinth(t *testing.T) string {
 	script := "#!/bin/sh\n" +
 		"printf '%s\\n' \"$*\" >> \"$WINGS_TEST_LABYRINTH_LOG\"\n" +
 		"if [ -n \"$WINGS_TEST_LABYRINTH_FAIL_ON\" ] && [ \"$1\" = \"$WINGS_TEST_LABYRINTH_FAIL_ON\" ]; then\n" +
+		"  if [ -n \"$WINGS_TEST_LABYRINTH_STDOUT\" ]; then printf '%s\\n' \"$WINGS_TEST_LABYRINTH_STDOUT\"; fi\n" +
 		"  if [ -n \"$WINGS_TEST_LABYRINTH_ERR\" ]; then printf '%s\\n' \"$WINGS_TEST_LABYRINTH_ERR\" >&2; fi\n" +
 		"  exit 1\n" +
 		"fi\n" +
@@ -116,14 +117,32 @@ func TestLabyrinthStatusActivityEmptyRefStampsNothing(t *testing.T) {
 func TestLabyrinthStatusActivityLabyrinthStderrIsTheError(t *testing.T) {
 	stubLabyrinth(t)
 	t.Setenv("WINGS_TEST_LABYRINTH_FAIL_ON", "state")
+	t.Setenv("WINGS_TEST_LABYRINTH_STDOUT", "stdout must not be surfaced")
 	t.Setenv("WINGS_TEST_LABYRINTH_ERR", "labyrinth: unknown state 'started'")
 	in := LabyrinthStatusInput{TaskRef: "task-9", Project: "proj-x", State: "started"}
 	err := LabyrinthStatusActivity(context.Background(), in)
 	if err == nil {
 		t.Fatal("LabyrinthStatusActivity = nil error, want the labyrinth stderr surfaced")
 	}
-	if !strings.Contains(err.Error(), "labyrinth state task-9:") || !strings.Contains(err.Error(), "labyrinth: unknown state 'started'") {
-		t.Errorf("error = %v, want the command named and the labyrinth: stderr line carried", err)
+	if got, want := err.Error(), "labyrinth state task-9: labyrinth: unknown state 'started'"; got != want {
+		t.Errorf("error = %q, want stderr-only diagnostic %q", got, want)
+	}
+}
+
+// TestLabyrinthStatusActivityOtherFailureIsTheSameChannel pins the other
+// nonzero-exit face: diagnostics that are not the normal `labyrinth: ` line
+// are still failures, rather than being mistaken for a successful stamp.
+func TestLabyrinthStatusActivityOtherFailureIsTheSameChannel(t *testing.T) {
+	stubLabyrinth(t)
+	t.Setenv("WINGS_TEST_LABYRINTH_FAIL_ON", "state")
+	t.Setenv("WINGS_TEST_LABYRINTH_ERR", "database is locked")
+	in := LabyrinthStatusInput{TaskRef: "task-9", Project: "proj-x", State: "implemented"}
+	err := LabyrinthStatusActivity(context.Background(), in)
+	if err == nil {
+		t.Fatal("LabyrinthStatusActivity = nil error, want the non-prefixed stderr surfaced")
+	}
+	if !strings.Contains(err.Error(), "labyrinth state task-9:") || !strings.Contains(err.Error(), "database is locked") {
+		t.Errorf("error = %v, want the command named and the raw non-prefixed diagnostic carried", err)
 	}
 }
 
