@@ -1719,23 +1719,23 @@ func runTinyErr(t *testing.T, env *testsuite.TestWorkflowEnvironment) error {
 	return env.GetWorkflowError()
 }
 
-// tinySalvageQueue is the parse round's reply transcribing the salvaged
-// prose plan: one sub-task, so the loop converges after its first green
-// round.
+// tinySalvageQueue is the parse round's reply transcribing the plan: one
+// sub-task, so the loop converges after its first green round.
 const tinySalvageQueue = `[{"id":1,"type":"implement","target_files":["adder.go"],"description":"add the adder","acceptance_criteria":["adder.go defines Add","Add(2,2) returns 4"]}]`
 
-// TestTinyWorkflowNoDeliverySalvage pins the salvage seat: the planner round
-// is the one stage armed with the salvage pointer, so a deliver-contract
-// kill whose envelope carries the stranded plan feeds the prose to the parse
-// round instead of parking — a plan round's deliverable IS the prose, and
-// the kill did not damage it. The kill is never re-run, the salvage is
-// stamped on the run memo (run-visible, where a maintainer answers "why did
-// the parse round read salvaged prose?"), and the implementation rounds
-// open the dev conversation cold — the killed round never returned a
-// session to chain. A kill without a capture parks even under the seat:
-// salvaging "" would only move the park one call frame.
+// TestTinyWorkflowNoDeliverySalvage pins the plan round's salvage seat: the
+// planner round is the one stage armed with the salvage pointer, so a
+// deliver-contract kill never fails the run outright. Under the artifact
+// face the captured prose is narration — stamped on the run memo (the
+// run-visible record a maintainer reads for "why did the deliver contract
+// kill?") and then discarded: review and parsing read PLAN.md, and the
+// staged artifact carries the plan text the parse pin reads. The kill is
+// never re-run, and the implementation rounds open the dev conversation
+// cold — the killed round never returned a session to chain. A kill
+// without a capture parks on the artifact face's recovery, not the salvage
+// (the sibling subtest pins that shape).
 func TestTinyWorkflowNoDeliverySalvage(t *testing.T) {
-	t.Run("a captured kill feeds the parse round", func(t *testing.T) {
+	t.Run("a captured kill does not fail the run", func(t *testing.T) {
 		env, agents, reviews, suites, _ := stubTinyRun(t)
 		env.OnUpsertMemo(map[string]interface{}{"PlanProseSalvaged": true}).Return(nil).Once()
 		agents.script = []agentStep{
@@ -1762,7 +1762,7 @@ func TestTinyWorkflowNoDeliverySalvage(t *testing.T) {
 			t.Errorf("parse SessionID = %q, want empty (the parse round always opens fresh)", got)
 		}
 		if p := parse.Prompt; !strings.Contains(p, tinySalvagePlanText) || strings.Contains(p, "PLANNER") {
-			t.Errorf("parse prompt should carry the salvaged prose under the parse template, never a planner re-run, got:\n%s", p)
+			t.Errorf("parse prompt should carry the plan text (the staged PLAN.md — the kill's capture is narration) under the parse template, never a planner re-run, got:\n%s", p)
 		}
 		if got := agents.inputs[2].SessionID; got != "" {
 			t.Errorf("step SessionID = %q, want empty — the killed round never returned a session, so the dev conversation opens cold", got)

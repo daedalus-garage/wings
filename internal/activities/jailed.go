@@ -3043,10 +3043,11 @@ var ErrAgentStuck = errors.New("jailed agent round stuck")
 // is the live-proven failure mode), not the killed face's continuation
 // reply. The workflow routes it like ErrAgentStuck — park, work preserved
 // on the aborted/ branch, operator restarts via `wings continue` —
-// with two exceptions: the tiny planner seat salvages instead of parking,
-// feeding the stranded prose (the capture envelope below) to the parse
-// round, because a plan round's deliverable IS the prose and the kill did
-// not damage it; and the reviewer seat likewise — its captured prose rides
+// with two exceptions: the tiny planner seat salvages instead of parking —
+// the capture is stamped on the run memo, and under the PLAN.md artifact
+// face it is narration the face discards (the file wins or the one re-ask
+// runs; only the pre-marker ungated face feeds it to the parse round);
+// and the reviewer seat likewise — its captured prose rides
 // the verdict parse → repair into a synthetic verdict (fail-open), for the
 // same reason: a review's deliverable is the prose too. brokenResume
 // excludes it like stuck: a no-delivery kill
