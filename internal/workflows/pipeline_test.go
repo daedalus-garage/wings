@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -206,6 +208,11 @@ func stubTestPhase(env *testsuite.TestWorkflowEnvironment) (*discoveryRecorder, 
 type agentStep struct {
 	result activities.AgentRunResult
 	err    error
+	// artifact, when set, is written to PLAN.md in the stub worktree as
+	// the round's delivery — the plan-artifact face reads the file, never
+	// the round's terminal reply, so a step whose scenario revises the
+	// plan (a re-plan lap) delivers the revision here.
+	artifact string
 }
 
 // agentRecorder captures every RunJailedAgentActivity input.
@@ -240,6 +247,11 @@ func (r *agentRecorder) record() {
 			if len(r.script) > 0 {
 				step := r.script[0]
 				r.script = r.script[1:]
+				if step.artifact != "" && r.worktree != "" {
+					if werr := os.WriteFile(filepath.Join(r.worktree, "PLAN.md"), []byte(step.artifact), 0o600); werr != nil {
+						panic("agentStep artifact write: " + werr.Error())
+					}
+				}
 				return step.result, step.err
 			}
 			if r.result == (activities.AgentRunResult{}) {

@@ -3,6 +3,8 @@ package workflows
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -54,6 +56,13 @@ func (r *labyrinthRecorder) stampsOf(state string) int {
 func stubLabyrinthWorktree(t *testing.T, env *testsuite.TestWorkflowEnvironment) *activities.WorktreeInput {
 	t.Helper()
 	var created activities.WorktreeInput
+	// A real per-test directory, never a host path: the tiny flow's
+	// plan-artifact face reads PLAN.md under the worktree, so the stub
+	// stages the shared prose plan as the artifact.
+	wt := t.TempDir()
+	if err := os.WriteFile(filepath.Join(wt, "PLAN.md"), []byte(twoSubtaskProsePlan), 0o600); err != nil {
+		t.Fatalf("write PLAN.md: %v", err)
+	}
 	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
 		Run(func(args mock.Arguments) {
 			for _, a := range args {
@@ -62,7 +71,7 @@ func stubLabyrinthWorktree(t *testing.T, env *testsuite.TestWorkflowEnvironment)
 				}
 			}
 		}).
-		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+		Return(activities.WorktreeOutput{WorktreePath: wt}, nil)
 	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
 	return &created
 }

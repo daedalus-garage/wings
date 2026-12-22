@@ -43,6 +43,13 @@ func stubTinyRun(t *testing.T) (*testsuite.TestWorkflowEnvironment, *agentRecord
 	wt := t.TempDir()
 	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
 		Return(activities.WorktreeOutput{WorktreePath: wt}, nil)
+	// The plan-artifact face reads PLAN.md under the worktree, so the stub
+	// stages the shared prose plan as the artifact — the plan phase's
+	// delivery contract. Tests pinning the missing-artifact face remove it;
+	// tests asserting other plan text overwrite it before the run.
+	if err := os.WriteFile(filepath.Join(wt, "PLAN.md"), []byte(twoSubtaskProsePlan), 0o600); err != nil {
+		t.Fatalf("write PLAN.md: %v", err)
+	}
 	agents := &agentRecorder{env: env, worktree: wt}
 	agents.record()
 	reviews := &reviewerRecorder{env: env}
@@ -1273,7 +1280,9 @@ func TestTinyWorkflowPlanReview(t *testing.T) {
 		env, agents, reviews, _, _ := stubTinyRun(t)
 		agents.script = []agentStep{
 			{result: activities.AgentRunResult{Text: twoSubtaskProsePlan, SessionID: "dev-1"}},
-			{result: activities.AgentRunResult{Text: revisedPlan, SessionID: "dev-1"}},
+			// The re-plan round's revision is delivered as PLAN.md — the
+			// artifact face reads the file, never the lap's terminal reply.
+			{result: activities.AgentRunResult{Text: revisedPlan, SessionID: "dev-1"}, artifact: revisedPlan},
 			{result: activities.AgentRunResult{Text: oneSubtaskQueue, SessionID: "dev-2"}},
 			{result: activities.AgentRunResult{Text: "step one done", SessionID: "dev-3"}},
 		}
@@ -1768,6 +1777,12 @@ func TestTinyWorkflowNoDeliverySalvage(t *testing.T) {
 
 	t.Run("a kill without a capture parks", func(t *testing.T) {
 		env, agents, reviews, _, _ := stubTinyRun(t)
+		// The stub stages PLAN.md; this subtest pins the missing-artifact
+		// park — the plan kill returns to the face un-parked, the re-ask
+		// dies, and the still-missing artifact parks.
+		if err := os.Remove(filepath.Join(agents.worktree, "PLAN.md")); err != nil {
+			t.Fatalf("remove PLAN.md: %v", err)
+		}
 		env.OnUpsertMemo(map[string]interface{}{"PlanProseSalvaged": true}).Never()
 		agents.script = []agentStep{
 			{err: errNoDeliveryBareStub},
@@ -1779,8 +1794,9 @@ func TestTinyWorkflowNoDeliverySalvage(t *testing.T) {
 			ErrAwaitingMaintainer.Error(),
 			// The park is the re-ask round's own no-delivery kill, recorded
 			// by the shared watchdog wording — the killed plan round never
-			// parks (the artifact face owns its recovery).
-			`agent round killed on a no-delivery watchdog (stage "tiny-plan-reask")`,
+			// parks (the artifact face owns its recovery), and the re-ask
+			// stage tag is the artifact re-ask's own.
+			`agent round killed on a no-delivery watchdog (stage "tiny-plan-artifact-reask")`,
 			errNoDeliveryBareStub.Error(),
 		} {
 			if !strings.Contains(err.Error(), want) {
@@ -1844,6 +1860,10 @@ func TestTinyWorkflowPlanArtifactTerminal(t *testing.T) {
 // artifact parks instead of repeatedly spending planner rounds.
 func TestTinyWorkflowPlanArtifactResume(t *testing.T) {
 	env, agents, reviews, _, _ := stubTinyRun(t)
+	// The stub stages PLAN.md; this test pins the missing-artifact face.
+	if err := os.Remove(filepath.Join(agents.worktree, "PLAN.md")); err != nil {
+		t.Fatalf("remove PLAN.md: %v", err)
+	}
 	agents.script = []agentStep{{err: errNoDeliveryBareStub}, {err: errNoDeliveryBareStub}}
 
 	err := runTinyErr(t, env)
