@@ -212,6 +212,10 @@ type agentStep struct {
 type agentRecorder struct {
 	env    *testsuite.TestWorkflowEnvironment
 	inputs []activities.AgentRunInput
+	// worktree is the stubbed worktree dir the run was handed — a real
+	// per-test directory, so tests staging on-disk artifacts (the plan
+	// artifact face's PLAN.md) write where the workflow reads.
+	worktree string
 	// result is the default outcome once script (if any) is exhausted.
 	result  activities.AgentRunResult
 	script  []agentStep

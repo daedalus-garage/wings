@@ -364,14 +364,29 @@ type pipelineRun struct {
 	// no-delivery kill into salvage: instead of the park, runAgent stores
 	// the killed round's stranded prose (activities.NoDeliveryCapturedText)
 	// through the pointer and returns the sentinel error for the caller to
-	// route. Set around exactly two rounds — the tiny planner seat, whose
-	// deliverable IS the prose a no-delivery kill strands, and the tiny
-	// parse seat, whose captured prose the tool-parse salvage transcribes
-	// with one parsing-AI call (both see TinyWorkflow); every other stage
-	// leaves it nil and takes the park. A kill with no capture in its
-	// error parks even under the seat: salvaging "" would only move the
-	// park one call frame.
+	// route. Set around the tiny plan phase's rounds — the opening
+	// planner round, its artifact re-ask and the plan-review re-plan lap
+	// (under the PLAN.md face the capture is narration the face discards
+	// — PLAN.md wins or the re-ask runs) — and the tiny parse seat, whose
+	// captured prose the tool-parse salvage transcribes with one
+	// parsing-AI call (all see TinyWorkflow); every other stage leaves it
+	// nil and takes the park. A kill with no capture in its error parks
+	// even under the seat: salvaging "" would only move the park one call
+	// frame — unless noDeliveryDefer hands the park back to the caller
+	// (the tiny plan artifact face's one resume continuation runs before
+	// anything terminal records).
 	noDeliverySalvage *string
+
+	// noDeliveryDefer, when set alongside noDeliverySalvage, opts the
+	// next agent round's capture-less no-delivery kill out of runAgent's
+	// park: the raw sentinel returns to the caller, which owns the
+	// terminal decision (TinyWorkflow's plan artifact face re-asks once
+	// for PLAN.md and parks only on the re-ask's own death). Set for the
+	// tiny plan phase's PLAN.md-gated rounds — the opening planner round,
+	// its artifact re-ask, and the plan-review re-plan lap — and cleared
+	// with the seat; every other stage parks inside runAgent exactly as
+	// before.
+	noDeliveryDefer bool
 
 	// skillDevReviewSessions and skillTestReviewSessions chain each entry
 	// of the run's review_skill_list to its own reviewer conversation —
@@ -1171,10 +1186,20 @@ func (r *pipelineRun) runAgent(prompt string, stage string, role activities.Sess
 			// instead — the tiny planner seat consumes it (see
 			// TinyWorkflow) rather than parking on its own deliverable.
 			// A salvage-armed kill without a capture parks anyway:
-			// salvaging "" would only move the park one call frame.
+			// salvaging "" would only move the park one call frame —
+			// unless noDeliveryDefer hands that park to the caller (the
+			// tiny plan artifact face: its one resume continuation runs
+			// before anything terminal records).
 			if r.noDeliverySalvage != nil {
 				if text := activities.NoDeliveryCapturedText(err); text != "" {
 					*r.noDeliverySalvage = text
+					return activities.AgentRunResult{}, err
+				}
+				if r.noDeliveryDefer {
+					// The artifact face's zero-capture kill: the caller
+					// re-asks once for the delivery artifact before any
+					// terminal record exists — parking here would spend
+					// the run's park before that continuation runs.
 					return activities.AgentRunResult{}, err
 				}
 			}

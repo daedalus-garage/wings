@@ -28,9 +28,9 @@ tiny:
 
 Tiny requires a discoverable native test suite before anything runs: every sub-task round is gated on the suite's output, so a repository whose preflight finds no suite command parks at the gate — before any agent budget is spent — instead of failing opaquely on the first empty suite command mid-run.
 
-### Planner: prose plan, parse, repairs, salvage
+### Planner: PLAN.md plan, parse, repairs, salvage
 
-A planner round writes the plan **in prose** (no JSON, no code fences — pure generation; the plan is the first block of the worker's progressive context), and a separate parse round in a fresh session of its own transcribes it into the ordered queue of `TinySubtask` entries (`id`, `type`, `target_files`, `description`, `acceptance_criteria`) — 1–2-file sub-tasks, each verifiable against its own acceptance criteria. The parse round's validation rejects a subtask without target files.
+A planner round writes the plan **to PLAN.md at the worktree root** (the file is the plan's only delivery — the workflow reads it from disk and its contents ride review and parsing unchanged; the round's terminal prose is narration), and a separate parse round in a fresh session of its own transcribes it into the ordered queue of `TinySubtask` entries (`id`, `type`, `target_files`, `description`, `acceptance_criteria`) — 1–2-file sub-tasks, each verifiable against its own acceptance criteria. The parse round's validation rejects a subtask without target files.
 
 A malformed parse gets two deterministic repairs first — a trailing-comma strip (`stripTrailingCommas` — string-aware, escape-correct, only commas directly before `}`/`]` outside string literals) and a bracket closure of a reply carrying at least one complete element whose final closers were dropped; the run memo is stamped `ParseQueueRepaired` when either fires — and then exactly one strict re-ask (`tiny_parse_reask`, quoted wording pinned by tests, resumed in the parse round's own conversation so the model sees and corrects its previous reply); a still-unparseable second reply parks the run naming the failing stage.
 
@@ -102,7 +102,7 @@ The self-hosted readiness checklist:
 
 ## Prompt surface
 
-Tiny owns five embedded templates — `tiny_plan` (prose plan), `tiny_step` (implement a sub-task), `tiny_fix` (fix round), `tiny_parse` (transcribe the plan to the raw JSON array), `tiny_parse_reask` (the single re-ask) — all written telegraphic per the tiny diet, with wording pins in `internal/template` and `internal/workflows` tests. Project overrides follow the general `prompt` rules (see the README row): a `tiny_parse` replacement must keep instructing the parse round to emit the raw `TinySubtask` JSON array, while a `tiny_plan` replacement carries no such contract — it is pure generation.
+Tiny owns five embedded templates — `tiny_plan` (the PLAN.md plan), `tiny_step` (implement a sub-task), `tiny_fix` (fix round), `tiny_parse` (transcribe the plan to the raw JSON array), `tiny_parse_reask` (the single re-ask) — all written telegraphic per the tiny diet, with wording pins in `internal/template` and `internal/workflows` tests. Project overrides follow the general `prompt` rules (see the README row): a `tiny_parse` replacement must keep instructing the parse round to emit the raw `TinySubtask` JSON array, while a `tiny_plan` replacement must keep instructing the planner round to write the plan to PLAN.md at the worktree root — that file is the plan's only delivery and the workflow reads it from disk, the round's prose being narration (unvalidated — check it by hand; a replacement that drops the PLAN.md delivery parks every run).
 
 ## History
 
@@ -118,3 +118,4 @@ Tiny owns five embedded templates — `tiny_plan` (prose plan), `tiny_step` (imp
 | 2026-10-16 | Per-role provider overrides | `dev` / `provider.reviewer` / `tiny.planner` / `tiny.final_review` — per-round model/url/key staging with the provider.reviewer → serving chain; tiny.final_review gates the terminal review (branch pending merge) |
 | 2026-11-04 | Tiny scope narrowing (#51) | Sub-task target-files contract — the parse rejects target-less subtasks, and the cumulative write-scope gate at acceptance parks a diff that leaves the declared scope instead of stripping |
 | 2026-11-11 | Parse salvage (#58) | One parser-AI transcription pass on a deliver-contract-killed parse round (`ParseSalvaged` memo stamp) plus the bracket-closure repair (`ParseQueueRepaired`); parse ownership stays parse-only — no generalized auto-parse |
+| 2026-12-22 | Plan artifact contract | The planner's delivery becomes PLAN.md at the worktree root — one re-ask for a missing file, then park; plan-review re-plan laps resolve through the same artifact face |

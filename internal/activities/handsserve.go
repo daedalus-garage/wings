@@ -64,13 +64,14 @@ import (
 // no hands dependency; the contract pin test holds this mirror to the
 // daemon's decode shape.
 type handsServeRequest struct {
-	RoundID  string            `json:"round_id"`         // caller-minted; multiplexes rounds and keys reattach
-	Session  string            `json:"session"`          // session token (uuid or alias, resolved uuid-first); empty = fresh conversation
-	Worktree string            `json:"worktree"`         // jail root; must exist, must be a dir
-	Prompt   string            `json:"prompt"`           // full user prompt; hands owns no task prompts
-	System   []string          `json:"system,omitempty"` // caller-supplied system additions, before hands' own assembly; nil here
-	Delivery handsDeliverySpec `json:"delivery"`         // the closing tool and the shape of its payload
-	Budget   handsBudgetSpec   `json:"budget"`           // the round's opt-in token cap; 0 = unlimited
+	RoundID       string            `json:"round_id"`         // caller-minted; multiplexes rounds and keys reattach
+	Session       string            `json:"session"`          // session token (uuid or alias, resolved uuid-first); empty = fresh conversation
+	Worktree      string            `json:"worktree"`         // jail root; must exist, must be a dir
+	Prompt        string            `json:"prompt"`           // full user prompt; hands owns no task prompts
+	System        []string          `json:"system,omitempty"` // caller-supplied system additions, before hands' own assembly; nil here
+	SkipToolCheck bool              `json:"skip_tool_check,omitempty"`
+	Delivery      handsDeliverySpec `json:"delivery"` // the closing tool and the shape of its payload
+	Budget        handsBudgetSpec   `json:"budget"`   // the round's opt-in token cap; 0 = unlimited
 }
 
 // handsDeliverySpec mirrors hands's protocol.DeliverySpec.
@@ -900,10 +901,9 @@ func stagedDialTarget(env []string) string {
 // agentResumeArgs composed is gone) send the conversation's session uuid
 // or alias. The one-shot argv has no serve transport and is dropped
 // here (rulings D4/D8): the `round`/`resume <id> --format json` heads are
-// subcommand faces the wire has no channel for; --skip-tool-check is a
-// parsed-but-never-consumed flag in hands — the CLI accepts it for the
-// caller contract only, and the no-tool-call tolerance applies regardless —
-// so dropping it loses nothing; the tiny --sampler k=v knobs ride only
+// subcommand faces the wire has no channel for. The pinned tiny-plan
+// --skip-tool-check contract is the exception: it maps narrowly to the
+// request's SkipToolCheck field below; the tiny --sampler k=v knobs ride only
 // `hands round`'s --sampler flag (never the config file, never the serve
 // wire), so serve rounds run the serving provider's baked defaults. Do not
 // re-add any of it to the frame — a stub speaking wings's own shape is
@@ -939,6 +939,7 @@ func runHandsServeRound(ctx context.Context, env []string, role SessionRole, wor
 	currentID := baseRoundID
 	currentSession := resumeSession
 	reEnsured := false
+	skipToolCheck := slices.Contains(extraArgs, "--skip-tool-check")
 	for attempt := 0; attempt < 4; attempt++ {
 		c, err := dialHandsServe(ctx, handsServeSocketPath(worktreePath))
 		if err != nil {
@@ -955,7 +956,7 @@ func runHandsServeRound(ctx context.Context, env []string, role SessionRole, wor
 		}
 		if err := c.send(ctx, handsServeFrame{V: 1, Op: "start", Request: &handsServeRequest{
 			RoundID: currentID, Session: currentSession, Worktree: worktreePath,
-			Prompt: prompt, Delivery: handsCliDelivery,
+			Prompt: prompt, SkipToolCheck: skipToolCheck, Delivery: handsCliDelivery,
 		}}); err != nil {
 			c.close()
 			return jailResult{}, fmt.Errorf("hands serve start %s: %w", currentID, err)

@@ -2,6 +2,7 @@ package activities
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -1045,6 +1046,50 @@ func TestHandsServeDropsTinySamplerKnobs(t *testing.T) {
 	assertNoArgvTransport(t, transport)
 }
 
+// TestHandsServeSkipToolCheckFrame pins the narrow serve-wire mapping for the
+// tiny planner's one-shot flag: the flag becomes skip_tool_check on that
+// start request, while an ordinary serve round omits the optional field.
+func TestHandsServeSkipToolCheckFrame(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{name: "tiny planner", args: []string{"--skip-tool-check"}, want: true},
+		{name: "ordinary round", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handsServeRoundEnv(t)
+			wt := shortGitRepo(t)
+			t.Cleanup(func() { StopHandsServeDaemon(wt) })
+			transport := stubHandsServeDaemon(t, handsServeScriptOf(round(
+				serveStarted(0, "sess-skip-tool-check").step(),
+				serveDelivered(1, "delivered").step(),
+			)))
+
+			if _, err := runJailedRoundFolders(context.Background(), os.Environ(), "", "hands", wt,
+				"write the plan", nil, tc.args, "", ""); err != nil {
+				t.Fatalf("runJailedRoundFolders: %v", err)
+			}
+
+			start := serveStartFrame(t, transport)
+			var frame struct {
+				Request map[string]json.RawMessage `json:"request"`
+			}
+			if err := json.Unmarshal(start, &frame); err != nil {
+				t.Fatalf("decode start frame: %v", err)
+			}
+			_, present := frame.Request["skip_tool_check"]
+			if present != tc.want {
+				t.Errorf("skip_tool_check present = %v, want %v in %s", present, tc.want, tc.name)
+			}
+			if tc.want && string(frame.Request["skip_tool_check"]) != "true" {
+				t.Errorf("skip_tool_check = %s, want true", frame.Request["skip_tool_check"])
+			}
+		})
+	}
+}
+
 // handsServeRoundEnv is handsNoDeliveryRoundEnv plus the OPENAI_API_BASE
 // alias the argv-pinning tests staged explicitly.
 func handsServeRoundEnv(t *testing.T) {
@@ -1485,16 +1530,17 @@ func TestHandsRoundGenerationArtifactRidesTypedKind(t *testing.T) {
 
 // TestHandsRoundDropsPerRoundExtraArgs pins ruling D4 at the round
 // boundary: the hands-only extras (the tiny planner's pinned
-// `--skip-tool-check` staging) ride the other agents' ai-jail argv and are
-// dropped on the serve path — the wire has no channel for them, and
-// --skip-tool-check is a parsed-but-never-consumed flag in hands (the
-// no-tool-call tolerance applies regardless), so dropping it loses
-// nothing. A staged set therefore neither fails the serve round nor
-// surfaces on the start frame. The drop must never reach a non-hands CLI:
-// an unknown flag would fail those rounds at launch, so their argv keeps
-// the extras off.
+// `--skip-tool-check` staging) ride the other agents' ai-jail argv, and on
+// the serve path only their typed channel exists — the flag maps to the
+// request's skip_tool_check field (pinned in
+// TestHandsServeSkipToolCheckFrame), while the argv transports (`args`,
+// ruling D8's `sampler` knobs) stay off the wire: the wire has no channel
+// for them. A staged set therefore neither fails the serve round nor
+// surfaces argv on the start frame. The drop must never reach a non-hands
+// CLI: an unknown flag would fail those rounds at launch, so their argv
+// keeps the extras off.
 func TestHandsRoundDropsPerRoundExtraArgs(t *testing.T) {
-	t.Run("the hands extras never ride the serve frame", func(t *testing.T) {
+	t.Run("the argv-shaped extras never ride the serve frame", func(t *testing.T) {
 		handsServeRoundEnv(t)
 		wt := shortGitRepo(t)
 		t.Cleanup(func() { StopHandsServeDaemon(wt) })
