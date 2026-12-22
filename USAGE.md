@@ -35,7 +35,7 @@ the help text are kept in agreement.
 | `init` | `[prompt] [tiny]` | — | Generate a fully commented `config-example.yaml` — see command notes below for the profile arguments |
 | `config` | — | — | Print the active configuration (resolved path + every field, the file's pre-defaults view: set values verbatim, absent ones empty) |
 | `version` | — | — | Print the version and exit |
-| `completion` | `bash\|zsh` | — | Print the tab-completion script (eval into your shell rc) — it calls the hidden `__complete` probe, so it self-updates with the binary, and wings writes no files of its own |
+| `completion` | `install\|bash\|zsh` | — | `install` writes the zsh completion onto your fpath (one-time, no rc edits, self-updates with the binary); `bash\|zsh` print the eval script for inspection instead — both call the hidden `__complete` probe |
 
 Global flags: `-c/--config <path>`, `-v/--version`, `-h/--help`. `-c` is
 accepted by every command except `log`, the record-driven worker commands

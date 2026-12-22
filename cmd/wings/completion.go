@@ -13,6 +13,9 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -312,9 +315,10 @@ func complete(words []string) []string {
 			return prefixed(metricsActions, toComplete)
 		}
 	case "completion":
-		// Exactly one shell argument — a second is a usage failure.
+		// Exactly one argument — install, or a shell whose script prints.
+		// A second is a usage failure.
 		if pos+1 == len(typed) {
-			return prefixed(completionShells, toComplete)
+			return prefixed(slices.Concat([]string{"install"}, completionShells), toComplete)
 		}
 	}
 	return nil
@@ -571,4 +575,168 @@ compdef __wings_complete wings
 `
 	}
 	return ""
+}
+
+// completionZshFile is the file name zsh's compinit autoloads: the name
+// itself is the registration, so an install is one file on the fpath and
+// nothing in a shell rc — the package-manager-style install most CLIs ship.
+const completionZshFile = "_wings"
+
+// completionZshBody runs the same __complete probe the eval script does, so
+// the installed completion self-updates with the binary.
+const completionZshBody = `#compdef wings
+__wings_complete() {
+    local -a candidates
+    candidates=(${(f)"$(wings __complete "${words[@]:1}" 2>/dev/null)"})
+    if ((${#candidates})); then
+        compadd -a candidates
+    else
+        _files
+    fi
+}
+__wings_complete "$@"
+`
+
+// installCompletionTo writes the completion into the first directory of
+// fpath that accepts the file, returning its path; nonexistent and
+// unwritable directories are skipped in order.
+func installCompletionTo(fpath []string) (string, error) {
+	for _, dir := range fpath {
+		path := filepath.Join(dir, completionZshFile)
+		if err := os.WriteFile(path, []byte(completionZshBody), 0o644); err != nil {
+			continue // not ours to write — try the next fpath entry
+		}
+		return path, nil
+	}
+	return "", fmt.Errorf("no writable fpath directory found (the eval form still works: eval \"$(wings completion zsh)\")")
+}
+
+// completionFpath returns the user's real zsh fpath by asking an interactive
+// zsh — the rc (oh-my-zsh and friends) is what puts completion directories on
+// it, so there is no knowing them without asking. Bounded like the other
+// probes; lines that are not absolute paths (rc chatter on stdout) are
+// dropped. FPATH is cleared for the probe: an exported FPATH (brew shellenv
+// exports one) lists rc additions that compinit never saw, since it runs
+// before the rc's later fpath edits. The omz custom completions directory
+// leads the list when present: omz puts it on fpath before compinit runs,
+// making it the one location every omz shell registers. Empty means the
+// install has no home to write into.
+func completionFpath() []string {
+	ctx, cancel := context.WithTimeout(context.Background(), completionIDTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "env", "-u", "FPATH", "zsh", "-ic", "print -r -l -- $fpath").Output()
+	if err != nil {
+		return nil
+	}
+	var dirs []string
+	for _, line := range strings.Split(string(out), "\n") {
+		if line = strings.TrimSpace(line); strings.HasPrefix(line, "/") {
+			dirs = append(dirs, line)
+		}
+	}
+	omz := filepath.Join(homeDirOrEmpty(), ".oh-my-zsh", "custom", "completions")
+	if slices.Contains(dirs, omz) {
+		os.MkdirAll(omz, 0o755) // omz fpath-lists it even before it exists
+		dirs = append([]string{omz}, dirs...)
+	}
+	return dirs
+}
+
+// homeDirOrEmpty returns the user's home directory or "" when it cannot be
+// determined.
+func homeDirOrEmpty() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return home
+}
+
+// installCompletion installs the zsh completion on the fpath and prints
+// where it landed. The compinit dumps are cleared afterwards: compinit
+// trusts an existing dump without rescanning fpath, so a newly written
+// completion file would stay invisible to fresh shells until the cache is
+// dropped (the omz cache dump included — the ~/.zcompdump* files it used
+// to write are cleared too, for older omz layouts).
+func installCompletion() error {
+	dirs := completionFpath()
+	path, err := installCompletionTo(dirs)
+	if err != nil {
+		return err
+	}
+	// Retire stale copies from earlier installs (e.g. a directory that sits
+	// on fpath only after compinit has run — the file there never loads and
+	// shadows nothing, but it rots).
+	for _, dir := range dirs {
+		if other := filepath.Join(dir, completionZshFile); other != path {
+			os.Remove(other)
+		}
+	}
+	clearCompletionDumps()
+	fmt.Printf("installed %s — open a new shell to pick it up\n", path)
+	return nil
+}
+
+// stdoutIsTerminal gates the silent self-heal to human invocations: worker
+// daemons and pipelines run detached or redirected, and completion placement
+// is a human-shell concern.
+// ponytail: ModeCharDevice also matches /dev/null — a wasted stat-and-skip
+// there is harmless.
+func stdoutIsTerminal() bool {
+	fi, err := os.Stdout.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+}
+
+// clearCompletionDumps drops the compinit caches so the next shell rescans
+// fpath: compinit trusts an existing dump without rescanning, so a newly
+// written completion file stays invisible to fresh shells until the cache is
+// dropped (the omz cache dump included — the ~/.zcompdump* files it used to
+// write are cleared too, for older omz layouts). Best effort: the next shell
+// regenerates whatever is missing.
+func clearCompletionDumps() {
+	home := homeDirOrEmpty()
+	for _, pattern := range []string{
+		filepath.Join(home, ".zcompdump*"),
+		filepath.Join(home, ".oh-my-zsh", "cache", ".zcompdump*"),
+	} {
+		stale, _ := filepath.Glob(pattern)
+		for _, f := range stale {
+			os.Remove(f)
+		}
+	}
+}
+
+// ensureCompletion keeps the zsh completion file current on every startup —
+// the placement wings gets for free from no package manager: nothing to run
+// post-install, completion is simply there on the next shell after the
+// first run. Best effort and silent: an omz layout is required and any
+// failure is dropped — `wings completion install` remains the explicit path
+// with diagnostics. Returns whether a NEW file was created: a content
+// refresh needs no dump clearing (the dump registers by file name, so the
+// next shell autoloads the fresh body), a new file does.
+func ensureCompletion() bool {
+	home := homeDirOrEmpty()
+	if home == "" {
+		return false
+	}
+	return ensureCompletionIn(filepath.Join(home, ".oh-my-zsh", "custom", "completions"))
+}
+
+// ensureCompletionIn is ensureCompletion's work against one completions
+// directory (test seam).
+func ensureCompletionIn(omz string) bool {
+	path := filepath.Join(omz, completionZshFile)
+	if body, err := os.ReadFile(path); err == nil {
+		if string(body) != completionZshBody {
+			os.WriteFile(path, []byte(completionZshBody), 0o644) // refresh the body
+		}
+		return false
+	}
+	if os.MkdirAll(omz, 0o755) != nil {
+		return false
+	}
+	if os.WriteFile(path, []byte(completionZshBody), 0o644) != nil {
+		return false
+	}
+	return true
 }

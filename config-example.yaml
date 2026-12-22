@@ -859,9 +859,12 @@ metrics:
 # DISAPPROVED cannot vouch for APPROVED — and tiny_parse must keep
 # instructing the
 # parse round to emit the raw TinySubtask JSON array the plan parser reads
-# (unvalidated — check it by hand); tiny_plan's replacement carries no
-# such contract — it is pure generation, a prose plan with no JSON, which
-# the tiny_parse round transcribes. Overrides resolve once per worker
+# (unvalidated — check it by hand); tiny_plan's replacement must keep
+# instructing the planner round to write the plan to PLAN.md at the
+# worktree root with the write tool — that file is the plan's only
+# delivery, the workflow reads it from disk, and the round's prose is
+# narration (unvalidated — check it by hand; a prose-only replacement
+# parks every run on the missing artifact). Overrides resolve once per worker
 # process at startup; rendered prompts are recorded in workflow history,
 # so replacement content is not secret and may live beside this config.
 # prompt: prompts/

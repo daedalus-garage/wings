@@ -222,8 +222,9 @@ func TestCompleteCompletionShells(t *testing.T) {
 		words []string
 		want  []string
 	}{
-		{[]string{"completion", ""}, []string{"bash", "zsh"}},
+		{[]string{"completion", ""}, []string{"bash", "install", "zsh"}},
 		{[]string{"completion", "z"}, []string{"zsh"}},
+		{[]string{"completion", "i"}, []string{"install"}},
 		{[]string{"completion", "tcsh"}, nil},
 		{[]string{"completion", "bash", ""}, nil},
 	} {
@@ -343,6 +344,77 @@ func TestCompletionScript(t *testing.T) {
 	}
 }
 
+// TestCompletionInstallTo pins the fpath install: the completion lands in
+// the first writable directory of the given fpath, skipping missing and
+// unwritable entries, named for compinit's autoload (_wings) and carrying
+// the #compdef header that registers it.
+func TestCompletionInstallTo(t *testing.T) {
+	root := t.TempDir()
+	missing := filepath.Join(root, "missing")
+	locked := filepath.Join(root, "locked")
+	writable := filepath.Join(root, "writable")
+	for _, dir := range []string{locked, writable} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(locked, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o755) })
+
+	path, err := installCompletionTo([]string{missing, locked, writable})
+	if err != nil {
+		t.Fatalf("installCompletionTo: %v", err)
+	}
+	if path != filepath.Join(writable, completionZshFile) {
+		t.Errorf("installed to %q, want %q", path, filepath.Join(writable, completionZshFile))
+	}
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(body), "#compdef wings\n") {
+		t.Errorf("completion body should open with the #compdef registration, got %q", body)
+	}
+	if !strings.Contains(string(body), "__complete") {
+		t.Errorf("completion body should call the __complete probe, got %q", body)
+	}
+	if _, err := installCompletionTo([]string{missing, locked}); err == nil {
+		t.Error("installCompletionTo over an all-unwritable fpath should fail")
+	}
+}
+
+// TestEnsureCompletion pins the silent self-heal: a missing completion file
+// is created and reported (a new file needs the compinit caches cleared),
+// an already-current file is left alone unreported, and a stale body is
+// refreshed in place without reporting.
+func TestEnsureCompletion(t *testing.T) {
+	omz := filepath.Join(t.TempDir(), ".oh-my-zsh", "custom", "completions")
+	path := filepath.Join(omz, completionZshFile)
+
+	if !ensureCompletionIn(omz) {
+		t.Fatal("ensureCompletionIn should report a first-time creation")
+	}
+	if body, err := os.ReadFile(path); err != nil || string(body) != completionZshBody {
+		t.Fatalf("completion file = %q, %v; want the completion body", body, err)
+	}
+
+	if ensureCompletionIn(omz) {
+		t.Error("ensureCompletionIn should not report an already-current file")
+	}
+
+	if err := os.WriteFile(path, []byte("# stale body"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if ensureCompletionIn(omz) {
+		t.Error("ensureCompletionIn should not report a content refresh")
+	}
+	if body, err := os.ReadFile(path); err != nil || string(body) != completionZshBody {
+		t.Fatalf("stale body was not refreshed in place: %q, %v", body, err)
+	}
+}
+
 // TestMainCompleteProbe pins the hidden probe end to end in a subprocess:
 // one candidate per line and nothing else, exit 0, from a directory with no
 // config — the probe answers before flags are parsed or a config is
@@ -418,7 +490,7 @@ func TestMainCompletionCommand(t *testing.T) {
 		t.Errorf("wings completion zsh (missing config) = (exit %d) %q, want the zsh script", code, stdout)
 	}
 
-	const diagnostic = "completion takes bash or zsh"
+	const diagnostic = "completion takes bash, zsh, or install"
 	for _, args := range [][]string{
 		{"completion"},
 		{"completion", "tcsh"},

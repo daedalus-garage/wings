@@ -1178,10 +1178,13 @@ func TestTinyPrompts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("TinyPlan: %v", err)
 	}
-	for _, want := range []string{"ship the widget", "Do not call any tool to hand off or deliver the plan", "Do not emit JSON, arrays, or code fences"} {
+	for _, want := range []string{"ship the widget", "write the plan to PLAN.md at the worktree root", "the prose afterward is narration", "Do not emit JSON, arrays, or code fences"} {
 		if !strings.Contains(plan, want) {
 			t.Errorf("TinyPlan = %q, want it to contain %q", plan, want)
 		}
+	}
+	if strings.Contains(plan, "your final prose message IS the delivery") {
+		t.Errorf("TinyPlan = %q, want the PLAN.md artifact contract instead of prose delivery", plan)
 	}
 	for _, notWant := range []string{`"acceptance_criteria"`, "raw JSON array"} {
 		if strings.Contains(plan, notWant) {

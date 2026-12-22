@@ -1522,6 +1522,13 @@ func brokenResume(err error) bool {
 		!errors.Is(err, ErrAgentNoDelivery) &&
 		!errors.Is(err, ErrAgentDetached) &&
 		!errors.Is(err, ErrAgentIntegration) &&
+		// The jail's unanswerable-input abort: the conversation is healthy
+		// — the agent reached for a tool the sandbox cannot serve — so the
+		// workflow's one rider retry (InputDeniedRider) resumes it; a
+		// silent fresh start here would drop both the rider and the
+		// round's accumulated context before the workflow ever sees the
+		// class.
+		!errors.Is(err, ErrAgentInputDenied) &&
 		!errors.Is(err, context.Canceled) &&
 		!errors.Is(err, context.DeadlineExceeded)
 }

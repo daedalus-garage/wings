@@ -293,7 +293,7 @@ func playServeSteps(conn *websocket.Conn, ctx context.Context, steps []handsServ
 
 // pinnedStartShape reports whether one raw caller frame's request body is
 // hands's protocol.Request decode shape: every key it carries is one of
-// the daemon's seven decoded fields, and `worktree` — the field hands's
+// the daemon's eight decoded fields, and `worktree` — the field hands's
 // checkReq rejects an empty value of — is populated. The shipped
 // regression (a start body of {round_id, args, stdin}) fails on both
 // counts: `args` and `stdin` name no decoded field, and no worktree ever
@@ -307,7 +307,7 @@ func pinnedStartShape(rawFrame []byte) bool {
 	}
 	for k := range frame.Request {
 		switch k {
-		case "round_id", "session", "worktree", "prompt", "system", "delivery", "budget":
+		case "round_id", "session", "worktree", "prompt", "system", "skip_tool_check", "delivery", "budget":
 		default:
 			return false
 		}
@@ -1430,7 +1430,7 @@ func serveStartFrame(t *testing.T, log string) json.RawMessage {
 // assertProtocolRequestPin holds one raw start frame to hands's recorded
 // wire contract: a strict decode (unknown fields refuse — the shipped
 // {round_id, args, stdin} regression's exact face), every present key one
-// of the daemon's seven decoded fields with the always-on six present,
+// of the daemon's eight decoded fields with the always-on six present,
 // worktree and prompt populated (the field whose emptiness killed every
 // serve round before the fix), and the delivery contract byte-identical
 // to hands's cliDelivery().
@@ -1468,7 +1468,7 @@ func assertProtocolRequestPin(t *testing.T, start json.RawMessage, wantWorktree,
 	}
 	pinned := map[string]bool{
 		"round_id": true, "session": true, "worktree": true, "prompt": true,
-		"system": true, "delivery": true, "budget": true,
+		"system": true, "skip_tool_check": true, "delivery": true, "budget": true,
 	}
 	for k := range keys {
 		if !pinned[k] {

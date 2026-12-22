@@ -2366,6 +2366,19 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 		if last := finalOutputLine(out); last != "" && matchesAny(last, integrationFailureMarkers) {
 			return res, apiIntegrationError(selected, out)
 		}
+		// The jail's own unanswerable-input abort is the same final-line
+		// face: ai-jail cancels the agent's request for an input the run
+		// cannot answer, prints the cancel line as its last output, and
+		// exits 1 — an exit-status death with no signal, so the
+		// death-signal and structured-report checks above never shadow it,
+		// and a signal death whose output happens to end on the line still
+		// classifies ErrAgentKilled above. The wrap joins no family
+		// sentinel — the face is the jail's, never the provider's — so no
+		// failover, no dry-hold, and no quota heartbeat fire on it; the
+		// workflow answers it with its own rider retry.
+		if last := finalOutputLine(out); last != "" && matchesAny(last, agentInputDeniedMarkers) {
+			return res, fmt.Errorf("%w: %s", ErrAgentInputDenied, redactSecrets(failureTail(out)))
+		}
 		tail := failureTail(out)
 		if last := finalOutputLine(out); last != "" {
 			tail = last + ": " + tail
@@ -2714,6 +2727,26 @@ var integrationFailureMarkers = []string{
 	"transport channel closed",
 }
 
+// agentInputDeniedMarkers are the exit-time faces ai-jail prints when the
+// jailed agent asked its sandbox for an input the run cannot answer — the
+// jail cancels the request as the round's last output line and exits 1
+// (the recorded shape: an ~18-minute reviewer round lost to one stray
+// Web Search tool call, "Error: Cancelled a request for input this run
+// cannot answer: Web Search"). Matched on the final non-empty output line
+// only (finalOutputLine), the same rule the integration markers hold:
+// the cancel line is an exit-time print, and an agent-authored diff or
+// review prose quoting it mid-output must not mint the class. The set
+// shares no phrase with the exhaustion and integration faces, and a
+// matched line classifies ErrAgentInputDenied — the jail's abort, never a
+// provider event. ponytail: the match IS forgeable — a round whose last
+// printed line quotes the cancel phrase is mislabeled — accepted on the
+// same terms as the sibling faces: the phrase is ai-jail's own exit-time
+// print an agent has no honest reason to end on, and the cost is bounded
+// (one rider retry, then the standing machinery), never silent wrong work.
+var agentInputDeniedMarkers = []string{
+	"cancelled a request for input this run cannot answer",
+}
+
 // errAgentStart marks a jailed round whose agent process never launched —
 // ai-jail itself failed to spawn. It says nothing about any conversation,
 // so the session-resume fallback must not treat it as a dead session.
@@ -2990,6 +3023,25 @@ var ErrAgentSlotsBusy = errors.New("all jailed-agent slots busy")
 // text an agent printed.
 var ErrAgentKilled = errors.New("jailed agent killed by signal")
 
+// ErrAgentInputDenied marks a jailed round ai-jail itself aborted at exit
+// because the agent asked its sandbox for an input the run cannot answer
+// (ai-jail's "Cancelled a request for input this run cannot answer" face;
+// the recorded kill: an ~18-minute reviewer round lost to one stray
+// Web Search call after the work had already passed its probes and suite).
+// The classification is the jail's own final-line print
+// (agentInputDeniedMarkers under finalOutputLine), wrapped below the
+// death-signal and structured-report checks in runJailedRoundFolders, so
+// a signal death keeps ErrAgentKilled and a provider report keeps its own
+// face. The wrap carries the round's failure tail for forensics and joins
+// no family — not ErrAPIExhausted's failover or quota heartbeat (the
+// provider answered fine; the agent's request was the problem), not the
+// killed face's continuation. The workflow answers it with one rider
+// retry (InputDeniedRider) that resumes the recorded conversation and
+// tells the agent to stay inside the sandbox; the durable cure — denying
+// the request to the agent instead of aborting the run — is ai-jail's
+// own, foreign-repo change.
+var ErrAgentInputDenied = errors.New("jailed agent requested an input the jail cannot answer")
+
 // ErrAgentLoop marks a jailed pi round wings killed mid-run because its
 // structured stream showed toolLoopThreshold consecutive identical tool
 // calls — the degenerate livelock a weak model falls into: every call
@@ -3043,10 +3095,11 @@ var ErrAgentStuck = errors.New("jailed agent round stuck")
 // is the live-proven failure mode), not the killed face's continuation
 // reply. The workflow routes it like ErrAgentStuck — park, work preserved
 // on the aborted/ branch, operator restarts via `wings continue` —
-// with two exceptions: the tiny planner seat salvages instead of parking,
-// feeding the stranded prose (the capture envelope below) to the parse
-// round, because a plan round's deliverable IS the prose and the kill did
-// not damage it; and the reviewer seat likewise — its captured prose rides
+// with two exceptions: the tiny planner seat salvages instead of parking —
+// the capture is stamped on the run memo, and under the PLAN.md artifact
+// face it is narration the face discards (the file wins or the one re-ask
+// runs; only the pre-marker ungated face feeds it to the parse round);
+// and the reviewer seat likewise — its captured prose rides
 // the verdict parse → repair into a synthetic verdict (fail-open), for the
 // same reason: a review's deliverable is the prose too. brokenResume
 // excludes it like stuck: a no-delivery kill

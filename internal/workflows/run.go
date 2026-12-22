@@ -364,14 +364,29 @@ type pipelineRun struct {
 	// no-delivery kill into salvage: instead of the park, runAgent stores
 	// the killed round's stranded prose (activities.NoDeliveryCapturedText)
 	// through the pointer and returns the sentinel error for the caller to
-	// route. Set around exactly two rounds — the tiny planner seat, whose
-	// deliverable IS the prose a no-delivery kill strands, and the tiny
-	// parse seat, whose captured prose the tool-parse salvage transcribes
-	// with one parsing-AI call (both see TinyWorkflow); every other stage
-	// leaves it nil and takes the park. A kill with no capture in its
-	// error parks even under the seat: salvaging "" would only move the
-	// park one call frame.
+	// route. Set around the tiny plan phase's rounds — the opening
+	// planner round, its artifact re-ask and the plan-review re-plan lap
+	// (under the PLAN.md face the capture is narration the face discards
+	// — PLAN.md wins or the re-ask runs) — and the tiny parse seat, whose
+	// captured prose the tool-parse salvage transcribes with one
+	// parsing-AI call (all see TinyWorkflow); every other stage leaves it
+	// nil and takes the park. A kill with no capture in its error parks
+	// even under the seat: salvaging "" would only move the park one call
+	// frame — unless noDeliveryDefer hands the park back to the caller
+	// (the tiny plan artifact face's one resume continuation runs before
+	// anything terminal records).
 	noDeliverySalvage *string
+
+	// noDeliveryDefer, when set alongside noDeliverySalvage, opts the
+	// next agent round's capture-less no-delivery kill out of runAgent's
+	// park: the raw sentinel returns to the caller, which owns the
+	// terminal decision (TinyWorkflow's plan artifact face re-asks once
+	// for PLAN.md and parks only on the re-ask's own death). Set for the
+	// tiny plan phase's PLAN.md-gated rounds — the opening planner round,
+	// its artifact re-ask, and the plan-review re-plan lap — and cleared
+	// with the seat; every other stage parks inside runAgent exactly as
+	// before.
+	noDeliveryDefer bool
 
 	// skillDevReviewSessions and skillTestReviewSessions chain each entry
 	// of the run's review_skill_list to its own reviewer conversation —
@@ -1092,6 +1107,12 @@ func (r *pipelineRun) runAgent(prompt string, stage string, role activities.Sess
 	// latch untouched; a first attempt that lands straight into a busy
 	// slot must not inherit another phase's recorded conversation.
 	retryAttempt := false
+	// Latched once a round died to the jail's unanswerable-input abort
+	// (ErrAgentInputDenied) and has been retried with the sandbox-scope
+	// rider (activities.InputDeniedRider appended to the prompt): the
+	// retry is once per round — a repeat is the agent refusing the
+	// boundary, and the standing machinery below owns it.
+	inputDeniedRetry := false
 	// The tester round's own suite self-run command, empty unless the one
 	// variadic arm carries it (runAgentSelfTest's contract — a misdirected
 	// arm on another role is dropped, never leaked into a dev round's
@@ -1171,14 +1192,43 @@ func (r *pipelineRun) runAgent(prompt string, stage string, role activities.Sess
 			// instead — the tiny planner seat consumes it (see
 			// TinyWorkflow) rather than parking on its own deliverable.
 			// A salvage-armed kill without a capture parks anyway:
-			// salvaging "" would only move the park one call frame.
+			// salvaging "" would only move the park one call frame —
+			// unless noDeliveryDefer hands that park to the caller (the
+			// tiny plan artifact face: its one resume continuation runs
+			// before anything terminal records).
 			if r.noDeliverySalvage != nil {
 				if text := activities.NoDeliveryCapturedText(err); text != "" {
 					*r.noDeliverySalvage = text
 					return activities.AgentRunResult{}, err
 				}
+				if r.noDeliveryDefer {
+					// The artifact face's zero-capture kill: the caller
+					// re-asks once for the delivery artifact before any
+					// terminal record exists — parking here would spend
+					// the run's park before that continuation runs.
+					return activities.AgentRunResult{}, err
+				}
 			}
 			return activities.AgentRunResult{}, r.park(noDeliveryParkReason(stage, err))
+		}
+		if !killed && isAgentInputDenied(err) && !inputDeniedRetry {
+			// The jail cancelled the round's request for an input it
+			// cannot answer — the recorded kill burned an 18-minute
+			// review round on one stray Web Search call. Retry the round
+			// once with the rider naming the sandbox's boundary; the
+			// conversation resumes (no freshRetry, session untouched)
+			// instead of restarting from zero. The attempt launched, so
+			// the retry may license the recorded-session fallback like
+			// any other looping path; a second input-denied death falls
+			// through to the standing machinery below. Above the
+			// exhaustion match on purpose: the rider retry, never the
+			// quota heartbeat, answers this face.
+			inputDeniedRetry = true
+			retryAttempt = true
+			prompt += activities.InputDeniedRider
+			r.logger.Warn("Jail cancelled an unanswerable input request; retrying the round once with the sandbox-scope rider",
+				"Stage", stage, "Error", err)
+			continue
 		}
 		if !killed && isAgentAPIError(err) {
 			if herr := r.apiBackoff(err, stage); herr != nil {
@@ -1333,6 +1383,12 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 	// records no session id back, so *opts.session still names the dead
 	// conversation.
 	freshRetry := false
+	// One input-denied retry (the ErrAgentInputDenied reaction): the jail
+	// cancelled a request the round cannot get answered; the retry rides
+	// the sandbox-scope rider once (ReviewInput.InputDeniedRetry) while
+	// the conversation resumes as usual, then the standing machinery owns
+	// any repeat.
+	inputDeniedRetry := false
 	// The unchanged-diff swift review (probe once per round: no agent runs
 	// between this loop's retries, so the diff cannot change mid-round).
 	// When this reviewer's previous round ended changes-requested and the
@@ -1468,6 +1524,9 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 			BaseDeliverableAnchor: r.worktree.BaseDeliverableAnchor,
 			// Api-error fresh start, latched by the exhaustion branch below.
 			FreshRetry: freshRetry,
+			// The input-denied retry's rider (ErrAgentInputDenied
+			// reaction), latched once by the branch below.
+			InputDeniedRetry: inputDeniedRetry,
 		}).Get(r.ctx, &result)
 		if err == nil {
 			r.reviewTimeouts = 0
@@ -1667,6 +1726,22 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 			// the park preserves the round for the operator instead of
 			// re-running it into the same kill.
 			return result, r.park(fmt.Sprintf("reviewer round killed on a no-delivery watchdog (focus %q): %v", focus, err))
+		}
+		if !killed && isAgentInputDenied(err) && !inputDeniedRetry {
+			// The jail cancelled the reviewer's request for an input it
+			// cannot answer — the recorded kill took an 18-minute review
+			// with it. Retry the round once with the sandbox-scope rider
+			// (ReviewInput.InputDeniedRetry; the activity appends
+			// activities.InputDeniedRider to the staged prompt after the
+			// framing): the conversation resumes through the untouched
+			// session machinery, and a second input-denied death falls
+			// through to the standing machinery below. Above the prompt-
+			// overflow and exhaustion matches on purpose: the rider
+			// retry, never the heartbeat, answers this face.
+			inputDeniedRetry = true
+			r.logger.Warn("Jail cancelled an unanswerable input request; retrying the review once with the sandbox-scope rider",
+				"Focus", focus, "Error", err)
+			continue
 		}
 		if !killed && isPromptOverflow(err) {
 			// A prompt that cannot fit the serving model's context is a

@@ -193,8 +193,10 @@ func TestParkWithoutSuiteCommandRecordsUnvalidated(t *testing.T) {
 // conversation on a stuck plan round. The park is the only terminal
 // transition the plan-review half of the gate can surface at — the run
 // has no sub-task yet, so no approve-side check exists before it — and a
-// park is the workflow's own terminal state either way.
-func parkOnStuckPlanRun(t *testing.T) (*testsuite.TestWorkflowEnvironment, *agentRecorder, *reviewerRecorder, *suiteRecorder) {
+// park is the workflow's own terminal state either way. The stubbed
+// worktree comes back too: it is a real per-test directory (stubTinyRun),
+// so pins that read the recorded dispatches' worktree compare against it.
+func parkOnStuckPlanRun(t *testing.T) (*testsuite.TestWorkflowEnvironment, *agentRecorder, *reviewerRecorder, *suiteRecorder, string) {
 	t.Helper()
 	env, agents, reviews, suites, _ := stubTinyRun(t)
 	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
@@ -208,7 +210,7 @@ func parkOnStuckPlanRun(t *testing.T) (*testsuite.TestWorkflowEnvironment, *agen
 	reviews.stub = []activities.ReviewResult{
 		{Approved: false, Comments: "the plan skips the error path"},
 	}
-	return env, agents, reviews, suites
+	return env, agents, reviews, suites, agents.worktree
 }
 
 // TestReviewerCompletionStampsSuiteGate pins the defect class the
@@ -310,7 +312,7 @@ func TestReviewerCompletionStampsSuiteGate(t *testing.T) {
 // execution the plan-review pin forbids. The plain park error proves the
 // guard.
 func TestPlanReviewDoesNotStaleSuiteGate(t *testing.T) {
-	env, _, reviews, suites := parkOnStuckPlanRun(t)
+	env, _, reviews, suites, wt := parkOnStuckPlanRun(t)
 	// Arm the gate, so a wrongly-stamped plan review would fire the
 	// park's force-run (the pre-guard shape this pin forbids).
 	env.OnGetVersion(suiteFreshnessChangeID, workflow.DefaultVersion, 1).Return(workflow.Version(1))
@@ -340,7 +342,7 @@ func TestPlanReviewDoesNotStaleSuiteGate(t *testing.T) {
 	if len(suites.runs) != 1 {
 		t.Fatalf("suite ran %d times, want 1 (the preflight baseline alone; a late plan review stales no gate)", len(suites.runs))
 	}
-	if got := suites.runs[0]; got.Command != "go test ./..." || got.WorktreePath != "/wt/issue-42" {
+	if got := suites.runs[0]; got.Command != "go test ./..." || got.WorktreePath != wt {
 		t.Errorf("suite run = %+v, want the resolved command in the run's worktree", got)
 	}
 	env.AssertExpectations(t)

@@ -1022,10 +1022,11 @@ type tinyPlanData struct {
 }
 
 // TinyPlan builds the tiny flow's planner opener: the task, deconstructed
-// in prose into a strictly ordered queue of atomic sub-tasks. Pure
-// generation — no JSON contract; transcription into the machine queue is
-// the parse round's job (TinyParse). bugDir is the configured
-// out-of-scope-bug filing folder; empty drops the bug policy.
+// into a strictly ordered queue of atomic sub-tasks, delivered as the
+// PLAN.md file at the worktree root (the workflow reads the artifact; the
+// round's prose reply is narration). No JSON contract; transcription into
+// the machine queue is the parse round's job (TinyParse). bugDir is the
+// configured out-of-scope-bug filing folder; empty drops the bug policy.
 func TinyPlan(task, bugDir string) (string, error) {
 	return render("tiny_plan", tinyPlanData{task, bugDir})
 }

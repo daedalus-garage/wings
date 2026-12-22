@@ -110,7 +110,7 @@ var promptScaffoldRoles = map[string]string{
 	"investigate_fix":  "docs-review comments fed back into the investigation conversation",
 	"refactor":         "the behavior-frozen refactor opener",
 	"refactor_fix":     "the frozen suite's red output or review comments fed back",
-	"tiny_plan":        "the tiny planner's opener: the task deconstructed in prose into a strictly ordered sub-task plan",
+	"tiny_plan":        "the tiny planner's opener: the task deconstructed into a strictly ordered sub-task plan, delivered as PLAN.md at the worktree root",
 	"tiny_parse":       "the parse round transcribing the plan into the raw sub-task JSON the loop executes",
 	"tiny_parse_reask": "the parse round's one strict re-ask: the parse failure, delivered into the parse conversation",
 	"tiny_step":        "one sub-task's worker prompt, in the dev conversation that already carries the plan",

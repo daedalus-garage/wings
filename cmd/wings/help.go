@@ -43,8 +43,8 @@ UTILITY COMMANDS
               flags: none
   version     Print the version and exit
               flags: none
-  completion  Print the bash or zsh tab-completion script (eval into your rc)
-              arguments: bash|zsh
+  completion  Install shell tab completion (fpath file, no rc edits) or print the eval script
+              arguments: install|bash|zsh
 
 GLOBAL FLAGS
   -c, --config <path>   Path to config file (./config.yaml, ./.wings/config.yaml, or ~/.config/wings/config.yaml);
@@ -54,6 +54,7 @@ GLOBAL FLAGS
   -h, --help            Show this help message
 
 EXAMPLES
+  $ wings completion install            # one-time: tab completion for zsh, no rc edits
   $ wings run ./my-repo 42 "Add /health endpoint"
   $ wings guide wings-42 "Focus on the database migration first"
   $ wings worker restart all
@@ -1082,24 +1083,24 @@ EXAMPLE
 USAGE
   wings version | wings -v | wings --version
 `,
-	"completion": `wings completion — print a shell tab-completion script.
+	"completion": `wings completion — install shell tab completion (no rc edits).
 
 USAGE
+  wings completion install
   wings completion bash|zsh
 
-Prints the tab-completion installer for the named shell. The whole install
-is one eval in a shell rc (wings writes no files):
+install writes the zsh completion file onto your fpath — the same
+package-manager-style install most CLIs ship: one _wings file compinit
+autoloads, nothing in .zshrc. bash|zsh print the eval-installer script for
+inspection instead of installing anything.
 
-  eval "$(wings completion bash)"     # in .bashrc
-  eval "$(wings completion zsh)"      # in .zshrc
-
-On every tab press the script asks the hidden "wings __complete" probe
+On every tab press the completion asks the hidden "wings __complete" probe
 what can come next — commands, worker actions, worker restart targets,
 live workflow ids (one bounded Temporal query per tab press; a dead
-Temporal answers empty), init's profiles, completion's shells, and
+Temporal answers empty), init's profiles, completion's arguments, and
 flags — and falls back to the shell's own file completion when the probe
 answers nothing (which serves -f/--file values and paths). The candidate
-logic lives in the binary the script calls, so an installed script
+logic lives in the binary the completion calls, so an installed completion
 self-updates with it: a command or flag added to wings is completed
 without reinstalling anything.
 `,

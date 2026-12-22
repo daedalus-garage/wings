@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -34,9 +36,21 @@ const twoSubtaskPlan = `[{"id":1,"type":"implement","target_files":["adder.go"],
 func stubTinyRun(t *testing.T) (*testsuite.TestWorkflowEnvironment, *agentRecorder, *reviewerRecorder, *suiteRecorder, *scopeRecorder) {
 	t.Helper()
 	env := newTestEnv(t)
+	// The stub worktree is a real per-test directory: the plan-artifact
+	// face reads PLAN.md under it via a workflow.SideEffect, so the path
+	// must exist on disk and stay test-scoped (never a host path like
+	// /wt/issue-42). Tests stage the artifact by writing agents.worktree.
+	wt := t.TempDir()
 	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
-		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
-	agents := &agentRecorder{env: env}
+		Return(activities.WorktreeOutput{WorktreePath: wt}, nil)
+	// The plan-artifact face reads PLAN.md under the worktree, so the stub
+	// stages the shared prose plan as the artifact — the plan phase's
+	// delivery contract. Tests pinning the missing-artifact face remove it;
+	// tests asserting other plan text overwrite it before the run.
+	if err := os.WriteFile(filepath.Join(wt, "PLAN.md"), []byte(twoSubtaskProsePlan), 0o600); err != nil {
+		t.Fatalf("write PLAN.md: %v", err)
+	}
+	agents := &agentRecorder{env: env, worktree: wt}
 	agents.record()
 	reviews := &reviewerRecorder{env: env}
 	reviews.record()
@@ -1266,7 +1280,9 @@ func TestTinyWorkflowPlanReview(t *testing.T) {
 		env, agents, reviews, _, _ := stubTinyRun(t)
 		agents.script = []agentStep{
 			{result: activities.AgentRunResult{Text: twoSubtaskProsePlan, SessionID: "dev-1"}},
-			{result: activities.AgentRunResult{Text: revisedPlan, SessionID: "dev-1"}},
+			// The re-plan round's revision is delivered as PLAN.md — the
+			// artifact face reads the file, never the lap's terminal reply.
+			{result: activities.AgentRunResult{Text: revisedPlan, SessionID: "dev-1"}, artifact: revisedPlan},
 			{result: activities.AgentRunResult{Text: oneSubtaskQueue, SessionID: "dev-2"}},
 			{result: activities.AgentRunResult{Text: "step one done", SessionID: "dev-3"}},
 		}
@@ -1703,23 +1719,23 @@ func runTinyErr(t *testing.T, env *testsuite.TestWorkflowEnvironment) error {
 	return env.GetWorkflowError()
 }
 
-// tinySalvageQueue is the parse round's reply transcribing the salvaged
-// prose plan: one sub-task, so the loop converges after its first green
-// round.
+// tinySalvageQueue is the parse round's reply transcribing the plan: one
+// sub-task, so the loop converges after its first green round.
 const tinySalvageQueue = `[{"id":1,"type":"implement","target_files":["adder.go"],"description":"add the adder","acceptance_criteria":["adder.go defines Add","Add(2,2) returns 4"]}]`
 
-// TestTinyWorkflowNoDeliverySalvage pins the salvage seat: the planner round
-// is the one stage armed with the salvage pointer, so a deliver-contract
-// kill whose envelope carries the stranded plan feeds the prose to the parse
-// round instead of parking — a plan round's deliverable IS the prose, and
-// the kill did not damage it. The kill is never re-run, the salvage is
-// stamped on the run memo (run-visible, where a maintainer answers "why did
-// the parse round read salvaged prose?"), and the implementation rounds
-// open the dev conversation cold — the killed round never returned a
-// session to chain. A kill without a capture parks even under the seat:
-// salvaging "" would only move the park one call frame.
+// TestTinyWorkflowNoDeliverySalvage pins the plan round's salvage seat: the
+// planner round is the one stage armed with the salvage pointer, so a
+// deliver-contract kill never fails the run outright. Under the artifact
+// face the captured prose is narration — stamped on the run memo (the
+// run-visible record a maintainer reads for "why did the deliver contract
+// kill?") and then discarded: review and parsing read PLAN.md, and the
+// staged artifact carries the plan text the parse pin reads. The kill is
+// never re-run, and the implementation rounds open the dev conversation
+// cold — the killed round never returned a session to chain. A kill
+// without a capture parks on the artifact face's recovery, not the salvage
+// (the sibling subtest pins that shape).
 func TestTinyWorkflowNoDeliverySalvage(t *testing.T) {
-	t.Run("a captured kill feeds the parse round", func(t *testing.T) {
+	t.Run("a captured kill does not fail the run", func(t *testing.T) {
 		env, agents, reviews, suites, _ := stubTinyRun(t)
 		env.OnUpsertMemo(map[string]interface{}{"PlanProseSalvaged": true}).Return(nil).Once()
 		agents.script = []agentStep{
@@ -1746,7 +1762,7 @@ func TestTinyWorkflowNoDeliverySalvage(t *testing.T) {
 			t.Errorf("parse SessionID = %q, want empty (the parse round always opens fresh)", got)
 		}
 		if p := parse.Prompt; !strings.Contains(p, tinySalvagePlanText) || strings.Contains(p, "PLANNER") {
-			t.Errorf("parse prompt should carry the salvaged prose under the parse template, never a planner re-run, got:\n%s", p)
+			t.Errorf("parse prompt should carry the plan text (the staged PLAN.md — the kill's capture is narration) under the parse template, never a planner re-run, got:\n%s", p)
 		}
 		if got := agents.inputs[2].SessionID; got != "" {
 			t.Errorf("step SessionID = %q, want empty — the killed round never returned a session, so the dev conversation opens cold", got)
@@ -1761,23 +1777,34 @@ func TestTinyWorkflowNoDeliverySalvage(t *testing.T) {
 
 	t.Run("a kill without a capture parks", func(t *testing.T) {
 		env, agents, reviews, _, _ := stubTinyRun(t)
+		// The stub stages PLAN.md; this subtest pins the missing-artifact
+		// park — the plan kill returns to the face un-parked, the re-ask
+		// dies, and the still-missing artifact parks.
+		if err := os.Remove(filepath.Join(agents.worktree, "PLAN.md")); err != nil {
+			t.Fatalf("remove PLAN.md: %v", err)
+		}
 		env.OnUpsertMemo(map[string]interface{}{"PlanProseSalvaged": true}).Never()
 		agents.script = []agentStep{
+			{err: errNoDeliveryBareStub},
 			{err: errNoDeliveryBareStub},
 		}
 
 		err := runTinyErr(t, env)
 		for _, want := range []string{
 			ErrAwaitingMaintainer.Error(),
-			"planner round:",
+			// The park is the re-ask round's own no-delivery kill, recorded
+			// by the shared watchdog wording — the killed plan round never
+			// parks (the artifact face owns its recovery), and the re-ask
+			// stage tag is the artifact re-ask's own.
+			`agent round killed on a no-delivery watchdog (stage "tiny-plan-artifact-reask")`,
 			errNoDeliveryBareStub.Error(),
 		} {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("park error %q should contain %q", err, want)
 			}
 		}
-		if len(agents.inputs) != 1 {
-			t.Errorf("agent ran %d times, want 1 — the kill parks without spending a parse round on an empty salvage", len(agents.inputs))
+		if len(agents.inputs) != 2 {
+			t.Errorf("agent ran %d times, want 2 (killed plan, the one artifact re-ask — the re-ask's death parks) — the kill parks without spending a parse round on an empty salvage", len(agents.inputs))
 		}
 		if len(reviews.inputs) != 0 {
 			t.Errorf("reviewer ran %d times, want 0 (nothing to review without a queue)", len(reviews.inputs))
@@ -1786,6 +1813,72 @@ func TestTinyWorkflowNoDeliverySalvage(t *testing.T) {
 		// expectation can never be met on a park path that runs no review
 		// (the tiny parse-retry park tests omit it for the same reason).
 	})
+}
+
+// TestTinyWorkflowPlanArtifactTerminal pins the PLAN.md terminal contract:
+// a no-delivery planner ending is usable when the artifact exists, and the
+// artifact contents—not the round's terminal reply—feed review and parsing.
+func TestTinyWorkflowPlanArtifactTerminal(t *testing.T) {
+	env, agents, reviews, suites, _ := stubTinyRun(t)
+	plan := "# Plan\n\nUse the artifact text.\n"
+	if err := os.WriteFile(filepath.Join(agents.worktree, "PLAN.md"), []byte(plan), 0o600); err != nil {
+		t.Fatalf("write PLAN.md: %v", err)
+	}
+	agents.script = []agentStep{
+		{err: errNoDeliveryBareStub},
+		{result: activities.AgentRunResult{Text: tinySalvageQueue, SessionID: "dev-2"}},
+		{result: activities.AgentRunResult{Text: "step one done", SessionID: "dev-3"}},
+	}
+	// The plan review approves up front; the sub-task review (the run's
+	// terminal round) repeats the verdict from the stub.
+	reviews.script = []reviewStep{{result: activities.ReviewResult{Approved: true}}}
+	reviews.stub = []activities.ReviewResult{{Approved: true}}
+	suites.script = []suiteStep{
+		{result: activities.TestResult{Passed: true, Logs: "ok"}},
+		{result: activities.TestResult{Passed: true, Logs: "ok"}},
+	}
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("wings/issue-42-1", nil).Once()
+
+	branch, err := runTiny(t, env)
+	if err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	if branch != "wings/issue-42-1" {
+		t.Fatalf("branch = %q, want finalized branch", branch)
+	}
+	if len(agents.inputs) < 2 || !strings.Contains(agents.inputs[1].Prompt, plan) {
+		t.Errorf("parse prompt does not carry PLAN.md contents %q: %+v", plan, agents.inputs)
+	}
+	if len(reviews.inputs) == 0 || !strings.Contains(reviews.inputs[0].Focus, plan) {
+		t.Errorf("review focus does not carry PLAN.md contents %q: %+v", plan, reviews.inputs)
+	}
+}
+
+// TestTinyWorkflowPlanArtifactResume pins the missing-artifact recovery:
+// exactly one planner continuation asks for PLAN.md, then a second missing
+// artifact parks instead of repeatedly spending planner rounds.
+func TestTinyWorkflowPlanArtifactResume(t *testing.T) {
+	env, agents, reviews, _, _ := stubTinyRun(t)
+	// The stub stages PLAN.md; this test pins the missing-artifact face.
+	if err := os.Remove(filepath.Join(agents.worktree, "PLAN.md")); err != nil {
+		t.Fatalf("remove PLAN.md: %v", err)
+	}
+	agents.script = []agentStep{{err: errNoDeliveryBareStub}, {err: errNoDeliveryBareStub}}
+
+	err := runTinyErr(t, env)
+	if err == nil || !strings.Contains(err.Error(), errNoDeliveryBareStub.Error()) {
+		t.Fatalf("workflow error = %v, want the second no-delivery park", err)
+	}
+	if len(agents.inputs) != 2 {
+		t.Fatalf("planner ran %d times, want exactly one resume continuation", len(agents.inputs))
+	}
+	if !strings.Contains(agents.inputs[1].Prompt, "PLAN.md") {
+		t.Errorf("resume prompt = %q, want a PLAN.md request", agents.inputs[1].Prompt)
+	}
+	if len(reviews.inputs) != 0 {
+		t.Errorf("reviewer ran %d times, want none before PLAN.md exists", len(reviews.inputs))
+	}
 }
 
 // salvageRecorder captures every TinyParseSalvageActivity dispatch — the

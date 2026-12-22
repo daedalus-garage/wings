@@ -366,7 +366,11 @@ func TestWatchTranscriptsStopsWhenClosed(t *testing.T) {
 // would put a second driver on it), a local-integration
 // failure (same ruled face: the dead MCP transport, hook, or missing
 // ai-memory command is there regardless of which conversation serves the
-// round), a cancelled or expired context — keeps the round as it is.
+// round), the jail's unanswerable-input abort (the conversation is
+// healthy — the agent reached for a tool the sandbox cannot serve — so
+// the workflow's one rider retry resumes it; a silent fresh start would
+// drop both the rider and the round's accumulated context), a cancelled
+// or expired context — keeps the round as it is.
 func TestBrokenResume(t *testing.T) {
 	cases := []struct {
 		name string
@@ -384,6 +388,7 @@ func TestBrokenResume(t *testing.T) {
 		{"no-delivery round", fmt.Errorf("wrap: %w", ErrAgentNoDelivery), false},
 		{"detached round", fmt.Errorf("wrap: %w", ErrAgentDetached), false},
 		{"local-integration failure", fmt.Errorf("wrap: %w", ErrAgentIntegration), false},
+		{"input-denied abort", fmt.Errorf("wrap: %w", ErrAgentInputDenied), false},
 		{"cancelled", fmt.Errorf("wrap: %w", context.Canceled), false},
 		{"deadline exceeded", context.DeadlineExceeded, false},
 	}
