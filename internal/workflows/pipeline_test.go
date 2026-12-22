@@ -3343,6 +3343,15 @@ var errSlotStub = fmt.Errorf("%w: no slot freed within 5m0s", activities.ErrAgen
 // matched by substring across the worker→workflow boundary.
 var errStuckStub = fmt.Errorf("%w: hands round died on a stuck kill: no wire events for 14m0s", activities.ErrAgentStuck)
 
+// errInputDeniedStub is the jail's own unanswerable-input abort as the
+// workflow sees it: the ErrAgentInputDenied sentinel wrapped the way the
+// activities wrap it ("run jailed:" is runJailed's prefix; the tail is the
+// round's failure output ending on the jail's cancel line — the recorded
+// kill: an ~18-minute reviewer round lost to one stray Web Search call),
+// matched by substring across the worker→workflow boundary.
+var errInputDeniedStub = fmt.Errorf("run jailed: %w: exit status 1: Error: Cancelled a request for input this run cannot answer: Web Search",
+	activities.ErrAgentInputDenied)
+
 // TestFeatureDevWorkflowQuotaHeartbeatRecovers pins the pause semantics: an
 // exhausted round is retried unchanged after an hourly heartbeat, the streak
 // budget resets on any completed round (a later exhaustion gets a full five
@@ -3934,6 +3943,226 @@ func TestIsAPIExhaustionExcludesAuthConfigFace(t *testing.T) {
 	if isAPIExhaustion(errAuthConfigStub) {
 		t.Errorf("isAPIExhaustion(%v) = true, want false — the auth/config label never speaks the exhaustion wording", errAuthConfigStub)
 	}
+}
+
+// TestIsAgentInputDenied pins the input-denied dispatch gate: the jail's
+// unanswerable-input abort travels as error text alone (a temporal
+// ApplicationError carries no wrapped sentinel — errSuiteRunnerMissingStub's
+// recorded contract), so the sentinel's message is the match; the sibling
+// faces — a killed round, the provider family (quota, integration,
+// auth/config, typed kinds), stuck, slot wait, no-delivery, static
+// overflow — and an ordinary failure never match it.
+func TestIsAgentInputDenied(t *testing.T) {
+	textOnlyStub := fmt.Errorf("activity failed: %s: exit status 1: Error: Cancelled a request for input this run cannot answer: Web Search",
+		activities.ErrAgentInputDenied.Error())
+	boundaryStub := temporal.NewApplicationError(
+		"run jailed: "+activities.ErrAgentInputDenied.Error()+": exit status 1: Error: Cancelled a request for input this run cannot answer: Web Search",
+		"")
+	for _, c := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"input-denied wrap", errInputDeniedStub, true},
+		{"input-denied text alone", textOnlyStub, true},
+		{"input-denied across the boundary", boundaryStub, true},
+		{"killed round", errKilledStub, false},
+		{"quota exhaustion", errQuotaStub, false},
+		{"typed exhausted kind", errTypedExhaustedStub, false},
+		{"integration face", errIntegrationStub, false},
+		{"auth/config face", errAuthConfigStub, false},
+		{"stuck round", errStuckStub, false},
+		{"slot wait", errSlotStub, false},
+		{"no-delivery kill", errNoDeliveryBareStub, false},
+		{"window preflight refusal", errOverWindowStub, false},
+		{"ordinary failure", errAgentStub, false},
+		{"no error", nil, false},
+	} {
+		if got := isAgentInputDenied(c.err); got != c.want {
+			t.Errorf("isAgentInputDenied(%s) = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// TestFeatureDevWorkflowInputDeniedRetriesWithRider pins the run-level
+// reaction (the Q1 ruling): a dev round the jail killed on an
+// unanswerable input request is retried ONCE, the same round, with the
+// sandbox-scope rider appended to its prompt — the conversation resumes
+// (no fresh start, session untouched; a fresh start would drop both the
+// rider and the round's accumulated context), the rider answers the face
+// (never the quota heartbeat — no backoff sleep), and the latch is per
+// round: the next round's prompt carries no rider.
+func TestFeatureDevWorkflowInputDeniedRetriesWithRider(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	rec := &agentRecorder{env: env, script: []agentStep{
+		{err: errInputDeniedStub},
+	}}
+	rec.record()
+
+	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{{Approved: true}}}
+	rev.record()
+	stubTestPhase(env)
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("wings/issue-42-1", nil).Once()
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v — the rider retry must land green (no heartbeat, no park)", err)
+	}
+	if len(rec.inputs) != 3 {
+		t.Fatalf("agent rounds = %d, want 3 (the retried implement round, then the tests round)", len(rec.inputs))
+	}
+	if rec.inputs[1].Prompt != rec.inputs[0].Prompt+activities.InputDeniedRider {
+		t.Errorf("the retry must ride the sandbox-scope rider on the same prompt:\n%q\n!=\n%q + rider",
+			rec.inputs[1].Prompt, rec.inputs[0].Prompt)
+	}
+	if rec.inputs[1].FreshRetry {
+		t.Error("the input-denied retry must resume the recorded conversation (FreshRetry false), not restart from zero")
+	}
+	if rec.inputs[1].SessionID != rec.inputs[0].SessionID {
+		t.Errorf("the retry must keep the session selection untouched: %q != %q", rec.inputs[1].SessionID, rec.inputs[0].SessionID)
+	}
+	if !rec.inputs[1].RetryAttempt {
+		t.Error("the retry must ride as a retry attempt (AgentRunInput.RetryAttempt)")
+	}
+	if strings.Contains(rec.inputs[2].Prompt, activities.InputDeniedRider) {
+		t.Errorf("the rider is once per round — the tests round must not inherit it: %q", rec.inputs[2].Prompt)
+	}
+	var branch string
+	if err := env.GetWorkflowResult(&branch); err != nil {
+		t.Fatalf("workflow result: %v", err)
+	}
+	if branch != "wings/issue-42-1" {
+		t.Errorf("workflow result = %q, want the preserved branch name", branch)
+	}
+	env.AssertExpectations(t)
+}
+
+// TestFeatureDevWorkflowInputDeniedRetryIsOnce pins the retry's budget: a
+// second input-denied death on the rider retry falls through to the
+// standing machinery — no second rider, no loop. With no recorded session
+// to fall back on, the round error surfaces and the workflow fails with
+// the classified face, exactly two rounds run.
+func TestFeatureDevWorkflowInputDeniedRetryIsOnce(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	rec := &agentRecorder{env: env, script: []agentStep{
+		{err: errInputDeniedStub},
+		{err: errInputDeniedStub},
+	}}
+	rec.record()
+
+	stubTestPhase(env)
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+
+	err := env.GetWorkflowError()
+	if err == nil {
+		t.Fatal("want the workflow to fail once the rider retry dies the same death")
+	}
+	if !strings.Contains(err.Error(), activities.ErrAgentInputDenied.Error()) {
+		t.Errorf("the standing machinery owns the repeat — the classified round error surfaces: %q", err)
+	}
+	if len(rec.inputs) != 2 {
+		t.Errorf("agent rounds = %d, want 2 (one rider retry, then the fall-through — never a second)", len(rec.inputs))
+	}
+	env.AssertExpectations(t)
+}
+
+// TestFeatureDevWorkflowReviewerInputDeniedRetriesWithRider pins the
+// reviewer seat of the reaction (the recorded kill's own shape — an
+// ~18-minute review round lost to one stray Web Search call): the reviewer
+// round dies input-denied once and is retried with
+// ReviewInput.InputDeniedRetry set (the activity appends the rider to the
+// staged prompt), the conversation resuming through the untouched session
+// machinery (no FreshRetry), and the retry lands the verdict.
+func TestFeatureDevWorkflowReviewerInputDeniedRetriesWithRider(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	rec := &agentRecorder{env: env}
+	rec.record()
+
+	rev := &reviewerRecorder{env: env, script: []reviewStep{
+		{err: errInputDeniedStub},
+	}, stub: []activities.ReviewResult{{Approved: true}}}
+	rev.record()
+	stubTestPhase(env)
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("wings/issue-42-1", nil).Once()
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v — the reviewer's rider retry must land the verdict", err)
+	}
+	var devInputs []activities.ReviewInput
+	for _, in := range rev.inputs {
+		if in.Role == activities.RoleDevReview {
+			devInputs = append(devInputs, in)
+		}
+	}
+	if len(devInputs) != 2 {
+		t.Fatalf("code-review rounds = %d, want 2 (the input-denied death, then the rider retry)", len(devInputs))
+	}
+	if devInputs[0].InputDeniedRetry {
+		t.Error("the first attempt must not carry the retry rider")
+	}
+	if !devInputs[1].InputDeniedRetry {
+		t.Error("the retry must set ReviewInput.InputDeniedRetry — the activity appends the sandbox-scope rider to the staged prompt")
+	}
+	if devInputs[1].FreshRetry {
+		t.Error("the retry must resume the recorded conversation (FreshRetry false)")
+	}
+	if devInputs[1].SessionID != devInputs[0].SessionID {
+		t.Errorf("the retry must keep the session selection untouched: %q != %q", devInputs[1].SessionID, devInputs[0].SessionID)
+	}
+	env.AssertExpectations(t)
+}
+
+// TestFeatureDevWorkflowReviewerInputDeniedRetryIsOnce pins the reviewer
+// retry's budget: a second input-denied reviewer death falls through — no
+// second rider — and the workflow fails with the classified face, exactly
+// two reviewer rounds run.
+func TestFeatureDevWorkflowReviewerInputDeniedRetryIsOnce(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	rec := &agentRecorder{env: env}
+	rec.record()
+
+	rev := &reviewerRecorder{env: env, script: []reviewStep{
+		{err: errInputDeniedStub},
+		{err: errInputDeniedStub},
+	}, stub: []activities.ReviewResult{{Approved: true}}}
+	rev.record()
+	stubTestPhase(env)
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+
+	err := env.GetWorkflowError()
+	if err == nil {
+		t.Fatal("want the workflow to fail once the reviewer's rider retry dies the same death")
+	}
+	if !strings.Contains(err.Error(), activities.ErrAgentInputDenied.Error()) {
+		t.Errorf("the standing machinery owns the repeat — the classified round error surfaces: %q", err)
+	}
+	if rev.devReviewCount() != 2 {
+		t.Errorf("code-review rounds = %d, want 2 (one rider retry, then the fall-through — never a second)", rev.devReviewCount())
+	}
+	env.AssertExpectations(t)
 }
 
 // TestFeatureDevWorkflowIntegrationParksFast pins the integration face's

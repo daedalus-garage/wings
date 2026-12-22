@@ -129,6 +129,18 @@ type AgentRunResult struct {
 	Usage Usage
 }
 
+// InputDeniedRider is the prompt note a round carries when it is retried
+// after the jail's unanswerable-input abort (ErrAgentInputDenied): the
+// reviewer activity appends it to the rendered prompt when
+// ReviewInput.InputDeniedRetry is set, and the workflow appends it to an
+// agent round's own prompt — one shared text, so the two round types
+// cannot drift. The retry resumes the recorded conversation with the note
+// riding the staged prompt: one stray tool call should not burn a long
+// round, and the note is the whole cure available wings-side (the durable
+// cure — denying the request to the agent instead of aborting the run —
+// lives in the foreign ai-jail repo).
+const InputDeniedRider = "\n\nNote: your previous attempt was cancelled because it requested an input this sandboxed run cannot answer (typically a tool that needs access beyond the sandbox, such as web search). Do not use tools the sandbox does not provide; complete the round with the tools available inside it."
+
 // ReviewInput describes a review request for the current state of the
 // worktree. Focus says what is being reviewed (e.g. "the implementation",
 // "the test suite"); TestLogs optionally carries the latest test output for
@@ -263,6 +275,17 @@ type ReviewInput struct {
 	// seed is needed; the fresh session re-derives the review from the
 	// prompt. Other agents ignore the flag.
 	FreshRetry bool
+	// InputDeniedRetry marks the workflow's one retry after a round died
+	// to the jail's unanswerable-input abort (ErrAgentInputDenied — the
+	// agent asked its sandbox for an input the run cannot answer, and
+	// ai-jail cancelled it at exit). The activity appends
+	// InputDeniedRider to the rendered prompt (after the framing, so
+	// every seat carries it) and leaves the session machinery untouched:
+	// the conversation resumes, the note tells the agent to stay inside
+	// the sandbox. False — a first attempt, or a repeat death past the
+	// one retry — keeps the prompt byte-identical to the pre-field
+	// behavior.
+	InputDeniedRetry bool
 	// Triage marks the test-phase entry classification: instead of the
 	// review prompt, the round renders the triage prompt (template.Triage)
 	// — the failing suite output, the change's diff, and the handoff in,
@@ -865,6 +888,15 @@ func RunJailedReviewerActivity(ctx context.Context, input ReviewInput) (ReviewRe
 	}()
 	if err != nil {
 		return ReviewResult{}, err
+	}
+	// The input-denied retry's rider (the ErrAgentInputDenied reaction):
+	// the workflow latched one retry after the jail cancelled the previous
+	// attempt's unanswerable input request. The note is appended after the
+	// framing so every seat (review, repro, tiny, triage) carries it, and
+	// the session selection below still resumes the recorded conversation —
+	// the note rides the staged prompt, nothing else changes.
+	if input.InputDeniedRetry {
+		prompt += InputDeniedRider
 	}
 	agent, _, agentArgs, err := jailedAgentCLI(input.Agent)
 	if err != nil {

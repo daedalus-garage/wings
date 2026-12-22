@@ -1657,6 +1657,23 @@ func isAgentKilled(err error) bool {
 	return err != nil && strings.Contains(err.Error(), activities.ErrAgentKilled.Error())
 }
 
+// isAgentInputDenied reports whether err is the activities'
+// ErrAgentInputDenied — a jailed round the jail aborted at exit because
+// the agent asked its sandbox for an input the run cannot answer
+// (ai-jail's "Cancelled a request for input this run cannot answer"
+// face; the recorded kill: an ~18-minute reviewer round lost to one
+// stray Web Search call). Same boundary note as isAPIExhaustion: the
+// sentinel travels as error text, so a substring match carries it. The
+// worker-side match is the final non-empty output line only, sits below
+// the death-signal and structured-report checks, and the killed wrap
+// carries no output — so mid-output prose cannot plant the class and a
+// signal death keeps its own face. The workflow answers it with one
+// rider retry (activities.InputDeniedRider) that resumes the round's
+// conversation, then the standing machinery owns any repeat.
+func isAgentInputDenied(err error) bool {
+	return err != nil && strings.Contains(err.Error(), activities.ErrAgentInputDenied.Error())
+}
+
 // isAgentStuck reports whether err is the activities' ErrAgentStuck — a
 // jailed hands round the harness itself killed as stuck (its structured
 // stream's terminal failed event, class "stuck"). Same boundary note as

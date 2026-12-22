@@ -996,6 +996,103 @@ func TestRunJailedKillMarkerInOutputNotForged(t *testing.T) {
 	}
 }
 
+// TestRunJailedInputDeniedClassifiedByFinalLine pins the jail's own
+// unanswerable-input abort: ai-jail cancels the agent's request for an
+// input the run cannot answer (the recorded kill — an ~18-minute reviewer
+// round lost to one stray Web Search call), prints the cancel line as its
+// final output, and exits 1. That face must classify ErrAgentInputDenied,
+// not land on the generic wrap: the wrap joins no provider family (no
+// exhaustion rescue, no kill continuation) and keeps the cancelled
+// request's tool name for forensics.
+func TestRunJailedInputDeniedClassifiedByFinalLine(t *testing.T) {
+	newStubLog(t)
+	stubBin(t, "ai-jail", `echo 'reviewed the diff, left two comments'
+echo 'Error: Cancelled a request for input this run cannot answer: Web Search'
+exit 1`)
+
+	_, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+		WorktreePath: t.TempDir(),
+		Prompt:       "do things",
+	})
+	if err == nil {
+		t.Fatal("want error when the jail cancels an unanswerable input request")
+	}
+	if !errors.Is(err, ErrAgentInputDenied) {
+		t.Errorf("error %v should wrap ErrAgentInputDenied", err)
+	}
+	if errors.Is(err, ErrAPIExhausted) {
+		t.Errorf("the jail's own abort joins no provider family — no failover or quota heartbeat may claim it: %v", err)
+	}
+	if errors.Is(err, ErrAgentKilled) {
+		t.Errorf("an exit-status death is no kill: %v", err)
+	}
+	if strings.Contains(err.Error(), "ai-jail agent run:") {
+		t.Errorf("the unanswerable-input face must classify, not land on the generic wrap: %q", err)
+	}
+	if !strings.Contains(err.Error(), "Web Search") {
+		t.Errorf("error %q should keep the cancelled request's tool name for forensics", err)
+	}
+}
+
+// TestRunJailedInputDeniedMarkerMidOutputNotForged pins the final-line rule
+// the classification shares with the integration faces: the cancel line is
+// an exit-time print, so an agent-authored diff or review prose quoting it
+// mid-output must not mint the class — only a round that ENDS on the face
+// is classified by it. A quoting round stays the ordinary bounded failure
+// (the generic wrap, carrying the quoted output).
+func TestRunJailedInputDeniedMarkerMidOutputNotForged(t *testing.T) {
+	newStubLog(t)
+	stubBin(t, "ai-jail", `echo 'the diff touches jail.go'
+echo '+// the harness log showed: Error: Cancelled a request for input this run cannot answer: Web Search'
+echo 'round failed for its own reasons'
+exit 1`)
+
+	_, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+		WorktreePath: t.TempDir(),
+		Prompt:       "do things",
+	})
+	if err == nil {
+		t.Fatal("want error from the failing agent")
+	}
+	if errors.Is(err, ErrAgentInputDenied) {
+		t.Errorf("mid-output prose quoting the cancel line must not mint the class: %v", err)
+	}
+	if !strings.Contains(err.Error(), "ai-jail agent run:") {
+		t.Errorf("an unclassified round keeps the generic wrap: %q", err)
+	}
+	if !strings.Contains(err.Error(), "Cancelled a request for input") {
+		t.Errorf("generic failure should still carry the quoted output: %q", err)
+	}
+}
+
+// TestRunJailedKilledOutranksInputDeniedMarker pins the precedence: a
+// signal death classifies from the wait status, ahead of every output-text
+// marker — an externally killed round whose output happens to end on the
+// cancel line must keep the kill classification, and the classified error
+// carries no output (agent text must not forge or bury the verdict).
+func TestRunJailedKilledOutranksInputDeniedMarker(t *testing.T) {
+	newStubLog(t)
+	stubBin(t, "ai-jail", `echo 'Error: Cancelled a request for input this run cannot answer: Web Search'
+kill -9 $$`)
+
+	_, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+		WorktreePath: t.TempDir(),
+		Prompt:       "do things",
+	})
+	if err == nil {
+		t.Fatal("want error when the agent is killed")
+	}
+	if !errors.Is(err, ErrAgentKilled) {
+		t.Errorf("error %v should wrap ErrAgentKilled — the signal death outranks the final-line marker", err)
+	}
+	if errors.Is(err, ErrAgentInputDenied) {
+		t.Errorf("a signal death must keep the kill classification: %v", err)
+	}
+	if strings.Contains(err.Error(), "Cancelled a request") {
+		t.Errorf("classified kill error must not embed agent output: %q", err)
+	}
+}
+
 // TestRunJailedClaudeAPIErrorResultRescued pins the img-upload face:
 // a claude round that exits 1 with a structured result event declaring
 // terminal_reason "api_error" — a provider rejection, not a task failure —
@@ -2553,6 +2650,47 @@ exit 0`)
 	}
 	if strings.Contains(jailed.Stdin, "Latest test run output") {
 		t.Error("reviewer prompt should not mention test output when none was given")
+	}
+}
+
+// TestRunJailedReviewerActivityInputDeniedRider pins the input-denied
+// retry's rider: InputDeniedRetry appends InputDeniedRider after the
+// rendered framing (so every seat carries it) and changes nothing else —
+// the session machinery stays untouched, the conversation resumes with the
+// note riding the staged prompt. A first attempt (the flag false) keeps
+// the prompt byte-identical to the pre-field behavior.
+func TestRunJailedReviewerActivityInputDeniedRider(t *testing.T) {
+	prompt := func(t *testing.T, retry bool) string {
+		t.Helper()
+		log := newStubLog(t)
+		stubBin(t, "git", `if [ "$3" = "diff" ]; then printf 'M foo.go\n'; fi
+exit 0`)
+		stubBin(t, "ai-jail", `printf 'Looks good.\nAPPROVED\n'; exit 0`)
+		_, err := RunJailedReviewerActivity(context.Background(), ReviewInput{
+			WorktreePath:     t.TempDir(),
+			Focus:            "the implementation",
+			InputDeniedRetry: retry,
+		})
+		if err != nil {
+			t.Fatalf("RunJailedReviewerActivity: %v", err)
+		}
+		calls := readCalls(t, log)
+		if len(calls) == 0 {
+			t.Fatal("no subprocess calls recorded")
+		}
+		return calls[len(calls)-1].Stdin
+	}
+
+	base := prompt(t, false)
+	if strings.Contains(base, "your previous attempt was cancelled") {
+		t.Errorf("a first attempt's prompt must stay rider-free — the note is the retry's alone: %q", base)
+	}
+	retried := prompt(t, true)
+	if !strings.Contains(retried, InputDeniedRider) {
+		t.Errorf("the input-denied retry's prompt should carry the sandbox-scope rider: %q", retried)
+	}
+	if retried != base+InputDeniedRider {
+		t.Errorf("the rider must be a pure append after the framing:\nbase %q\nretried %q", base, retried)
 	}
 }
 
