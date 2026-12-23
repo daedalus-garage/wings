@@ -79,6 +79,11 @@ func writeLivePidFile(t *testing.T, queue string) {
 // behind (pid file, log, rewritten config record).
 func noDaemonSpawn(t *testing.T) {
 	t.Helper()
+	// The defused child still re-execs with the full daemon argv for its
+	// brief life, so it is sweep-shape: hold the host-wide sweep lock or a
+	// concurrent suite's sweep sees a `wings.test worker foreground` and
+	// absorbs it (or a bare-sweep assertion of ours absorbs theirs).
+	holdSweepProcLock(t)
 	t.Setenv(reexecEnv, "-v")
 }
 

@@ -761,6 +761,9 @@ func TestRestartArgv(t *testing.T) {
 // image, carrying the dump marker, reports the environment it was actually
 // handed, before any worker code could read a stale value out of it.
 func TestRestartSelfExecEnv(t *testing.T) {
+	// The child execs into the worker foreground image before it dumps
+	// and exits — sweep-shape for the worker sweep's identification.
+	holdSweepProcLock(t)
 	home := t.TempDir() // the child's HOME: locates its daemon record, and doubles as the passthrough proof
 	daemonSub := filepath.Join(home, ".local", "state", "wings")
 	if err := os.MkdirAll(daemonSub, 0o755); err != nil {
@@ -854,6 +857,9 @@ func TestRestartSelfExecEnv(t *testing.T) {
 // harness, the exec'd image reporting through the dump marker like
 // TestRestartSelfExecEnv.
 func TestRestartSelfDeregistersBeforeExec(t *testing.T) {
+	// The child execs into the worker foreground image before it dumps
+	// and exits — sweep-shape for the worker sweep's identification.
+	holdSweepProcLock(t)
 	type deregBody struct {
 		Worker string `json:"worker"`
 		Token  string `json:"token"`
