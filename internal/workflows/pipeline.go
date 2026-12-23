@@ -454,8 +454,10 @@ var ErrAwaitingMaintainer = errors.New("run parked awaiting maintainer restart")
 // carries the marker plus the full reason, so the orchestrator's history
 // records the run green with the park reason visible in the completion
 // payload. Preserved branch names never carry the prefix, so the marker is
-// unambiguous.
-const ParkedResultPrefix = "PARKED: "
+// unambiguous. Owned by activities (the probe must skip ref verification
+// for the marker face — a park reason is not a ref) and re-exported here
+// for the park faces below and the CLI's park readers.
+const ParkedResultPrefix = activities.ParkedResultPrefix
 
 // ParkedResult renders a park's outcome as the completed workflow's result.
 func ParkedResult(reason string) string { return ParkedResultPrefix + reason }

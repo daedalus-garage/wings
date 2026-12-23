@@ -2152,6 +2152,19 @@ func dependencyReleases(d config.DependencyConfig, state string, force bool) boo
 	return false
 }
 
+// dependencyProbeRepoPathChangeID gates the dependency probe's input shape
+// behind workflow.GetVersion. The probe now carries the repo path so it can
+// verify a completed dependency's published base ref before any worktree is
+// built on it: a clean-tree finalize publishes the dependency's in-flight
+// feat/ name, which the cleanup's preserve step renames away in the same
+// second, so a chained dependent otherwise receives a base ref that no
+// longer resolves and dies at worktree creation. An input-shape change on a
+// recorded activity must not break replay: pre-gate histories recorded the
+// bare workflow id and replay issuing exactly that — the probe then runs
+// with no repo path and skips verification, today's behavior
+// byte-identically — while post-gate executions record the struct.
+const dependencyProbeRepoPathChangeID = "dependency-probe-repo-path"
+
 // awaitDependency is the dependency gate every flow inherits through
 // startRun: the run — nothing scheduled yet, no worktree, no branch, no
 // round — polls its dependency until the probe reports an approving
@@ -2191,6 +2204,10 @@ func (r *pipelineRun) awaitDependency() error {
 	r.setStatus(StatusPending)
 	r.logger.Info("Waiting on dependency", "Dependency", dep)
 	wakeup := dependencyWakeupEnabled(r.ctx)
+	// The probe's input shape rides the gate; GetVersion is memoized per
+	// execution, so the per-poll dispatch below stays deterministic without
+	// re-consulting history.
+	probeCarriesRepo := workflow.GetVersion(r.ctx, dependencyProbeRepoPathChangeID, workflow.DefaultVersion, 1) == 1
 	failures := 0
 	pausedSeen := false
 	// graceProbes is how many release-grace waits the gate still owes: a
@@ -2203,7 +2220,15 @@ func (r *pipelineRun) awaitDependency() error {
 	graceProbes := 0
 	for {
 		var probe activities.DependencyProbe
-		err := workflow.ExecuteActivity(r.ctx, activities.CheckDependencyActivityName, dep).Get(r.ctx, &probe)
+		// Pre-gate histories recorded the bare workflow id and replay
+		// issuing exactly that; post-gate executions record the struct
+		// carrying the repo path, so the probe verifies the dependency's
+		// published base ref before any worktree is created on it.
+		probeArg := interface{}(dep)
+		if probeCarriesRepo {
+			probeArg = activities.DependencyProbeInput{WorkflowID: dep, RepoPath: r.input.RepoPath}
+		}
+		err := workflow.ExecuteActivity(r.ctx, activities.CheckDependencyActivityName, probeArg).Get(r.ctx, &probe)
 		if err == nil {
 			failures = 0
 			switch {

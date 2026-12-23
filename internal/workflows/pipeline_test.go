@@ -68,8 +68,10 @@ func registerPipelineActivities(env *testsuite.TestWorkflowEnvironment) {
 
 // stubCheckDependency and stubNotifyDependents are the name placeholders
 // described at registerPipelineActivities; the dependency tests mock both
-// by name and never reach them.
-func stubCheckDependency(_ context.Context, _ string) (activities.DependencyProbe, error) {
+// by name and never reach them. The probe stand-in mirrors the worker's
+// registration shape — NewCheckDependencyActivity's input, the struct the
+// gate dispatches.
+func stubCheckDependency(_ context.Context, _ activities.DependencyProbeInput) (activities.DependencyProbe, error) {
 	return activities.DependencyProbe{}, errors.New("check dependency is not stubbed in this test")
 }
 
