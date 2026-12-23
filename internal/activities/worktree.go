@@ -753,6 +753,29 @@ func FinalizeWorktreeActivity(ctx context.Context, input WorktreeInput) (string,
 	return preserved, nil
 }
 
+// BranchTipInput names the branch whose tip hash a run's evidence stamp
+// carries: the repository the branch lives in (branches are repo-wide
+// refs, not per-worktree) and the branch's name.
+type BranchTipInput struct {
+	RepoPath string
+	Branch   string
+}
+
+// BranchTipActivity resolves a branch's tip commit hash — `git rev-parse
+// --verify refs/heads/<branch>` — so the workflow's finalize seam can
+// attach the preserved branch together with its tip as labyrinth merge
+// evidence (the hash that survives the task's landing and lets a grade
+// verify reachability). It runs against the repository itself, not the
+// worktree: the worktree may already be swept when this runs. An unknown
+// branch is the error face; the caller's contract is fail-open.
+func BranchTipActivity(ctx context.Context, in BranchTipInput) (string, error) {
+	out, err := runGit(ctx, "-C", in.RepoPath, "rev-parse", "--verify", "refs/heads/"+in.Branch)
+	if err != nil {
+		return "", fmt.Errorf("resolve tip of %s: %w", in.Branch, err)
+	}
+	return strings.TrimSpace(out), nil
+}
+
 // CleanupWorktreeActivity removes the issue's worktree, its admin metadata,
 // and the run's in-flight branch, leaving no dangling directories or git
 // refs behind. Preserved branches are deliberately kept — they are the run's

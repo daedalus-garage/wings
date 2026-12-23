@@ -150,6 +150,16 @@ type pipelineRun struct {
 	// is recorded history).
 	labyrinth bool
 
+	// labyrinthEvidence records whether this execution may attach the
+	// preserved branch and its tip commit at the finalize seam (the
+	// marker's second face): the same ref gate as labyrinth, and the
+	// history recorded labyrinthStatusChangeID at version 2 or later.
+	// Implies labyrinth (every version carrying the evidence face carries
+	// the stamps), so the seam needs no second check. Memoized beside it
+	// — GetVersion answers per execution, and pre-v2 histories replay
+	// with today's stamp-only behavior.
+	labyrinthEvidence bool
+
 	// reviewerSelfTest arms the test-review round's scoped suite self-run
 	// (runSelfTest, executed inside RunJailedReviewerActivity and rendered
 	// into the reviewer prompt). Sourced from PipelineInput.
@@ -547,6 +557,7 @@ func startRun(ctx workflow.Context, input PipelineInput) (*pipelineRun, func(), 
 	// The labyrinth status stamps (spec 004): ref presence is the write
 	// gate; the version marker keeps pre-marker replays byte-identical.
 	r.labyrinth = input.LabyrinthTask != "" && labyrinthStatusEnabled(ctx)
+	r.labyrinthEvidence = input.LabyrinthTask != "" && labyrinthEvidenceEnabled(ctx)
 	// The suite-freshness wedge fix (digest-gated approval stamp,
 	// post-suite digest baseline, re-entry cap, approval watchdog), memoized
 	// at the choke point like the markers above: a pre-fix recorded history
@@ -682,7 +693,7 @@ func (r *pipelineRun) parkRaw(reason string) error {
 	// that parks before any agent round dispatched (filed → failed is
 	// legal in labyrinth's any-transition machine). Fail-open: the write
 	// sites absorb their own errors (task-log note), never control flow.
-	r.labyrinthStamp("failed", "")
+	r.labyrinthStamp("failed", "", "")
 	return fmt.Errorf("%w: %s", ErrAwaitingMaintainer, reason)
 }
 
@@ -697,18 +708,30 @@ func (r *pipelineRun) parkRaw(reason string) error {
 const labyrinthStatusChangeID = "labyrinth-status-stamps"
 
 func labyrinthStatusEnabled(ctx workflow.Context) bool {
-	return workflow.GetVersion(ctx, labyrinthStatusChangeID, workflow.DefaultVersion, 1) == 1
+	return workflow.GetVersion(ctx, labyrinthStatusChangeID, workflow.DefaultVersion, 2) >= 1
+}
+
+// labyrinthEvidenceEnabled is the marker's second face: the finalize
+// seam's branch+commit attach rides version 2, where the first face's
+// stamps rode version 1. Version-1 histories replay with the stamps and
+// without the seam, byte-identically; DefaultVersion replays with
+// neither. Memoized per execution like every marker here, so the
+// seam-side reads see the same version the stamps' gate recorded.
+func labyrinthEvidenceEnabled(ctx workflow.Context) bool {
+	return workflow.GetVersion(ctx, labyrinthStatusChangeID, workflow.DefaultVersion, 2) >= 2
 }
 
 // labyrinthStamp dispatches one labyrinth status write for a run carrying
 // -l/--labyrinth: `labyrinth state <ref> <state> -p <project>`, preceded
-// by the branch attach when branch is set. Project is the input's
+// by the branch attach when branch is set, the attach carrying
+// `--commit <hash>` when commit is too (only the finalize seam's
+// re-stamp knows a hash). Project is the input's
 // LabyrinthProject override, else the repo-root basename (labyrinth's own
 // project convention). Fail-open is the contract: any failure — the
 // binary missing, the task unknown, a state the installed labyrinth does
 // not know yet — was appended to the task log by the activity and is
 // logged here; control flow never notices.
-func (r *pipelineRun) labyrinthStamp(state, branch string) {
+func (r *pipelineRun) labyrinthStamp(state, branch, commit string) {
 	if !r.labyrinth {
 		return
 	}
@@ -720,6 +743,7 @@ func (r *pipelineRun) labyrinthStamp(state, branch string) {
 		TaskRef: r.input.LabyrinthTask,
 		Project: project,
 		Branch:  branch,
+		Commit:  commit,
 		State:   state,
 	}
 	if err := workflow.ExecuteActivity(r.ctx, activities.LabyrinthStatusActivity, in).Get(r.ctx, nil); err != nil {
@@ -735,7 +759,7 @@ func (r *pipelineRun) labyrinthStamp(state, branch string) {
 // opening dispatch re-stamps started (idempotent — any transition is
 // legal and repeats are no-ops in labyrinth).
 func (r *pipelineRun) labyrinthOpener() {
-	r.labyrinthStamp("started", r.branchName)
+	r.labyrinthStamp("started", r.branchName, "")
 }
 
 // labyrinthImplemented stamps the implementation-loop exit — the
@@ -743,7 +767,7 @@ func (r *pipelineRun) labyrinthOpener() {
 // run-finish exit included). A test-phase rebuild that re-enters and
 // re-exits the loop re-stamps the same value: idempotent, no guard state.
 func (r *pipelineRun) labyrinthImplemented() {
-	r.labyrinthStamp("implemented", "")
+	r.labyrinthStamp("implemented", "", "")
 }
 
 // suiteStale reports whether the run's last suite execution predates its
@@ -2061,13 +2085,35 @@ func (r *pipelineRun) checkWriteScopeIn(allowed, frozen []string, parkReason str
 }
 
 // finalize commits the approved work and renames the run's branch to its
-// preserved prefix, returning the preserved branch name.
+// preserved prefix, returning the preserved branch name. On a real
+// landing (the preserved branch differs from the in-flight one) and the
+// evidence version gate, the preserved branch is re-attached to the
+// labyrinth task together with its tip commit hash — merge evidence that
+// survives the in-flight binding being overwritten and cleanup sweeping
+// the in-flight name. A clean-tree finalize has no deliverable commit
+// and the in-flight name is about to be swept, so it stamps nothing
+// here: attaching it would plant the next dangling binding. Fail-open
+// throughout (the stamps' contract): a tip the repo cannot resolve or a
+// rejected write is logged and the run completes green.
 func (r *pipelineRun) finalize() (string, error) {
 	var preservedBranch string
 	if err := workflow.ExecuteActivity(r.ctx, activities.FinalizeWorktreeActivity, r.worktreeInput).Get(r.ctx, &preservedBranch); err != nil {
 		return "", fmt.Errorf("finalize worktree: %w", err)
 	}
 	r.logger.Info("Approved work committed", "Branch", preservedBranch)
+	if r.labyrinthEvidence && preservedBranch != r.branchName {
+		var commit string
+		if err := workflow.ExecuteActivity(r.ctx, activities.BranchTipActivity, activities.BranchTipInput{
+			RepoPath: r.worktreeInput.RepoPath,
+			Branch:   preservedBranch,
+		}).Get(r.ctx, &commit); err != nil {
+			r.logger.Warn("branch tip resolve failed; re-stamping implemented branch-only (fail-open)",
+				"Branch", preservedBranch, "Error", err)
+		}
+		// Idempotent: any transition is legal and repeats are no-ops in
+		// labyrinth, so this re-stamp over the loop exit's write is free.
+		r.labyrinthStamp("implemented", preservedBranch, commit)
+	}
 	return preservedBranch, nil
 }
 
