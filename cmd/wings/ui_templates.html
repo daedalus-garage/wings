@@ -1055,7 +1055,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 <div class="card overflow-x-auto mb-4">
  <table class="w-full text-sm text-left min-w-[1360px]">
   <thead class="text-left text-xs text-slate-500 border-b border-slate-200 dark:border-slate-800">
-    <tr><th scope="col" class="p-3">Alias</th><th scope="col">Wire</th><th scope="col">URL</th><th scope="col">Key</th><th scope="col">Tier</th><th scope="col">Max workers</th><th scope="col">Max runs</th><th scope="col">Quota</th><th scope="col">Pool</th><th scope="col">Status</th><th scope="col">Consumers</th><th scope="col">Queue</th><th scope="col">Usage</th><th scope="col">Actions</th></tr>
+    <tr><th scope="col" class="p-3">Alias</th><th scope="col">Wire</th><th scope="col">URL</th><th scope="col">Models</th><th scope="col">Key</th><th scope="col">Tier</th><th scope="col">Max workers</th><th scope="col">Max runs</th><th scope="col">Quota</th><th scope="col">Pool</th><th scope="col">Status</th><th scope="col">Consumers</th><th scope="col">Queue</th><th scope="col">Usage</th><th scope="col">Actions</th></tr>
   </thead>
   <tbody>
   {{range .Rows}}
@@ -1063,6 +1063,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
     <td class="p-3 mono font-medium"><a class="text-emerald-700 dark:text-emerald-400 hover:underline" href="/keys?edit={{.Alias}}">{{.Alias}}</a></td>
     <td class="mono text-xs pt-3">{{.Wire}} {{if eq .Class "reviewer"}}<span class="badge b-wait" title="reviewer class — rides review rounds only">reviewer</span>{{end}}</td>
     <td class="mono text-xs pt-3">{{.Host}}</td>
+    <td class="mono text-xs pt-3">{{if .Models}}{{.Models}}{{else}}<span class="text-slate-500" title="an empty models list serves every model">all models</span>{{end}}</td>
     <td class="mono text-xs pt-3" title="masked — the key material is never rendered">{{.KeyMasked}}</td>
     <td class="pt-3">{{.Tier}}</td>
     <td class="mono text-xs pt-3">{{.CapWorkers}}</td>
@@ -1084,7 +1085,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
      {{if $.Degraded}}—{{else if gt .HoldCount 0}}<span class="text-amber-700 dark:text-amber-400">{{.HoldCount}} held</span><div class="text-slate-500">{{range $i, $c := .Holding}}{{if $i}}, {{end}}<span class="mono">{{$c}}</span>{{end}}</div>{{else}}<span class="text-slate-500">no holds</span>{{end}}
     </td>
     <td class="mono text-xs pt-3">{{.Calls}} calls · <span title="tokens in / out">{{tok .In}}/{{tok .Out}}</span> · {{.Cost}}</td>
-    <td class="p-3 whitespace-nowrap">
+    <td class="p-3"><div class="flex flex-wrap gap-1 max-w-[240px]">
      <a class="btn !px-2 !py-1 text-xs" href="/keys?edit={{.Alias}}">Edit</a>
      <a class="btn !px-2 !py-1 text-xs" href="/keys?replicate={{.Alias}}">Replicate</a>
      <button type="button" class="btn !px-2 !py-1 text-xs" hx-post="/keys/{{pathseg .Alias}}/test" hx-target="#key-test" hx-swap="innerHTML">Test</button>
@@ -1093,10 +1094,10 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
      {{if and (not .Expired) (ne .DryKind "dry-permanent")}}
      <button type="button" class="btn !px-2 !py-1 text-xs" hx-post="/keys/{{pathseg .Alias}}/check" hx-target="#keys-flash" hx-swap="innerHTML">Check Now</button>
      {{end}}
-    </td>
+    </div></td>
    </tr>
   {{else}}
-    {{if .Locked}}<tr><td colspan="14" class="p-6 text-center text-slate-500">The key store is locked — unlock above to see the enrolled keys.</td></tr>{{else}}<tr><td colspan="14" class="p-6 text-center text-slate-500">No keys enrolled — add the first one below.</td></tr>{{end}}
+    {{if .Locked}}<tr><td colspan="15" class="p-6 text-center text-slate-500">The key store is locked — unlock above to see the enrolled keys.</td></tr>{{else}}<tr><td colspan="15" class="p-6 text-center text-slate-500">No keys enrolled — add the first one below.</td></tr>{{end}}
   {{end}}
   </tbody>
  </table>
@@ -1167,7 +1168,8 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
   <div class="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
    <div>
     <label class="lbl" for="kf-alias">Alias</label>
-    {{if .Editing}}<input type="hidden" name="alias" value="{{.Alias}}"><input id="kf-alias" class="inp mono" value="{{.Alias}}" disabled title="the alias is the entry's identity — delete and re-add to rename">{{else}}<input id="kf-alias" name="alias" class="inp mono" value="{{.Alias}}">{{end}}
+    {{if .Editing}}<input type="hidden" name="original_alias" value="{{.OriginalAlias}}">{{end}}<input id="kf-alias" name="alias" class="inp mono" value="{{.Alias}}">
+    {{if .Editing}}<p class="text-xs text-slate-500 mt-1">Renaming re-points the entry's assignments and seat bindings — the ledger keeps the old name as history.</p>{{end}}
     {{if .Errors.alias}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.alias}}</p>{{end}}
    </div>
    <div>

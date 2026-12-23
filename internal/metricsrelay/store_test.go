@@ -565,3 +565,136 @@ func TestRoleClassStoreContract(t *testing.T) {
 		t.Errorf("PutSeat(unknown binding) = %v, want it stored (existence is the callers' check)", err)
 	}
 }
+
+// TestRenameKeyCascade pins the forward-only rename (2026-12-22): one
+// transaction moves the entry's identity and every reference with it —
+// the key_assignments placement hints and the seats' bound_alias rows —
+// while the ledger keeps its pre-rename rows under the old name as
+// history. The refusals stand: a collision with a live alias, the
+// reserved alias, the Decision API entry itself (not a pool key), the
+// malformed shapes, and a missing source.
+func TestRenameKeyCascade(t *testing.T) {
+	s := openTempStore(t, 0)
+
+	k := poolKey("k-old", WireOpenAI, "http://127.0.0.1:9001")
+	k.Models = []string{"m-a"}
+	mustPutKey(t, s, k)
+	stored, found, err := s.Key("k-old")
+	if err != nil || !found {
+		t.Fatalf("seed read: found %v, err %v", found, err)
+	}
+	mustPutKey(t, s, poolKey("k-other", WireOpenAI, "http://127.0.0.1:9002"))
+
+	if err := s.SetAssignment("w-1", WireOpenAI, ClassDev, "k-old"); err != nil {
+		t.Fatalf("SetAssignment: %v", err)
+	}
+	if err := s.SetAssignment("w-2", WireOpenAI, ClassReviewer, "k-old"); err != nil {
+		t.Fatalf("SetAssignment(reviewer): %v", err)
+	}
+	if err := s.PutSeat(Seat{Name: "s-1", BoundAlias: "k-old", Priority: 1, Enabled: true}); err != nil {
+		t.Fatalf("PutSeat: %v", err)
+	}
+	if err := s.PutSeat(Seat{Name: "s-2", BoundAlias: "k-old", Priority: 2, Enabled: true}); err != nil {
+		t.Fatalf("PutSeat: %v", err)
+	}
+	// The ledger row rides the same store and is written before the
+	// rename — the one table the rename's transaction must leave alone.
+	s.Append(Entry{At: testBase, Worker: "w-1", Wire: WireOpenAI, Alias: "k-old", Model: "m-a", Status: 200})
+
+	if err := s.RenameKey("k-old", "k-new"); err != nil {
+		t.Fatalf("RenameKey: %v", err)
+	}
+
+	if _, found, _ := s.Key("k-old"); found {
+		t.Error("the old alias still reads back after the rename")
+	}
+	renamed, found, err := s.Key("k-new")
+	if err != nil || !found {
+		t.Fatalf("Key(k-new): found %v, err %v", found, err)
+	}
+	if renamed.Wire != k.Wire || renamed.URL != k.URL || renamed.Key != k.Key ||
+		len(renamed.Models) != 1 || renamed.Models[0] != "m-a" || !renamed.Enabled || renamed.Tier != 2 {
+		t.Errorf("renamed entry = %+v, want every field carried to the new identity", renamed)
+	}
+	if !renamed.CreatedAt.Equal(stored.CreatedAt) {
+		t.Errorf("renamed created_at = %v, want the enrollment age carried", renamed.CreatedAt)
+	}
+
+	// The placement hints follow.
+	for _, a := range []KeyAssignment{
+		{Worker: "w-1", Wire: WireOpenAI, Class: ClassDev, Alias: "k-new"},
+		{Worker: "w-2", Wire: WireOpenAI, Class: ClassReviewer, Alias: "k-new"},
+	} {
+		got, found, err := s.Assignment(a.Worker, a.Wire, a.Class)
+		if err != nil || !found || got != a.Alias {
+			t.Errorf("Assignment(%s, %s, %s) = (%q, %v, %v), want the renamed alias", a.Worker, a.Wire, a.Class, got, found, err)
+		}
+	}
+	asg, err := s.Assignments()
+	if err != nil {
+		t.Fatalf("Assignments: %v", err)
+	}
+	if len(asg) != 2 {
+		t.Errorf("assignments = %d rows, want both hints rewritten in place", len(asg))
+	}
+	for _, a := range asg {
+		if a.Alias == "k-old" {
+			t.Errorf("assignment %s/%s still names the old alias", a.Worker, a.Class)
+		}
+	}
+
+	// The seat bindings follow.
+	for _, name := range []string{"s-1", "s-2"} {
+		if got, found, _ := s.Seat(name); !found || got.BoundAlias != "k-new" {
+			t.Errorf("seat %s bound_alias = %q (found %v), want the renamed alias", name, got.BoundAlias, found)
+		}
+	}
+	if bound, err := s.SeatsBoundTo("k-new"); err != nil || len(bound) != 2 {
+		t.Errorf("SeatsBoundTo(k-new) = %v, err %v, want both seats", bound, err)
+	}
+	if bound, _ := s.SeatsBoundTo("k-old"); len(bound) != 0 {
+		t.Errorf("SeatsBoundTo(k-old) = %v, want none", bound)
+	}
+
+	// The ledger keeps the old name as history — the usage fold may show
+	// both names across the rename boundary.
+	rows := s.Ascending()
+	if len(rows) != 1 || rows[0].Alias != "k-old" {
+		t.Errorf("ledger = %+v, want the pre-rename row untouched under the old alias", rows)
+	}
+
+	// The refusals.
+	if err := s.RenameKey("k-new", "k-other"); err == nil || !strings.Contains(err.Error(), "already enrolled") {
+		t.Errorf("RenameKey onto a live alias = %v, want the collision refused", err)
+	}
+	if _, found, _ := s.Key("k-new"); !found {
+		t.Error("the collision attempt consumed the source entry")
+	}
+	if other, found, _ := s.Key("k-other"); !found || other.URL != "http://127.0.0.1:9002" {
+		t.Error("the collision attempt disturbed the target entry")
+	}
+	if err := s.RenameKey("k-new", DecisionAlias); err == nil || !strings.Contains(err.Error(), "reserved") {
+		t.Errorf("RenameKey onto the reserved alias = %v, want it refused", err)
+	}
+	if err := s.RenameKey("k-new", ""); err == nil {
+		t.Error("RenameKey to an empty alias = nil, want it refused")
+	}
+	if err := s.RenameKey("k-new", "has/slash"); err == nil {
+		t.Error("RenameKey to a slash-bearing alias = nil, want it refused")
+	}
+	if err := s.RenameKey("k-new", "k-new"); err != nil {
+		t.Errorf("RenameKey to the same alias = %v, want the no-op accepted", err)
+	}
+	if err := s.RenameKey("ghost", "anywhere"); err == nil || !strings.Contains(err.Error(), "no such key") {
+		t.Errorf("RenameKey of a missing source = %v, want it refused", err)
+	}
+
+	// The Decision API entry itself is not a pool key — the dash's
+	// Decision API section owns the row, the rename is the pool's.
+	if err := s.PutKey(ManagedKey{Alias: DecisionAlias, Wire: WireDecision, URL: "http://127.0.0.1:9003", Tier: 2}); err != nil {
+		t.Fatalf("PutKey(decision): %v", err)
+	}
+	if err := s.RenameKey(DecisionAlias, "k-anywhere"); err == nil || !strings.Contains(err.Error(), "Decision API entry") {
+		t.Errorf("RenameKey of the decision entry = %v, want it refused", err)
+	}
+}

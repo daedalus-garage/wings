@@ -711,6 +711,8 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	// else on this listener.
 	case strings.HasPrefix(req.URL.Path, seatPrefix):
 		r.serveSeatProxy(w, req)
+	case req.URL.Path == entryInfoPath && req.Method == http.MethodGet:
+		r.serveEntryInfo(w, req)
 	case req.URL.Path == "/keys":
 		r.serveKeysCollection(w, req)
 	case strings.HasPrefix(req.URL.Path, "/keys/"):
@@ -2412,9 +2414,11 @@ func cleanModels(models []string) []string {
 
 // serveKeyItem answers DELETE /keys/<alias> (refused while consumed —
 // assignments and seats named — unless ?force=1, which cascades the
-// assignments per the D18 confirm) and POST /keys/<alias>/reenable (the
+// assignments per the D18 confirm), POST /keys/<alias>/reenable (the
 // screen's dry re-enable: clears the dry state and enables; inert for an
-// expired entry, whose revival is the expiry edit, D23).
+// expired entry, whose revival is the expiry edit, D23), and PATCH
+// /keys/<alias> (the forward-only rename with its cascade; body
+// {"alias": "new"}).
 func (r *Relay) serveKeyItem(w http.ResponseWriter, req *http.Request) {
 	if !r.poolReady(w) {
 		return
@@ -2499,8 +2503,29 @@ func (r *Relay) serveKeyItem(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
+	case req.Method == http.MethodPatch && !hasAction && alias != "":
+		// The forward-only rename (2026-12-22): the body's {"alias": "..."}
+		// is the new identity; the store's one transaction carries the
+		// referencing assignments and seats with it. PATCH leans over a
+		// POST .../rename action — the item's identity is the thing being
+		// changed, and the alias in the URL stays the rename's source.
+		// The reserved-alias and collision refusals are RenameKey's own,
+		// surfaced as the 400 body — the same faces the dash's form
+		// renders.
+		var body struct {
+			Alias string `json:"alias"`
+		}
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			http.Error(w, "metricsrelay: bad rename body: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := r.pool.store.RenameKey(alias, strings.TrimSpace(body.Alias)); err != nil {
+			http.Error(w, "metricsrelay: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	default:
-		http.Error(w, "metricsrelay: key item answers DELETE, or POST .../reenable", http.StatusMethodNotAllowed)
+		http.Error(w, "metricsrelay: key item answers DELETE, POST .../reenable, or PATCH", http.StatusMethodNotAllowed)
 	}
 }
 

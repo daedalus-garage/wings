@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -999,7 +1000,11 @@ func TestPoolAcquireClass(t *testing.T) {
 		}
 	})
 
-	t.Run("a reviewer class that cannot serve the model is a config refusal", func(t *testing.T) {
+	t.Run("a reviewer class that cannot serve the model falls back to the dev entries", func(t *testing.T) {
+		// The widening ruled 2026-12-22: a reviewer class that is present
+		// but cannot serve the requested model is the same cannot-serve
+		// shape an empty class is — the dev keys serve the review round
+		// instead of parking it while a healthy dev key stands.
 		s, p := newScenario(t)
 		rev, found, err := s.Key("k-rev")
 		if err != nil || !found {
@@ -1007,10 +1012,117 @@ func TestPoolAcquireClass(t *testing.T) {
 		}
 		rev.Models = []string{"m-a"}
 		mustPutKey(t, s, rev)
+
+		var logBuf bytes.Buffer
+		log.SetOutput(&logBuf)
+		defer log.SetOutput(os.Stderr)
+		got, release, ref := p.acquire("c", WireOpenAI, "m-b", "", ClassReviewer, 2)
+		if ref != nil || got.Alias != "k-dev" {
+			t.Fatalf("acquire(reviewer, model miss) = (%v, %v), want the dev fallback serving", got, ref)
+		}
+		release()
+		// One fallback line per round, naming the miss: the class is
+		// present, the model is not served.
+		lines := 0
+		for _, l := range strings.Split(logBuf.String(), "\n") {
+			if strings.Contains(l, "reviewer") && strings.Contains(l, "m-b") {
+				lines++
+			}
+		}
+		if lines != 1 {
+			t.Errorf("the fallback logged %d model-miss lines, want exactly one naming the miss: %q", lines, logBuf.String())
+		}
+	})
+
+	t.Run("neither class serving the model is still the config refusal", func(t *testing.T) {
+		// The fallback's boundary: when the dev keys cannot serve the
+		// model either, the pool is genuinely misconfigured and the loud
+		// park-fast face stands.
+		s, p := newScenario(t)
+		rev, found, err := s.Key("k-rev")
+		if err != nil || !found {
+			t.Fatalf("Key(k-rev): (%v, %v)", found, err)
+		}
+		rev.Models = []string{"m-a"}
+		mustPutKey(t, s, rev)
+		dev, found, err := s.Key("k-dev")
+		if err != nil || !found {
+			t.Fatalf("Key(k-dev): (%v, %v)", found, err)
+		}
+		dev.Models = []string{"m-c"}
+		mustPutKey(t, s, dev)
 		_, _, ref := p.acquire("c", WireOpenAI, "m-b", "", ClassReviewer, 2)
 		if ref == nil || ref.status != http.StatusBadRequest || ref.code != poolCodeConfig ||
 			!strings.Contains(ref.message, `no reviewer-class managed key on wire openai serves model "m-b"`) {
-			t.Errorf("refusal = %+v, want the config face naming the class and the model", ref)
+			t.Errorf("refusal = %+v, want the config face for a pool where neither class serves", ref)
+		}
+	})
+
+	t.Run("a reviewer class that serves the model but cannot serve right now waits", func(t *testing.T) {
+		// The trigger reads the models lists only: a classed entry that
+		// serves the model but is dry, disabled, or expired keeps the D18
+		// waiting face — never the dev fallback (the temporarily-
+		// unavailable shape, not the cannot-serve one).
+		for _, c := range []struct {
+			name   string
+			mutate func(*ManagedKey)
+		}{
+			{"dry", func(k *ManagedKey) { k.DryKind = DryTransient; k.DryUntil = testBase.Add(time.Hour) }},
+			{"disabled", func(k *ManagedKey) { k.Enabled = false }},
+			{"expired", func(k *ManagedKey) { past := testBase.Add(-time.Hour); k.ExpiresAt = &past }},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				s, p := newScenario(t)
+				rev, found, err := s.Key("k-rev")
+				if err != nil || !found {
+					t.Fatalf("Key(k-rev): (%v, %v)", found, err)
+				}
+				rev.Models = []string{"m-a"}
+				c.mutate(&rev)
+				mustPutKey(t, s, rev)
+				_, _, ref := p.acquire("c", WireOpenAI, "m-a", "", ClassReviewer, 2)
+				if ref == nil || ref.code != poolCodeDry || !strings.Contains(ref.message, "every reviewer-class managed key") {
+					t.Errorf("refusal = %+v, want the waiting face naming the reviewer class (no dev fallback)", ref)
+				}
+			})
+		}
+	})
+
+	t.Run("a reviewer assignment hint rides the same fallback", func(t *testing.T) {
+		// The binding is a preference, not a reservation: the hinted
+		// reviewer entry cannot serve the model, so the dev scan proceeds.
+		s, p := newScenario(t)
+		rev, found, err := s.Key("k-rev")
+		if err != nil || !found {
+			t.Fatalf("Key(k-rev): (%v, %v)", found, err)
+		}
+		rev.Models = []string{"m-a"}
+		mustPutKey(t, s, rev)
+		if err := s.SetAssignment("w-rev", WireOpenAI, ClassReviewer, "k-rev"); err != nil {
+			t.Fatal(err)
+		}
+		got, release, ref := p.acquire("w-rev", WireOpenAI, "m-b", "k-rev", ClassReviewer, 2)
+		if ref != nil || got.Alias != "k-dev" {
+			t.Fatalf("acquire(reviewer hint, model miss) = (%v, %v), want the dev fallback serving", got, ref)
+		}
+		release()
+	})
+
+	t.Run("a dev-class model miss never falls back to the reviewer entries", func(t *testing.T) {
+		// The widening is one-sided: only the reviewer class drafts dev
+		// keys in. A dev round whose class cannot serve the model stays
+		// the config refusal.
+		s, p := newScenario(t)
+		dev, found, err := s.Key("k-dev")
+		if err != nil || !found {
+			t.Fatalf("Key(k-dev): (%v, %v)", found, err)
+		}
+		dev.Models = []string{"m-a"}
+		mustPutKey(t, s, dev)
+		_, _, ref := p.acquire("c", WireOpenAI, "m-b", "", ClassDev, 2)
+		if ref == nil || ref.status != http.StatusBadRequest || ref.code != poolCodeConfig ||
+			!strings.Contains(ref.message, `no dev-class managed key on wire openai serves model "m-b"`) {
+			t.Errorf("refusal = %+v, want the dev class's config face with no reviewer fallback", ref)
 		}
 	})
 }
@@ -2459,6 +2571,59 @@ func TestKeysEndpoints(t *testing.T) {
 		}
 		if stored, found, _ := s.Key("k-rev"); !found || stored.RoleClass != ClassReviewer {
 			t.Errorf("stored key = (found %v, class %q), want the reviewer class carried through the upsert", found, stored.RoleClass)
+		}
+	})
+
+	t.Run("the rename endpoint re-points the references", func(t *testing.T) {
+		// PATCH /keys/<alias> is the forward-only rename's JSON face
+		// (2026-12-22): the store's one transaction moves the entry and
+		// its referencing assignments and seats; the refusals surface as
+		// the 400 body — the same faces the dash's form renders.
+		s, root := keysFixture(t)
+		if status, b := doReq(t, http.MethodPost, root+"/keys", http.Header{},
+			[]byte(`{"alias":"k-old","wire":"openai","url":"http://127.0.0.1:9112","key":"sk-pool-k-old","tier":2}`)); status != http.StatusNoContent {
+			t.Fatalf("create = (%d) %s, want 204", status, b)
+		}
+		if status, b := doReq(t, http.MethodPost, root+"/keys", http.Header{},
+			[]byte(`{"alias":"k-mate","wire":"openai","url":"http://127.0.0.1:9113","key":"sk-pool-k-mate","tier":2}`)); status != http.StatusNoContent {
+			t.Fatalf("create mate = (%d) %s, want 204", status, b)
+		}
+		if err := s.SetAssignment("w-1", WireOpenAI, ClassDev, "k-old"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.PutSeat(Seat{Name: "s-r", BoundAlias: "k-old", Priority: 1, Enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+
+		if status, b := doReq(t, http.MethodPatch, root+"/keys/k-old", http.Header{}, []byte(`{"alias":"k-new"}`)); status != http.StatusNoContent {
+			t.Fatalf("rename = (%d) %s, want 204", status, b)
+		}
+		if _, found, _ := s.Key("k-old"); found {
+			t.Error("the old alias survived the rename")
+		}
+		if _, found, _ := s.Key("k-new"); !found {
+			t.Error("the renamed entry is missing")
+		}
+		if alias, found, _ := s.Assignment("w-1", WireOpenAI, ClassDev); !found || alias != "k-new" {
+			t.Errorf("assignment = (%q, %v), want it re-pointed", alias, found)
+		}
+		if seat, found, _ := s.Seat("s-r"); !found || seat.BoundAlias != "k-new" {
+			t.Errorf("seat binding = (%q, %v), want it re-pointed", seat.BoundAlias, found)
+		}
+
+		// The refusals: a collision with a live alias, a bad body, a
+		// missing source, an empty target.
+		if status, b := doReq(t, http.MethodPatch, root+"/keys/k-new", http.Header{}, []byte(`{"alias":"k-mate"}`)); status != http.StatusBadRequest || !strings.Contains(b, "already enrolled") {
+			t.Errorf("rename onto a live alias = (%d) %s, want 400", status, b)
+		}
+		if status, _ := doReq(t, http.MethodPatch, root+"/keys/k-new", http.Header{}, []byte(`{`)); status != http.StatusBadRequest {
+			t.Errorf("bad rename body = %d, want 400", status)
+		}
+		if status, b := doReq(t, http.MethodPatch, root+"/keys/ghost", http.Header{}, []byte(`{"alias":"k-x"}`)); status != http.StatusBadRequest || !strings.Contains(b, "no such key") {
+			t.Errorf("rename of a missing key = (%d) %s, want 400", status, b)
+		}
+		if status, _ := doReq(t, http.MethodPatch, root+"/keys/k-new", http.Header{}, []byte(`{"alias":""}`)); status != http.StatusBadRequest {
+			t.Errorf("empty rename alias = %d, want 400", status)
 		}
 	})
 }

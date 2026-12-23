@@ -72,6 +72,7 @@ type uiKeyRow struct {
 	Wire             string
 	Class            string // "dev" or "reviewer" — "" reads as dev
 	Host             string
+	Models           string // comma-joined; "" = the empty list serves everything
 	KeyMasked        string
 	Tier             int
 	CapWorkers       string
@@ -224,6 +225,7 @@ func (s *uiServer) keysView() uiKeysView {
 			Wire:       k.Wire,
 			Class:      class,
 			Host:       urlHost(k.URL),
+			Models:     strings.Join(k.Models, ", "),
 			KeyMasked:  metricsrelay.MaskKey(k.Key),
 			Tier:       k.Tier,
 			CapWorkers: capCell(k.MaxWorkers, metricsrelay.EffectiveMaxWorkers(*k)),
@@ -484,7 +486,12 @@ func foldSeatUsage(entries []metricsrelay.Entry, prices map[string]modelPrice) m
 type uiKeyForm struct {
 	Editing bool
 	Alias   string
-	Wire    string
+	// OriginalAlias is the identity the edited row sits under — the
+	// rename's source when the alias input changed. It rides the hidden
+	// field so a failed submit's re-render keeps pointing the rename at
+	// the old name, never at the typed one.
+	OriginalAlias string
+	Wire          string
 	// Class is the key class select's value: "dev" (the default class)
 	// or "reviewer". Stored normalized — "" reads as dev everywhere.
 	Class      string
@@ -915,6 +922,7 @@ func (s *uiServer) keyFormFor(alias string) uiKeyForm {
 	}
 	form.Editing = true
 	form.Alias = k.Alias
+	form.OriginalAlias = k.Alias
 	form.Wire = k.Wire
 	form.Class = k.RoleClass
 	if form.Class != metricsrelay.ClassReviewer {
@@ -960,6 +968,7 @@ func (s *uiServer) replicateForm(alias string) uiKeyForm {
 	form := s.keyFormFor(alias)
 	form.Editing = false
 	form.Alias = ""
+	form.OriginalAlias = ""
 	form.KeyMasked = ""
 	form.DryKind = ""
 	form.Expired = false
@@ -1065,12 +1074,15 @@ func (s *uiServer) seatOptions(current string) []uiBoundKeyOption {
 
 // saveKey upserts the submitted entry (create, or an edit that preserves
 // the enrollment age, the live dry state, and the last-used stamp — the
-// dry re-enable is the dry state's only writer). The key field is
-// write-only: blank on an edit keeps the stored material, and the
-// submitted material never rides the re-rendered form. The expiry field
-// is the D23 revival: clearing or future-dating returns an expired entry
-// to the pool with no probe and no re-enable — the store write is the
-// whole mechanism, eligibility reads the row fresh.
+// dry re-enable is the dry state's only writer). An edit whose alias
+// input changed renames first — the forward-only cascade
+// (store.RenameKey) — then lands the field edit under the new name, so a
+// rename never needs delete + re-add and never interrupts a round. The
+// key field is write-only: blank on an edit keeps the stored material,
+// and the submitted material never rides the re-rendered form. The
+// expiry field is the D23 revival: clearing or future-dating returns an
+// expired entry to the pool with no probe and no re-enable — the store
+// write is the whole mechanism, eligibility reads the row fresh.
 func (s *uiServer) saveKey(w http.ResponseWriter, req *http.Request) {
 	// The Decision API entry rides the same route (D11): a submission
 	// whose kind field says "decision" is the decision form's, dispatched
@@ -1104,13 +1116,24 @@ func (s *uiServer) saveKey(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	alias := strings.TrimSpace(req.FormValue("alias"))
-	stored, found, err := s.mstore.Key(alias)
+	// The forward-only rename (2026-12-22): an edit whose alias input
+	// changed rides original_alias — the identity the stored row sits
+	// under — so the read, the edit semantics (dry state, key carry,
+	// enrollment age), and the rename all key on the old name while the
+	// entry lands under the new one. A create posts no original_alias.
+	original := strings.TrimSpace(req.FormValue("original_alias"))
+	storedAlias := alias
+	if original != "" {
+		storedAlias = original
+	}
+	stored, found, err := s.mstore.Key(storedAlias)
 	if err != nil || !found {
 		stored, found = metricsrelay.ManagedKey{}, false
 	}
 	form := uiKeyForm{
 		Editing:            found,
 		Alias:              alias,
+		OriginalAlias:      storedAlias,
 		Wire:               req.FormValue("wire"),
 		Class:              strings.TrimSpace(req.FormValue("class")),
 		URL:                strings.TrimSpace(req.FormValue("url")),
@@ -1140,6 +1163,25 @@ func (s *uiServer) saveKey(w http.ResponseWriter, req *http.Request) {
 	if len(errs) > 0 {
 		fail(form)
 		return
+	}
+	// The rename lands before the field edit: one transaction moves the
+	// row and its referencing assignments and seats, then the save below
+	// upserts the submitted fields under the new alias. keyFromForm has
+	// already held the alias rules (non-empty, no '/', the reserved
+	// alias); the collision and the decision-entry refusals are the
+	// store's, surfaced as the form error like every other PutKey
+	// refusal.
+	if found && storedAlias != k.Alias {
+		if err := s.mstore.RenameKey(storedAlias, k.Alias); err != nil {
+			form.Err = err.Error()
+			fail(form)
+			return
+		}
+		// The rename is durable even if the edit below refuses: the
+		// re-render's hidden original now points at the new alias, so a
+		// fixed resubmit reads and saves under the renamed row instead of
+		// renaming again from the old (already gone) name.
+		form.OriginalAlias = k.Alias
 	}
 	if err := s.mstore.PutKey(k); err != nil {
 		form.Err = err.Error()
