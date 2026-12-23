@@ -113,7 +113,7 @@ func RunSelfTestActivity(ctx context.Context, input SelfTestInput) (SelfTestResu
 	// other resolver failure (the AI round dying, a slot wait) is an
 	// activity error like every resolver failure — the round fails with
 	// it, never silently green.
-	argv, err := nativeTestCommand(ctx, input.WorktreePath, "")
+	argv, err := nativeTestCommand(ctx, input.WorktreePath, "", "")
 	if errors.Is(err, ErrSuiteRunnerMissing) {
 		return SelfTestResult{
 			Skipped:       true,

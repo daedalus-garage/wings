@@ -1591,6 +1591,15 @@ type Config struct {
 	// (deprecated), "codex", or "hands" (see agents for the accepted
 	// values).
 	Agent string `yaml:"agent"`
+	// TestCmd is the operator's test-suite command: set, every suite
+	// execution of a run uses it outright — the repo's .wings.yaml
+	// tests: declaration, Makefile/language detection, and the AI
+	// discovery round are all skipped (see
+	// activities.ResolveTestCommandActivity). The value is frozen into
+	// the run input at submit, so editing it mid-run never retargets a
+	// live run. Empty (the default) leaves resolution to the usual
+	// order.
+	TestCmd string `yaml:"test_cmd"`
 	// BranchPrefix names the preserved branch carrying a run's approved
 	// work: <prefix>/issue-<id>-<unix timestamp>. It is deliberately
 	// separate from temporal.task_queue — the queue routes workflows and
@@ -2017,6 +2026,7 @@ func tinyPlannerRenderOf(p TinyPlannerConfig) tinyPlannerRender {
 // explicit 0 ("0s", unlimited) stays distinct from unset on the round-trip.
 type renderConfig struct {
 	Agent                  string              `yaml:"agent"`
+	TestCmd                string              `yaml:"test_cmd"`
 	BranchPrefix           string              `yaml:"branch_prefix"`
 	Authorship             bool                `yaml:"authorship"`
 	WorkerID               string              `yaml:"worker_id"`
@@ -2058,6 +2068,7 @@ type renderConfig struct {
 func (c Config) RenderYAML() (string, error) {
 	out, err := yaml.Marshal(renderConfig{
 		Agent:                  c.Agent,
+		TestCmd:                c.TestCmd,
 		BranchPrefix:           c.BranchPrefix,
 		Authorship:             c.Authorship,
 		WorkerID:               c.WorkerID,

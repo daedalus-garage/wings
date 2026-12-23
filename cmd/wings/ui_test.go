@@ -607,13 +607,25 @@ func uiFailedEvent(scheduledID int64, when time.Time, message string) *historypb
 // first GET spawns the config's background probe, later polls pick its
 // result up, and the loop re-renders until no cold "probing…" face
 // remains — so assertions see landed probes, not the cold-cache answer.
+// Polls ride the 204-tolerant contract, not strict GET: while the probe
+// is in flight the cold render is byte-identical between polls, and
+// renderFrag answers the unchanged repeat 204 No Content by design —
+// under load the probe's roundtrip spans a poll interval and the strict
+// 200-only contract turned that designed 204 into a fatal (the
+// preflight-only flake). The deadline failure reports the last observed
+// status and body so a stuck warm-up names its face.
 func warmProbes(t *testing.T, h *uiHarness, path string) string {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
+	var lastCode int
+	var lastBody string
 	for {
-		out := h.get(t, path)
-		if !strings.Contains(out, "probing…") || time.Now().After(deadline) {
-			return out
+		lastCode, lastBody = h.poll(t, path)
+		if lastCode == http.StatusOK && !strings.Contains(lastBody, "probing…") {
+			return lastBody
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("warmProbes %s never landed: last poll = %d, body %q", path, lastCode, lastBody)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -931,7 +943,10 @@ func TestUIDashMobileRowCards(t *testing.T) {
 // whether the probe reached the provider — the roster's "will the next
 // round reach the API?" answer, readable without re-running a probe. The
 // fallback badge only exists when the config arms one, and carries the
-// fallback probe's own face.
+// fallback probe's own face. The last subtest also pins the warm-up path
+// itself across a mid-warm unchanged poll: a stalled provider holds the
+// cold render byte-identical for a poll, renderFrag answers that poll
+// 204, and the final tooltip face must still land after it.
 func TestUIWorkerProbeTooltips(t *testing.T) {
 	rec := func(t *testing.T, h *uiHarness, name, providerYAML string) {
 		t.Helper()
@@ -980,6 +995,38 @@ func TestUIWorkerProbeTooltips(t *testing.T) {
 			if !strings.Contains(out, want) {
 				t.Errorf("rows lack %q:\n%s", want, out)
 			}
+		}
+	})
+
+	t.Run("a stalled provider holds a mid-warm 204 and still lands its face", func(t *testing.T) {
+		h := newUIHarness(t)
+		// The provider stub stalls before answering: the background probe
+		// cannot land until it does, so the poll right behind the first
+		// render still sees the byte-identical cold face — the mid-warm
+		// unchanged poll renderFrag answers 204 by design, and the face
+		// the strict-GET warm-up fatalled on under load.
+		prov := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			time.Sleep(150 * time.Millisecond)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("{}"))
+		}))
+		t.Cleanup(prov.Close)
+		rec(t, h, "w-slow", "provider:\n  type: anthropic\n  url: "+prov.URL+"\n  key: k\n  model: m\n")
+
+		code, out := h.poll(t, "/workers/rows")
+		if code != http.StatusOK || !strings.Contains(out, "probing…") {
+			t.Fatalf("first rows poll = %d, want 200 with the cold probing face:\n%s", code, out)
+		}
+		if code, out := h.poll(t, "/workers/rows"); code != http.StatusNoContent {
+			t.Fatalf("mid-warm rows poll = %d, %q; want the unchanged-render 204", code, out)
+		}
+
+		out = warmProbes(t, h, "/workers/rows")
+		if !strings.Contains(out, `title="last probe reached the primary provider (ok (http 200)); TTL-cached, may be stale"`) {
+			t.Errorf("rows lack the reached-primary tooltip after the mid-warm 204:\n%s", out)
+		}
+		if !strings.Contains(out, ">primary ✓</span>") {
+			t.Errorf("rows lack the primary ✓ badge:\n%s", out)
 		}
 	})
 }

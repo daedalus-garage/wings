@@ -206,13 +206,23 @@ type pipelineRun struct {
 	// round — any round may have edited the worktree. lastSuite is the
 	// completion time of the last suite execution. The terminal gate
 	// (suiteStale) compares them: no automatic park or approval may land
-	// while the suite predates the last edit. suiteCommand is the last
-	// resolved suite command, the one the gate's force-run executes —
-	// never a fresh discovery, which could spend agent rounds (and quota
-	// heartbeats) at the terminal transition itself.
+	// while the suite predates the last edit. suiteCommand is the run's
+	// suite command, frozen at the first resolution and reused by every
+	// later suite execution — mid-run rounds and the terminal gate's
+	// force-run alike; re-resolving would both spend agent rounds (and
+	// quota heartbeats) at the terminal transition and hand the terminal
+	// gate a different suite than the run ran.
 	lastEdit     time.Time
 	lastSuite    time.Time
 	suiteCommand string
+	// suiteMemo is the memoized suite-command-memoization marker (see its
+	// pipeline.go const): resolveTestCommand's frozen-command early-return
+	// reads it. Memoized at startRun — the choke point every flow passes
+	// through before any suite surface can fire — so a pre-marker history
+	// replays with the flag unset and keeps issuing the re-dispatches its
+	// history holds, while a post-marker execution freezes the first
+	// resolution the way the memoization intends.
+	suiteMemo bool
 	// The test phase's self-run arm (selfTestArm / runAgentSelfTest /
 	// selfTestCmd): armed once the flow ran a suite resolution, regardless
 	// of the ReviewerSelfTest policy — the policy gates the reviewer leg
@@ -564,6 +574,11 @@ func startRun(ctx workflow.Context, input PipelineInput) (*pipelineRun, func(), 
 	// replays byte-identically, so its recorded suites collect no digest
 	// baseline and its recorded stamps stay unconditional.
 	r.approvalLoopFix = suiteFreshnessApprovalLoopFixEnabled(ctx)
+	// The suite-command memoization marker: resolveTestCommand freezes the
+	// first resolution only behind it — a pre-marker history recorded a
+	// re-resolution per suite surface, and replay must keep issuing those
+	// dispatches (see suiteCommandMemoChangeID).
+	r.suiteMemo = suiteCommandMemoEnabled(ctx)
 	// Reviewer/tester self-run (2026-12-16 ruling): submit-resolved like
 	// the input's other policy fields — nil (a pre-field input) keeps the
 	// self-run off, replay-safe by the same construction SkipPreflight
@@ -1903,22 +1918,36 @@ func (r *pipelineRun) runAgentSelfTest() string {
 
 // resolveTestCommand resolves the worktree's test-suite entrypoint,
 // absorbing slot waits and quota exhaustion the same way agent rounds do.
-// Anything else — including a discovery timeout — is not suite output a
-// reviewer can act on, so the error fails the run instead of feeding the
-// fix loop a synthetic red round.
+// The first resolution of an execution is the run's suite command: it is
+// remembered in suiteCommand and every later suite execution — mid-run
+// fix/test rounds, review-triggered suites, the terminal freshness
+// force-run — reuses it instead of re-dispatching discovery, so a mid-run
+// edit to the Makefile or the .wings.yaml tests: declaration cannot
+// retarget the suite the run is judged by. The memoization is
+// marker-gated (suiteCommandMemoChangeID, memoized as suiteMemo): a
+// pre-marker replay recorded a re-resolution per suite surface, so its
+// early-return stays off and replay keeps issuing the dispatches that
+// history holds. Anything else — including a discovery timeout — is not
+// suite output a reviewer can act on, so the error fails the run instead
+// of feeding the fix loop a synthetic red round.
 func (r *pipelineRun) resolveTestCommand() (string, error) {
+	if r.suiteMemo && r.suiteCommand != "" {
+		// One suite command per run: this execution already resolved it,
+		// and that command is the one every later suite execution — the
+		// terminal freshness force-run included — is judged by.
+		return r.suiteCommand, nil
+	}
 	for {
 		var command string
 		err := workflow.ExecuteActivity(r.discoverCtx, activities.ResolveTestCommandActivity,
-			r.worktree.WorktreePath, r.input.Agent).Get(r.ctx, &command)
+			r.worktree.WorktreePath, r.input.Agent, r.input.TestCmd).Get(r.ctx, &command)
 		if err == nil {
 			// A discovery round is an agent round (same slot semaphore, same
 			// quota absorption), so its completion refreshes activity like
 			// any other.
 			r.touch()
-			// Remembered for the terminal freshness gate's force-run —
-			// resolving again at a terminal transition would spend a
-			// discovery round there.
+			// Frozen for the run's whole life: every later suite execution
+			// reuses this command (see above).
 			r.suiteCommand = command
 			return command, nil
 		}

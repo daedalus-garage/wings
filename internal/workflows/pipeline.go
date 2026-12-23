@@ -92,6 +92,14 @@ type PipelineInput struct {
 	// for this run; empty — a run whose input predates the field, replayed
 	// by a newer worker — falls back to the worker's WINGS_AGENT.
 	Agent string
+	// TestCmd, resolved from the config's test_cmd key at submit, is this
+	// run's test-suite command: set, it wins outright over every
+	// discovery surface (the .wings.yaml tests: declaration, Makefile and
+	// language detection, the AI discovery round); empty — the default,
+	// and every run whose input predates the field — leaves resolution to
+	// the usual order. Frozen at start like the other policy fields: one
+	// resolution per run, one command for its whole life.
+	TestCmd string
 	// TaskFile records the task file the run was submitted with
 	// (-task/--task, verbatim). Empty — unset, or a run whose input
 	// predates the field — stamps no WingsTaskFile attribute at start.
@@ -635,6 +643,26 @@ const suiteFreshnessApprovalLoopFixChangeID = "suite-freshness-approval-loop-fix
 
 func suiteFreshnessApprovalLoopFixEnabled(ctx workflow.Context) bool {
 	return workflow.GetVersion(ctx, suiteFreshnessApprovalLoopFixChangeID, workflow.DefaultVersion, 1) == 1
+}
+
+// suiteCommandMemoChangeID gates the suite-command memoization behind its
+// own version marker, for the same replay reason as the markers above:
+// the memoized resolveTestCommand early-return removes the 2nd…Nth
+// ResolveTestCommandActivity dispatch — every mid-run suite surface
+// (preflight, suite round, post-turn, test phase, test-only, refactor,
+// bugfix) re-resolved on the old worker — and replaying such a history
+// with the early-return in place would issue fewer commands than the
+// history holds, wedging the run with a nondeterminism failure at the
+// next worker upgrade. Pre-marker replays get DefaultVersion and keep
+// re-dispatching discovery exactly as their history recorded it;
+// post-marker executions resolve once and reuse. Its own marker, not
+// suiteFreshnessApprovalLoopFixChangeID's: fix-era histories already
+// carry that marker at 1, and dropping their recorded re-dispatches in
+// replays would re-create the wedge this marker prevents.
+const suiteCommandMemoChangeID = "suite-command-memoization"
+
+func suiteCommandMemoEnabled(ctx workflow.Context) bool {
+	return workflow.GetVersion(ctx, suiteCommandMemoChangeID, workflow.DefaultVersion, 1) == 1
 }
 
 func setRunStatus(ctx workflow.Context, s RunStatus) {

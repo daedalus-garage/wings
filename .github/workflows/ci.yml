@@ -83,7 +83,7 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Test
-        run: go test -race -coverprofile=coverage.out ./...
+        run: make test
       - name: Measure coverage
         id: coverage
         run: |

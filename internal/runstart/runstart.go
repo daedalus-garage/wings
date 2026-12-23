@@ -276,6 +276,12 @@ func Validate(cfg config.Config, req Request) error {
 	if err := cfg.AgentWireConflict(effectiveAgent); err != nil {
 		return err
 	}
+	// The config's test_cmd is the run's suite command verbatim when set:
+	// a whitespace-only value would ride the frozen input as an invisible
+	// command — refuse it here, naming the key, before anything starts.
+	if cfg.TestCmd != "" && strings.TrimSpace(cfg.TestCmd) == "" {
+		return fmt.Errorf("config test_cmd %q is empty after trimming — set the suite command or remove the key", cfg.TestCmd)
+	}
 	if _, ok := Registry[req.WorkflowName]; !ok {
 		return fmt.Errorf("unknown workflow %q (available: %s)", req.WorkflowName, workflowNames())
 	}
@@ -432,7 +438,10 @@ func Start(cfg config.Config, req Request) (Run, error) {
 		FrozenPaths:  spec.FrozenPaths,
 		BranchPrefix: req.BranchPrefix,
 		Agent:        req.Agent,
-		Authorship:   cfg.Authorship,
+		// The config's test_cmd, frozen at submit like the policy fields
+		// below; empty keeps the run's own resolution order.
+		TestCmd:    strings.TrimSpace(cfg.TestCmd),
+		Authorship: cfg.Authorship,
 		// The round timeouts are resolved by Load: nil is gone (defaults
 		// applied) and an explicit 0 has become UnlimitedTimeout, so the
 		// input carries a concrete ceiling — or the sentinel for unlimited.

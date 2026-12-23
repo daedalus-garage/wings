@@ -733,6 +733,16 @@ func continuePipeline(cfg config.Config, workflowID, prompt string, detach bool,
 		return err
 	}
 
+	// The continued run keeps the aborted attempt's test command, frozen
+	// at start like the policy fields around it; a pre-field attempt
+	// (empty in its recorded history) resolves like a fresh run from the
+	// current config — the same first-set-wins shape the branch prefix
+	// and agent above apply.
+	testCmd := prev.TestCmd
+	if testCmd == "" {
+		testCmd = strings.TrimSpace(cfg.TestCmd)
+	}
+
 	base, err := activities.AbortedBranchNameFor(prev.IssueID, workflows.FlowScope(flow))
 	if err != nil {
 		return err
@@ -784,6 +794,8 @@ func continuePipeline(cfg config.Config, workflowID, prompt string, detach bool,
 		// (2026-12-18). The same first-set-wins shape the branch prefix
 		// above applies.
 		Agent: continueAgent(agentCLI, prev.Agent, cfg.Agent),
+		// The run's test command, frozen at start (see above).
+		TestCmd: testCmd,
 		// The continued run keeps the aborted attempt's folder grants,
 		// frozen at start like its write-scope policy.
 		Folders: prev.Folders,
