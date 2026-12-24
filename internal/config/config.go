@@ -246,6 +246,17 @@ const (
 	ProviderReviewerURLEnv   = "WINGS_PROVIDER_REVIEWER_BASE_URL"
 	ProviderReviewerKeyEnv   = "WINGS_PROVIDER_REVIEWER_API_KEY"
 	ProviderReviewerModelEnv = "WINGS_PROVIDER_REVIEWER_MODEL"
+	// ProviderReviewerAgentEnv and ProviderReviewerAuthEnv carry the
+	// provider.reviewer agent and auth posture (provider.reviewer.agent /
+	// auth) into the worker environment. reviewerAgent lets reviewer rounds
+	// run a different jailed CLI than the serving agent; reviewerEnv reads
+	// the posture to resolve the reviewer's credential handling — keyed
+	// (the per-field fallback chain), unkeyed (no credential exported),
+	// or cli (the agent's own host config and login, no wings wire at
+	// all). Exported only when set; scrubbed from the daemon spawn
+	// (ProviderEnvVars) like every other provider-derived value.
+	ProviderReviewerAgentEnv = "WINGS_PROVIDER_REVIEWER_AGENT"
+	ProviderReviewerAuthEnv  = "WINGS_PROVIDER_REVIEWER_AUTH"
 	// TinyPlannerURLEnv, TinyPlannerKeyEnv, and TinyPlannerModelEnv
 	// carry the tiny.planner endpoint (tiny.planner.url / key / model)
 	// into the worker environment. plannerEnv applies them to the tiny
@@ -282,8 +293,8 @@ const (
 	// that role's rounds send no thinking signal and the backend's own
 	// default stands. Scrubbed from the daemon spawn (ProviderEnvVars)
 	// like every other provider-derived value.
-	OpenAIThinkingEnv  = "WINGS_OPENAI_THINKING"
-	WireThinkingEnv    = "WINGS_WIRE_THINKING"
+	OpenAIThinkingEnv = "WINGS_OPENAI_THINKING"
+	WireThinkingEnv   = "WINGS_WIRE_THINKING"
 	// ToolRelayURLEnv carries the staged base URL of the worker's tiny
 	// tool-call relay (internal/toolrelay) — the relay's loopback address
 	// plus the openai upstream's path prefix, so pi's and opencode's
@@ -684,13 +695,40 @@ type OpenAIConfig struct {
 // one channel whichever wire serves, so a set provider value wins over
 // either legacy section's (see ProviderChannels).
 //
-// Which jailed CLI consumes the section is still agent:'s decision (it
-// stays top-level, as do the agent-native levers thinking/stream): staging
+// Which jailed CLI consumes the section is still agent:'s decision by
+// default (it stays top-level, as do the agent-native levers
+// thinking/stream), with one exception: provider.reviewer.agent retargets
+// the reviewer roles' CLI (see ProviderReviewerConfig.Agent). Staging
 // keys off the exported env vars, and the type dispatches those onto the
 // ANTHROPIC_*/OPENAI_* channels, so every existing consumer — the
 // aider/pi/codex/opencode staging, the status probe, the tiny tool relay —
 // serves a provider-served round with no per-agent knowledge of the
 // section.
+// The reviewer auth postures (provider.reviewer.auth) — how a reviewer
+// round's provider access authenticates, independently of the serving
+// provider's own posture:
+//
+//   - keyed (ReviewerAuthKeyed): the round carries an API key on the
+//     provider wire — reviewer.key, falling back to the serving key per
+//     the documented field fallback when unset. This is the historical
+//     behavior, spelled out so a config states its posture instead of
+//     implying it from key presence.
+//   - unkeyed (ReviewerAuthUnkeyed): the round dials an endpoint that
+//     takes no credential — a local gateway, an ambient proxy. No key is
+//     exported (reviewer.key is a load error beside it), and the metrics
+//     relay is stripped from the round too, since the relay substitutes
+//     the serving entry's credential — the inheritance this posture
+//     refuses. url/model still resolve reviewer → serving per field.
+//   - cli (ReviewerAuthCLI): the round runs on the agent CLI's own host
+//     config and login state (the mounted ~/.claude, ~/.codex, ~/.pi,
+//     opencode data home) — wings stages no endpoint, credential, or
+//     model, and reviewer url/key/model beside it are load errors.
+const (
+	ReviewerAuthKeyed   = "keyed"
+	ReviewerAuthUnkeyed = "unkeyed"
+	ReviewerAuthCLI     = "cli"
+)
+
 // ProviderReviewerConfig is the reviewer role's nested provider override
 // group (provider.reviewer): endpoint url, key, and model. Each field is
 // independently settable; any subset is legal. Unset fields fall back to
@@ -701,6 +739,82 @@ type ProviderReviewerConfig struct {
 	URL   string `yaml:"url"`
 	Key   string `yaml:"key"`
 	Model string `yaml:"model"`
+	// Agent selects which jailed CLI runs the reviewer rounds, independently
+	// of the top-level agent: "claude", "opencode", "pi", "aider"
+	// (deprecated), "codex", or "hands" (ValidateAgent). Unset (the
+	// default) keeps every reviewer round on the serving agent — the
+	// historical behavior, byte-identical. Set, reviewer roles
+	// (dev-review, test-review, final-review, triage) launch this CLI
+	// while implementation, test, planner, and every other role keep the
+	// top-level one; the tiny.final_review: false gate bypasses it with
+	// the rest of the reviewer override. The staging, host-state mounts,
+	// resume tracking, metrics selection, and jail grants all follow the
+	// resolved CLI, so the reviewer agent needs no wings-side knowledge of
+	// its own — it must merely be servable by the wire this config stages
+	// for it (ReviewerWireConflict refuses the unservable shapes at the
+	// start gate, the same launch-time ruling AgentWireConflict applies to
+	// the top-level agent).
+	Agent string `yaml:"agent"`
+	// Auth names the reviewer round's credential posture explicitly — one
+	// of the ReviewerAuth* values, "keyed", "unkeyed", or "cli". Unset
+	// (the default) means keyed-by-fallback: the historical behavior where
+	// a configured reviewer.key rides the wire and an unset one inherits
+	// the serving credential. Set, the posture is enforced at round time
+	// (reviewerEnv): unkeyed strips every key and the metrics relay (whose
+	// credential substitution would leak the serving key right back);
+	// cli strips the whole serving wire so the reviewer CLI falls back to
+	// its own host config and login. The value is validated against the
+	// section's own fields (see validate) — a posture that contradicts
+	// them is a load error, never a silent round-time surprise.
+	Auth string `yaml:"auth"`
+}
+
+// validate rejects the provider.reviewer shapes Load refuses — the
+// ambiguous and half-specified combinations that could silently use the
+// wrong credential or wire. Called from ProviderConfig.validate, so the
+// wrapper's "provider:" prefix already names the section.
+func (r ProviderReviewerConfig) validate() error {
+	if r.Agent != "" {
+		if err := ValidateAgent(r.Agent); err != nil {
+			return fmt.Errorf("reviewer.agent: %w", err)
+		}
+	}
+	switch r.Auth {
+	case "":
+		// The implicit keyed-by-fallback posture — the historical behavior.
+	case ReviewerAuthKeyed:
+	case ReviewerAuthUnkeyed:
+		if r.Key != "" {
+			return fmt.Errorf("reviewer.auth %q together with reviewer.key — an unkeyed posture exports no credential, so the key would be stripped from every reviewer round anyway; drop the key or set auth: %q", ReviewerAuthUnkeyed, ReviewerAuthKeyed)
+		}
+	case ReviewerAuthCLI:
+		if r.URL != "" || r.Key != "" || r.Model != "" {
+			return fmt.Errorf("reviewer.auth %q together with reviewer url/key/model — a cli-authenticated reviewer runs the agent's own host config and login, so wings stages no endpoint, credential, or model for it; drop the %s or set auth: %q to keep them", ReviewerAuthCLI, reviewerConfiguredFields(r), ReviewerAuthKeyed)
+		}
+		if r.Agent == "hands" {
+			return fmt.Errorf("reviewer.auth %q with reviewer.agent %q — hands reads its provider only from the staged config and fails a round without one; serve the hands reviewer keyed or unkeyed, or pick an agent with its own ambient wiring", ReviewerAuthCLI, r.Agent)
+		}
+	default:
+		return fmt.Errorf("unknown reviewer.auth %q (available: %q, %q, %q)", r.Auth, ReviewerAuthKeyed, ReviewerAuthUnkeyed, ReviewerAuthCLI)
+	}
+	return nil
+}
+
+// reviewerConfiguredFields names the reviewer fields a validation error is
+// about, so the remedy ("drop the …") names exactly what to remove.
+func reviewerConfiguredFields(r ProviderReviewerConfig) string {
+	var fields []string
+	for _, f := range []struct {
+		name  string
+		value string
+	}{
+		{"url", r.URL}, {"key", r.Key}, {"model", r.Model},
+	} {
+		if f.value != "" {
+			fields = append(fields, f.name)
+		}
+	}
+	return strings.Join(fields, "/")
 }
 
 // TinyPlannerConfig is the tiny plan round's nested provider override
@@ -904,6 +1018,11 @@ func (p ProviderConfig) validate() error {
 	// provider section (the unmanaged path) or set managed_key: pool.
 	if p.ManagedKey != "" && p.ManagedKey != "pool" {
 		return fmt.Errorf("managed_key %q: the pinned-alias mode is retired — managed_key accepts unset (off) or %q only; put the wire's url/key straight in the provider section (the unmanaged path, where provider.reviewer's env override still works) or set managed_key: pool", p.ManagedKey, "pool")
+	}
+	// The reviewer group's own shape: agent charset and the auth posture's
+	// field compatibility (see ProviderReviewerConfig.validate).
+	if err := p.Reviewer.validate(); err != nil {
+		return err
 	}
 	return nil
 }
@@ -1743,8 +1862,8 @@ type Config struct {
 	// priority waits longer at the same key, it is not served by a
 	// different one. Out-of-range values are a load error; unset defaults
 	// to 3 (the pool's own default for an unregistered consumer).
-	Priority  int             `yaml:"priority"`
-	Temporal  TemporalConfig  `yaml:"temporal"`
+	Priority int            `yaml:"priority"`
+	Temporal TemporalConfig `yaml:"temporal"`
 	// Provider is the wire-agnostic primary provider section (see
 	// ProviderConfig) — the single canonical model setting. The legacy
 	// anthropic:/openai: sections are removed; provider is the only source.
@@ -1939,26 +2058,26 @@ func metricsRenderOf(m MetricsConfig) metricsRender {
 // see durationValue). The nil stays nil — an unset key renders absent, so
 // an explicit 0 renders as its own "0s", distinct from unset.
 type tinyRender struct {
-	Enabled                 bool             `yaml:"enabled"`
-	Parser                  tinyParserRender `yaml:"parser"`
+	Enabled                 bool              `yaml:"enabled"`
+	Parser                  tinyParserRender  `yaml:"parser"`
 	Planner                 tinyPlannerRender `yaml:"planner"`
-	FinalReview             *bool            `yaml:"final_review,omitempty"`
-	TinyParseSalvageTimeout *durationValue   `yaml:"parse_salvage_timeout,omitempty"`
-	DisablePlanReview       *bool            `yaml:"disable_plan_review,omitempty"`
-	MaxInputTokens          int              `yaml:"max_input_tokens"`
-	Temperature             *float64         `yaml:"temperature,omitempty"`
-	TopP                    *float64         `yaml:"top_p,omitempty"`
-	TopK                    *int             `yaml:"top_k,omitempty"`
-	MinP                    *float64         `yaml:"min_p,omitempty"`
-	Seed                    *int             `yaml:"seed,omitempty"`
-	FrequencyPenalty        *float64         `yaml:"frequency_penalty,omitempty"`
-	PresencePenalty         *float64         `yaml:"presence_penalty,omitempty"`
-	RepetitionPenalty       *float64         `yaml:"repetition_penalty,omitempty"`
-	RepetitionContextSize   *int             `yaml:"repetition_context_size,omitempty"`
-	NoRepeatNgramSize       *int             `yaml:"no_repeat_ngram_size,omitempty"`
-	NgramWindow             *int             `yaml:"ngram_window,omitempty"`
-	XTCProbability          *float64         `yaml:"xtc_probability,omitempty"`
-	XTCThreshold            *float64         `yaml:"xtc_threshold,omitempty"`
+	FinalReview             *bool             `yaml:"final_review,omitempty"`
+	TinyParseSalvageTimeout *durationValue    `yaml:"parse_salvage_timeout,omitempty"`
+	DisablePlanReview       *bool             `yaml:"disable_plan_review,omitempty"`
+	MaxInputTokens          int               `yaml:"max_input_tokens"`
+	Temperature             *float64          `yaml:"temperature,omitempty"`
+	TopP                    *float64          `yaml:"top_p,omitempty"`
+	TopK                    *int              `yaml:"top_k,omitempty"`
+	MinP                    *float64          `yaml:"min_p,omitempty"`
+	Seed                    *int              `yaml:"seed,omitempty"`
+	FrequencyPenalty        *float64          `yaml:"frequency_penalty,omitempty"`
+	PresencePenalty         *float64          `yaml:"presence_penalty,omitempty"`
+	RepetitionPenalty       *float64          `yaml:"repetition_penalty,omitempty"`
+	RepetitionContextSize   *int              `yaml:"repetition_context_size,omitempty"`
+	NoRepeatNgramSize       *int              `yaml:"no_repeat_ngram_size,omitempty"`
+	NgramWindow             *int              `yaml:"ngram_window,omitempty"`
+	XTCProbability          *float64          `yaml:"xtc_probability,omitempty"`
+	XTCThreshold            *float64          `yaml:"xtc_threshold,omitempty"`
 }
 
 // tinyParserRender mirrors TinyParserConfig for the render.
@@ -2209,29 +2328,29 @@ func (c Config) ProviderChannels() (AnthropicConfig, OpenAIConfig) {
 	p := *c.Provider
 	if p.Type == FallbackTypeAnthropic {
 		return AnthropicConfig{
-			URL:           p.URL,
-			Key:           p.Key,
-			Model:         p.Model,
-			HeartbeatModel: p.HeartbeatModel,
-			TimeoutMS:     p.TimeoutMS,
-			ContextTokens: p.ContextTokens,
+			URL:             p.URL,
+			Key:             p.Key,
+			Model:           p.Model,
+			HeartbeatModel:  p.HeartbeatModel,
+			TimeoutMS:       p.TimeoutMS,
+			ContextTokens:   p.ContextTokens,
 			MaxOutputTokens: p.MaxOutputTokens,
-			ManagedKey:    p.ManagedKey,
+			ManagedKey:      p.ManagedKey,
 		}, OpenAIConfig{}
 	}
 	return AnthropicConfig{}, OpenAIConfig{
-		URL:              p.URL,
-		Key:              p.Key,
-		Model:            p.Model,
-		TimeoutMS:        p.TimeoutMS,
-		TopP:             p.TopP,
-		Temperature:      p.Temperature,
-		PresencePenalty:  p.PresencePenalty,
-		TopK:             p.TopK,
-		MinP:             p.MinP,
+		URL:               p.URL,
+		Key:               p.Key,
+		Model:             p.Model,
+		TimeoutMS:         p.TimeoutMS,
+		TopP:              p.TopP,
+		Temperature:       p.Temperature,
+		PresencePenalty:   p.PresencePenalty,
+		TopK:              p.TopK,
+		MinP:              p.MinP,
 		RepetitionPenalty: p.RepetitionPenalty,
-		DisableThinking:  p.DisableThinking,
-		ManagedKey:       p.ManagedKey,
+		DisableThinking:   p.DisableThinking,
+		ManagedKey:        p.ManagedKey,
 	}
 }
 
@@ -2312,6 +2431,32 @@ func (c Config) AgentWireConflict(agent string) error {
 	return nil
 }
 
+// ReviewerWireConflict reports whether the config's reviewer agent
+// (provider.reviewer.agent) would launch reviewer rounds this config
+// cannot serve: the same agent-vs-wire ruling AgentWireConflict applies to
+// the top-level agent, scoped to the reviewer chain. Two shapes pass
+// unconditionally: a reviewer url set — applyRoleOverride stages it on
+// both wire families' endpoint vars, so every CLI sees a channel (and a
+// per-CLI staging refuses an incomplete one at round start, naming the
+// remedy) — and auth "cli", which stages no wings wire at all (the CLI's
+// own host config is the provider). Everything else resolves the
+// reviewer chain to the serving provider's, so the conflict check runs
+// against the serving channels exactly as it does for the top-level
+// agent. Like AgentWireConflict, this is deliberately not a validate()
+// rule: a foreground run inherits the invoking shell's ambient channel,
+// so the conflict is a property of the launch, checked on the start path
+// (runstart.Validate) and the continue path alike.
+func (c Config) ReviewerWireConflict() error {
+	if c.Provider == nil {
+		return nil
+	}
+	r := c.Provider.Reviewer
+	if r.Agent == "" || r.Auth == ReviewerAuthCLI || r.URL != "" {
+		return nil
+	}
+	return c.AgentWireConflict(r.Agent)
+}
+
 // AgentEnv translates provider configuration into environment variables for
 // the jailed agent process. Only explicitly-set values are exported — an
 // unset field means "inherit whatever the worker's environment already
@@ -2389,6 +2534,8 @@ func (c Config) AgentEnv() []string {
 		add(ProviderReviewerURLEnv, c.Provider.Reviewer.URL)
 		add(ProviderReviewerKeyEnv, c.Provider.Reviewer.Key)
 		add(ProviderReviewerModelEnv, c.Provider.Reviewer.Model)
+		add(ProviderReviewerAgentEnv, c.Provider.Reviewer.Agent)
+		add(ProviderReviewerAuthEnv, c.Provider.Reviewer.Auth)
 	}
 	if c.Tiny.FinalReview != nil {
 		add(TinyFinalReviewEnv, strconv.FormatBool(*c.Tiny.FinalReview))
@@ -2490,6 +2637,8 @@ func ProviderEnvVars() []string {
 		ProviderReviewerURLEnv,
 		ProviderReviewerKeyEnv,
 		ProviderReviewerModelEnv,
+		ProviderReviewerAgentEnv,
+		ProviderReviewerAuthEnv,
 		TinyPlannerURLEnv,
 		TinyPlannerKeyEnv,
 		TinyPlannerModelEnv,
@@ -2565,7 +2714,10 @@ func AllWorkerEnvVars() []string {
 // endpoints — reviewer, dev, final-reviewer, the tiny planner chain —
 // and the verdict-repair
 // endpoint (reviewerEnv, devEnv, plannerEnv, and the repair pass read them
-// worker-side; all carry credentials), the metrics-staging inputs
+// worker-side; all carry credentials), the reviewer agent/auth posture
+// (the jailed-round builder resolves the reviewer CLI and credential
+// handling worker-side, before any staging reads the env), the
+// metrics-staging inputs
 // (metricsRelayEnv reads them pre-spawn and stages their output onto the
 // provider vars themselves), and the bug/mirror host paths (the prompt
 // render and the post-round mirror copies consume them worker-side). A
@@ -2577,22 +2729,27 @@ var roundEnvWorkerSideVars = map[string]bool{
 	"WINGS_FALLBACK_API_KEY":         true,
 	"WINGS_FALLBACK_MODEL":           true,
 	"WINGS_FALLBACK_HEARTBEAT_MODEL": true,
-	DevURLEnv:                           true,
-	DevKeyEnv:                           true,
-	TinyPlannerURLEnv:                   true,
-	TinyPlannerKeyEnv:                   true,
-	TinyPlannerModelEnv:                 true,
-	VerdictRepairURLEnv:                 true,
-	VerdictRepairModelEnv:               true,
-	VerdictRepairKeyEnv:                 true,
-	VerdictRepairPathEnv:                true,
-	MetricsRelayAnthropicEnv:            true,
-	MetricsRelayOpenAIEnv:               true,
-	MetricsRelayTokenEnv:                true,
-	MetricsOtelEndpointEnv:              true,
-	BugDirEnv:                           true,
-	BugMirrorEnv:                        true,
-	TestOutputMirrorEnv:                 true,
+	ProviderReviewerURLEnv:           true,
+	ProviderReviewerKeyEnv:           true,
+	ProviderReviewerModelEnv:         true,
+	ProviderReviewerAgentEnv:         true,
+	ProviderReviewerAuthEnv:          true,
+	DevURLEnv:                        true,
+	DevKeyEnv:                        true,
+	TinyPlannerURLEnv:                true,
+	TinyPlannerKeyEnv:                true,
+	TinyPlannerModelEnv:              true,
+	VerdictRepairURLEnv:              true,
+	VerdictRepairModelEnv:            true,
+	VerdictRepairKeyEnv:              true,
+	VerdictRepairPathEnv:             true,
+	MetricsRelayAnthropicEnv:         true,
+	MetricsRelayOpenAIEnv:            true,
+	MetricsRelayTokenEnv:             true,
+	MetricsOtelEndpointEnv:           true,
+	BugDirEnv:                        true,
+	BugMirrorEnv:                     true,
+	TestOutputMirrorEnv:              true,
 }
 
 // RoundEnvVars is the jailed round env's allow-list: the only variables
@@ -2925,6 +3082,21 @@ func (c Config) validate(path string) error {
 	if c.Provider != nil {
 		if err := c.Provider.validate(); err != nil {
 			return fmt.Errorf("config %s: provider: %w", path, err)
+		}
+		// The cli posture's hands rejection (ProviderReviewerConfig.validate)
+		// fires only on the explicit reviewer.agent spelling — that method
+		// cannot see the top-level agent. This shape is the same
+		// impossibility through the resolution: with no reviewer.agent the
+		// reviewer rounds resolve to c.Agent, and hands reads its provider
+		// only from the staged config, so auth cli would fail every
+		// reviewer round's staging after the worktree exists — the exact
+		// mid-run degradation the launch-time gates exist to prevent,
+		// rejected at load naming the remedy instead. An ambient
+		// WINGS_AGENT=hands is invisible here and keeps the loud round-start
+		// staging refusal, the same ambient posture AgentWireConflict
+		// documents.
+		if c.Provider.Reviewer.Auth == ReviewerAuthCLI && c.Provider.Reviewer.Agent == "" && c.Agent == "hands" {
+			return fmt.Errorf("config %s: reviewer.auth %q with no reviewer.agent resolves the reviewer to the top-level agent %q — hands reads its provider only from the staged config and fails a round without one; serve the hands reviewer keyed or unkeyed, set reviewer.agent to an agent with its own ambient wiring, or change the top-level agent", path, ReviewerAuthCLI, c.Agent)
 		}
 	}
 	// The managed-key enrollment owns its channel's endpoint: the pool

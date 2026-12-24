@@ -2762,6 +2762,8 @@ func TestAgentEnvKeysAreProviderEnvVars(t *testing.T) {
 		"ProviderReviewerURLEnv":   ProviderReviewerURLEnv,
 		"ProviderReviewerKeyEnv":   ProviderReviewerKeyEnv,
 		"ProviderReviewerModelEnv": ProviderReviewerModelEnv,
+		"ProviderReviewerAgentEnv": ProviderReviewerAgentEnv,
+		"ProviderReviewerAuthEnv":  ProviderReviewerAuthEnv,
 		"TinyFinalReviewEnv":       TinyFinalReviewEnv,
 		"VerdictRepairURLEnv":      VerdictRepairURLEnv,
 		"VerdictRepairModelEnv":    VerdictRepairModelEnv,
@@ -2769,7 +2771,7 @@ func TestAgentEnvKeysAreProviderEnvVars(t *testing.T) {
 		"VerdictRepairPathEnv":     VerdictRepairPathEnv,
 	}
 	const (
-		wantSites  = 30
+		wantSites  = 32
 		envVarName = "env"
 	)
 	// This scan and TestRunWorkerExportsAreScrubbed (cmd/wings) are
@@ -3602,6 +3604,50 @@ func TestAgentEnvReviewerEndpoint(t *testing.T) {
 	}
 }
 
+// TestAgentEnvReviewerAgentAndAuth pins the agent/auth posture's export
+// rule: a configured reviewer agent and auth posture export under their own
+// vars (the worker resolves the reviewer CLI and credential handling from
+// them before any staging reads the env), while an absent reviewer section —
+// and a present one that names neither — exports neither, the same
+// unset-means-inherit rule the endpoint trio follows.
+func TestAgentEnvReviewerAgentAndAuth(t *testing.T) {
+	cfg, err := Load(writeConfig(t, "provider:\n  type: anthropic\n  reviewer:\n    agent: codex\n    auth: unkeyed\n"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	env := cfg.AgentEnv()
+	if got := agentEnvValue(t, env, ProviderReviewerAgentEnv); got != "codex" {
+		t.Errorf("AgentEnv() %s = %q, want codex", ProviderReviewerAgentEnv, got)
+	}
+	if got := agentEnvValue(t, env, ProviderReviewerAuthEnv); got != "unkeyed" {
+		t.Errorf("AgentEnv() %s = %q, want unkeyed", ProviderReviewerAuthEnv, got)
+	}
+
+	// A reviewer section without agent/auth (the historical endpoint-only
+	// shape) exports neither: an ambient value must not arm a posture the
+	// config does not state.
+	cfg, err = Load(writeConfig(t, "provider:\n  type: anthropic\n  reviewer:\n    url: https://review.example\n"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	for _, kv := range cfg.AgentEnv() {
+		if strings.HasPrefix(kv, ProviderReviewerAgentEnv+"=") || strings.HasPrefix(kv, ProviderReviewerAuthEnv+"=") {
+			t.Errorf("AgentEnv() leaked %q with no reviewer agent/auth configured", kv)
+		}
+	}
+
+	// No reviewer section at all: neither var exists.
+	cfg, err = Load(writeConfig(t, "provider:\n  type: anthropic\n  key: sk-only\n"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	for _, kv := range cfg.AgentEnv() {
+		if strings.HasPrefix(kv, ProviderReviewerAgentEnv+"=") || strings.HasPrefix(kv, ProviderReviewerAuthEnv+"=") {
+			t.Errorf("AgentEnv() leaked %q with no provider.reviewer section configured", kv)
+		}
+	}
+}
+
 // TestProviderEnvVarsIncludesReviewerEnvs pins that the reviewer vars are
 // in the scrub/restore list: the worker must treat them as config-derived
 // exports, or a stale inherited value would arm (or mis-arm) the reviewer
@@ -3610,6 +3656,28 @@ func TestProviderEnvVarsIncludesReviewerEnvs(t *testing.T) {
 	for _, name := range []string{ProviderReviewerURLEnv, ProviderReviewerKeyEnv, ProviderReviewerModelEnv} {
 		if !slices.Contains(ProviderEnvVars(), name) {
 			t.Errorf("ProviderEnvVars() = %v, want %s listed", ProviderEnvVars(), name)
+		}
+	}
+}
+
+// TestReviewerAgentAuthEnvsScrubbedAndWorkerSide pins the reviewer agent and
+// auth posture vars on both ends of the worker env: they ride
+// ProviderEnvVars (the daemon-spawn scrub — a stale shell export must not
+// retarget a config that says nothing), they sit in roundEnvWorkerSideVars
+// (consumed by the jailed-round builder before any staging reads the env —
+// the reviewer CLI and credential handling resolve worker-side), and they
+// stay out of RoundEnvVars — the posture never rides into the sandbox, where
+// the jailed CLI could read its own credential handling.
+func TestReviewerAgentAuthEnvsScrubbedAndWorkerSide(t *testing.T) {
+	for _, name := range []string{ProviderReviewerAgentEnv, ProviderReviewerAuthEnv} {
+		if !slices.Contains(ProviderEnvVars(), name) {
+			t.Errorf("ProviderEnvVars() = %v, want %s listed", ProviderEnvVars(), name)
+		}
+		if !roundEnvWorkerSideVars[name] {
+			t.Errorf("%s is not worker-side; the reviewer agent/auth must resolve before the spawn gate", name)
+		}
+		if slices.Contains(RoundEnvVars(), name) {
+			t.Errorf("RoundEnvVars() carries %s; the reviewer posture must not ride the round env", name)
 		}
 	}
 }
@@ -3697,6 +3765,73 @@ func providerReviewer(p *ProviderConfig) ProviderReviewerConfig {
 		return ProviderReviewerConfig{}
 	}
 	return p.Reviewer
+}
+
+// TestLoadReviewerAgentAndAuth pins the provider.reviewer agent/auth
+// extension's load contract: both fields load into the struct beside the
+// endpoint trio, the posture vocabulary is a closed set, and the ambiguous
+// half-specified combinations — a key beside an unkeyed posture, endpoint
+// fields beside a cli posture, a cli posture beside the hands agent — are
+// load errors naming the offending fields, never silent round-time
+// surprises. Agent validity rides ValidateAgent, so an unknown reviewer CLI
+// fails the load exactly as a top-level agent would.
+func TestLoadReviewerAgentAndAuth(t *testing.T) {
+	cfg, err := Load(writeConfig(t, "provider:\n  type: openai\n  url: https://s.example/v1\n  key: sk-s\n  model: glm-s\n  reviewer:\n    agent: codex\n    auth: keyed\n    key: sk-review\n    model: qwen3-review\n"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := ProviderReviewerConfig{Key: "sk-review", Model: "qwen3-review", Agent: "codex", Auth: ReviewerAuthKeyed}
+	if cfg.Provider == nil || cfg.Provider.Reviewer != want {
+		t.Errorf("Provider.Reviewer = %+v, want %+v", providerReviewer(cfg.Provider), want)
+	}
+
+	// Every legal posture/agent combination loads: an agent alone (the
+	// keyed-by-fallback posture), unkeyed with a url or a model (no key),
+	// keyed spelled out beside its key, and cli alone or beside any agent
+	// with ambient wiring — hands is the one cli cannot serve.
+	for _, doc := range []string{
+		"provider:\n  type: anthropic\n  reviewer:\n    agent: codex\n",
+		"provider:\n  type: anthropic\n  reviewer:\n    agent: codex\n    auth: unkeyed\n    url: https://gate.example\n",
+		"provider:\n  type: anthropic\n  reviewer:\n    agent: codex\n    auth: unkeyed\n    model: qwen3-review\n",
+		"provider:\n  type: anthropic\n  reviewer:\n    agent: claude\n    auth: keyed\n    key: sk-review\n",
+		"provider:\n  type: anthropic\n  reviewer:\n    auth: cli\n",
+		"provider:\n  type: anthropic\n  reviewer:\n    agent: opencode\n    auth: cli\n",
+	} {
+		if _, err := Load(writeConfig(t, doc)); err != nil {
+			t.Errorf("Load(%q) = %v, want nil", strings.ReplaceAll(doc, "\n", "; "), err)
+		}
+	}
+
+	for _, c := range []struct {
+		name   string
+		yaml   string
+		wantIn []string
+	}{
+		{"unknown agent", "provider:\n  type: anthropic\n  reviewer:\n    agent: gptbot\n",
+			[]string{"reviewer.agent", `unknown agent "gptbot"`}},
+		{"unknown auth", "provider:\n  type: anthropic\n  reviewer:\n    auth: oauth\n",
+			[]string{`unknown reviewer.auth "oauth"`}},
+		{"unkeyed beside a key", "provider:\n  type: anthropic\n  reviewer:\n    auth: unkeyed\n    key: sk-review\n",
+			[]string{`reviewer.auth "unkeyed" together with reviewer.key`}},
+		{"cli beside a url", "provider:\n  type: anthropic\n  reviewer:\n    auth: cli\n    url: https://review.example\n",
+			[]string{`reviewer.auth "cli" together with reviewer url/key/model`, "drop the url"}},
+		{"cli beside a key and model", "provider:\n  type: anthropic\n  reviewer:\n    auth: cli\n    key: sk-review\n    model: qwen3-review\n",
+			[]string{`reviewer.auth "cli" together with reviewer url/key/model`, "drop the key/model"}},
+		{"cli beside the hands agent", "provider:\n  type: anthropic\n  reviewer:\n    agent: hands\n    auth: cli\n",
+			[]string{`reviewer.auth "cli" with reviewer.agent "hands"`}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := Load(writeConfig(t, c.yaml))
+			if err == nil {
+				t.Fatal("Load = nil error, want the shape rejection")
+			}
+			for _, frag := range c.wantIn {
+				if !strings.Contains(err.Error(), frag) {
+					t.Errorf("Load error %q should contain %q", err, frag)
+				}
+			}
+		})
+	}
 }
 
 func providerURL(p *ProviderConfig) string {
@@ -4578,6 +4713,97 @@ func TestAgentWireConflict(t *testing.T) {
 		}
 		if err := cfg.AgentWireConflict("claude"); err != nil {
 			t.Errorf("AgentWireConflict(claude, anthropic-typed provider) = %v, want nil", err)
+		}
+	})
+}
+
+// TestReviewerWireConflict pins the reviewer chain's own agent-vs-wire gate:
+// the same ruling AgentWireConflict applies to the top-level agent, scoped
+// to provider.reviewer.agent and resolved against the reviewer chain. Two
+// shapes pass unconditionally — a reviewer url (applyRoleOverride stages it
+// on both wire families' endpoint vars, so every CLI sees a channel) and
+// auth cli (no wings wire at all; the CLI's own host config is the provider)
+// — and a config with no reviewer agent never trips the gate, however
+// hostile its serving posture is to some other agent: the gate scopes to the
+// reviewer rounds alone. Everything else resolves to the serving channels
+// exactly as the top-level check does, hands stays exempt (it takes either
+// wire), and a refusal names the reviewer agent it failed.
+func TestReviewerWireConflict(t *testing.T) {
+	anthURL := &ProviderConfig{Type: FallbackTypeAnthropic, URL: "https://a.example", Key: "sk-a"}
+	openURL := &ProviderConfig{Type: FallbackTypeOpenAI, URL: "https://o.example/v1", Key: "sk-o", Model: "gpt-x"}
+	openURLNoModel := &ProviderConfig{Type: FallbackTypeOpenAI, URL: "https://o.example/v1", Key: "sk-o"}
+
+	withReviewer := func(p *ProviderConfig, r ProviderReviewerConfig) Config {
+		prov := *p
+		prov.Reviewer = r
+		return Config{Provider: &prov}
+	}
+
+	t.Run("the serving postures gate the reviewer agent exactly as the top-level one", func(t *testing.T) {
+		postures := []struct {
+			name     string
+			provider *ProviderConfig
+			// reviewer agents the posture leaves unserved; every other
+			// agent passes.
+			unserved []string
+		}{
+			{"an openai url as the only serving endpoint", openURL, []string{"claude"}},
+			{"a model-less openai url half-serves the wire", openURLNoModel, []string{"claude", "pi", "codex", "opencode", "aider"}},
+			{"an anthropic url as the only serving endpoint", anthURL, []string{"pi", "codex", "opencode", "aider"}},
+		}
+		for _, p := range postures {
+			t.Run(p.name, func(t *testing.T) {
+				for _, agent := range Agents() {
+					cfg := withReviewer(p.provider, ProviderReviewerConfig{Agent: agent})
+					err := cfg.ReviewerWireConflict()
+					if !slices.Contains(p.unserved, agent) {
+						if err != nil {
+							t.Errorf("ReviewerWireConflict(reviewer.agent %s) = %v, want nil", agent, err)
+						}
+						continue
+					}
+					if err == nil {
+						t.Errorf("ReviewerWireConflict(reviewer.agent %s) = nil, want the unserved-agent refusal", agent)
+						continue
+					}
+					if !strings.Contains(err.Error(), fmt.Sprintf("agent %q", agent)) {
+						t.Errorf("ReviewerWireConflict(reviewer.agent %s) error %q should name the agent", agent, err)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("shapes that pass unconditionally", func(t *testing.T) {
+		for _, agent := range Agents() {
+			// A reviewer url stages both wire families' endpoint vars, so
+			// even an agent the serving wire cannot serve sees a channel.
+			cfg := withReviewer(anthURL, ProviderReviewerConfig{Agent: agent, URL: "https://r.example"})
+			if err := cfg.ReviewerWireConflict(); err != nil {
+				t.Errorf("ReviewerWireConflict(agent %s, reviewer url set) = %v, want nil", agent, err)
+			}
+			// A cli-authenticated reviewer stages no wings wire at all —
+			// the CLI's own host config is the provider. hands beside cli
+			// is a load error (validate), so the arm skips it here.
+			if agent == "hands" {
+				continue
+			}
+			cfg = withReviewer(anthURL, ProviderReviewerConfig{Agent: agent, Auth: ReviewerAuthCLI})
+			if err := cfg.ReviewerWireConflict(); err != nil {
+				t.Errorf("ReviewerWireConflict(agent %s, auth cli) = %v, want nil", agent, err)
+			}
+		}
+	})
+
+	t.Run("no reviewer agent skips the gate", func(t *testing.T) {
+		// The serving posture here conflicts for claude as a top-level
+		// agent — the reviewer gate must not inherit that ruling for
+		// rounds that never leave the serving agent.
+		if err := (Config{Provider: openURL}).ReviewerWireConflict(); err != nil {
+			t.Errorf("ReviewerWireConflict(no reviewer agent) = %v, want nil", err)
+		}
+		if err := (Config{}).ReviewerWireConflict(); err != nil {
+			t.Errorf("ReviewerWireConflict(no provider) = %v, want nil", err)
 		}
 	})
 }

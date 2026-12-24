@@ -276,6 +276,13 @@ func Validate(cfg config.Config, req Request) error {
 	if err := cfg.AgentWireConflict(effectiveAgent); err != nil {
 		return err
 	}
+	// The reviewer chain's own agent-vs-wire gate: provider.reviewer.agent
+	// retargets the reviewer rounds' CLI, and a reviewer agent the config
+	// cannot serve on its reviewer-resolved wire is refused here, before
+	// any worktree exists (see Config.ReviewerWireConflict).
+	if err := cfg.ReviewerWireConflict(); err != nil {
+		return err
+	}
 	// The config's test_cmd is the run's suite command verbatim when set:
 	// a whitespace-only value would ride the frozen input as an invisible
 	// command — refuse it here, naming the key, before anything starts.

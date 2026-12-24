@@ -518,14 +518,47 @@ provider:
   # anthropic-typed provider carrying it is a load error.
   disable_thinking: false
   # The reviewer round's nested provider override (provider.reviewer):
-  # url, key, model. Reviewer rounds consult this first; each unset field
-  # falls back to this section's serving value, so an unset group is
-  # byte-identical to serving-only behavior. The terminal review gate
-  # (tiny.final_review) decides whether this override applies at all.
+  # url, key, model — plus the reviewer's own agent and auth posture.
+  # Reviewer rounds (dev-review, test-review, the final review, triage)
+  # consult this first; each unset provider field falls back to this
+  # section's serving value, so an unset group is byte-identical to
+  # serving-only behavior. The terminal review gate (tiny.final_review)
+  # decides whether any of this applies at all.
   reviewer:
     url: ""
     key: ""
     model: ""
+    # agent: which jailed CLI runs the reviewer rounds, independently of
+    # the top-level agent — claude, opencode, pi, aider (deprecated),
+    # codex, or hands. Unset keeps every reviewer round on the serving
+    # agent, exactly as before. Set, implementation/test/planner rounds
+    # keep the top-level agent while the review roles launch this one:
+    # e.g. implement on a keyed claude provider, review through an
+    # unkeyed or CLI-authenticated codex session, or review through a
+    # different CLI entirely. The staging, host-state mounts, resume
+    # tracking, metrics, and jail grants all follow the resolved CLI; the
+    # agent must be servable by the wire this config stages for it — a
+    # reviewer agent the serving (or reviewer url) wire cannot serve is
+    # refused at ` + "`" + `wings run` + "`" + ` submit, before any worktree exists.
+    agent: ""
+    # auth: the reviewer round's credential posture, spelled out instead
+    # of implied — "keyed", "unkeyed", or "cli". Unset means the
+    # historical keyed-by-fallback: a configured reviewer.key rides the
+    # wire, an unset one inherits the serving credential. "keyed" says
+    # that explicitly. "unkeyed" dials an endpoint that takes no
+    # credential (a local gateway, an ambient proxy): no key is exported
+    # (reviewer.key beside it is a load error) and the metrics relay is
+    # stripped from the round too, since the relay would substitute the
+    # serving credential right back. "cli" runs the reviewer on the agent
+    # CLI's own host config and login state — wings stages no endpoint,
+    # key, or model at all (reviewer url/key/model beside it are load
+    # errors), and the round's jail grants the agent's own public API
+    # host. "cli" is not servable by reviewer.agent hands (hands has no
+    # ambient provider of its own — serve it keyed or unkeyed). Note: the
+    # grant covers the agent's serving-channel public host only — an
+    # ambient login that dials elsewhere (codex's ChatGPT-account
+    # backend) has no grant yet; see backlog/bugs/.
+    auth: ""
 `
 
 // exampleBase3 is the base provider plumbing and toggles: the fallback,

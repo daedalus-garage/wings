@@ -236,6 +236,49 @@ func TestValidate(t *testing.T) {
 	}
 }
 
+// TestValidateReviewerAgentGate pins the submit-time enforcement of the
+// reviewer chain's agent-vs-wire ruling: a provider.reviewer.agent the
+// config cannot serve is refused before any worktree exists, while the two
+// always-servable reviewer shapes — a reviewer url (staged on both wire
+// families) and a cli-authenticated reviewer (no wings wire at all) — pass,
+// and a config with no reviewer agent never trips the gate.
+func TestValidateReviewerAgentGate(t *testing.T) {
+	anthOnly := &config.ProviderConfig{Type: config.FallbackTypeAnthropic, URL: "https://a.example", Key: "sk-a"}
+	withReviewer := func(r config.ProviderReviewerConfig) config.Config {
+		prov := *anthOnly
+		prov.Reviewer = r
+		return config.Config{Agent: "claude", Provider: &prov}
+	}
+	req := Request{WorkflowName: "feature-dev", IssueID: "iss1"}
+
+	cases := []struct {
+		name    string
+		cfg     config.Config
+		wantErr string
+	}{
+		{"a reviewer agent the config cannot serve is refused",
+			withReviewer(config.ProviderReviewerConfig{Agent: "codex"}), "cannot be served"},
+		{"a reviewer url serves any reviewer agent",
+			withReviewer(config.ProviderReviewerConfig{Agent: "codex", URL: "https://r.example"}), ""},
+		{"a cli-authenticated reviewer stages no wire",
+			withReviewer(config.ProviderReviewerConfig{Agent: "codex", Auth: config.ReviewerAuthCLI}), ""},
+		{"no reviewer agent skips the gate",
+			config.Config{Agent: "claude", Provider: anthOnly}, ""},
+	}
+	for _, c := range cases {
+		err := Validate(c.cfg, req)
+		if c.wantErr == "" {
+			if err != nil {
+				t.Errorf("%s: Validate() = %v, want nil", c.name, err)
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), c.wantErr) {
+			t.Errorf("%s: Validate() = %v, want containing %q", c.name, err, c.wantErr)
+		}
+	}
+}
+
 // TestRegistryTinyPostRename pins the rename's registration contract: the
 // micro-stepped flow lives under the "tiny" key with a dispatchable
 // workflow function, and the pre-rename spelling is gone — rejected by
