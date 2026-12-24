@@ -1,55 +1,68 @@
 # Spec 005: preflight failure stop + dependency chain release semantics
 
-Status: in design — one gap open (Q1). Companion task: labyrinth #272 `fix-preflight-chain-semantics` (state `undefined` until Q1 closes). Rulings below were stamped by the maintainer 2026-12-23 in the filing session; this doc is the design record, the task desc is the round's running brief.
+Status: decided; execution-ready. Companion task: labyrinth #272 `fix-preflight-chain-semantics` (filed). Rulings stamped by the maintainer 2026-12-23 across the filing session and this design session; the stamp log at the bottom is the sequence, and the latest stamp wins where earlier text disagrees.
 
 ## Overview
 
-Two run stop faces change shape. A red preflight baseline stops the run immediately instead of parking it, and a chained child whose parent stops without approval stops immediately instead of failing with a raw "chain is broken" workflow error. Both faces record Temporal ExecutionStatus Canceled and stamp WingsStatus `canceled`; the reason text (not the vocabulary) tells the two faces apart. Continuation past a stopped parent moves to the parent's own submission arg — a child continues onto `dependency.fallback_branch` only when the parent declared "my dependents may continue past my failure".
+Two run stop faces change shape, and the dependency chain's release knob becomes one uniform tri-state verb:
 
-Temporal note (why Canceled): `WorkflowExecutionStatusUnspecified` is the enum's zero value, derived from how an execution ends — it is never assignable. The maintainer ruled Canceled for both stop faces ("use it for temporal status given the 2 new WingsStatus").
+- A red preflight baseline stops the run immediately instead of parking it: Temporal ExecutionStatus Canceled, WingsStatus `canceled`.
+- A chained child whose parent stops without approval continues onto `dependency.fallback_branch` by default (skip=true), and an explicit `skip=false` — per state in config, globally on the CLI — refuses the release and breaks the chain into the canceled stop face.
+- One verb everywhere: `skip`. Config keys keep their names (`skip_parked`/`skip_failed`/`skip_stuck`/`skip_canceled`); the CLI arg is renamed `--dep-force` → `--dep-skip`.
 
-## Stamped rulings (2026-12-23)
+Temporal note (why Canceled): `WorkflowExecutionStatusUnspecified` is the enum's zero value, derived from how an execution ends — never assignable. The maintainer ruled Canceled for both stop faces.
 
-1. Preflight red baseline (no `--skip-preflight`, non-test-only) stops the run: cancel error → Temporal Canceled, WingsStatus `canceled`. The suite-runner-missing park (`pipeline.go:1427`) is a resolution failure, not a failed test — it stays a park.
-2. Parent-break child stop face: the gate's break path (`run.go:2262`) and the forced-release-nowhere-to-land error (`run.go:2253`) become the same canceled stop. Infrastructure errors (`maxConsecutiveTimeouts`, `run.go:2275`) stay raw workflow failures.
-3. One shared WingsStatus value `canceled` for both faces; the reason text carries the distinction.
-4. Continuation past a stopped parent requires the parent's arg: new parent-side `wings run` flag `--dep-continue`, threaded like `--dep-force`, upserted as a search attribute, read by the dependency probe, releasing onto `fallback_branch`. Mechanical naming decided directly here: search attribute `WingsDependsReleaseAttr = "WingsDependsRelease"` (follows the `WingsDependsOn` pattern), registered via `make custom-columns` in `internal/workflows/searchattrs.go`; RunStatus value `StatusCanceled RunStatus = "canceled"`; display name `canceled` in the UI/list vocabularies.
-5. Fate of the child-side release mechanisms — open, Q1 below.
+## The knob (single source of truth)
+
+| Setting | Meaning |
+|---|---|
+| unset | skip=true — release past every stopped parent state (parked, failed, timed out, canceled, terminated) onto `fallback_branch` |
+| explicit true (config key or `--dep-skip`) | same as unset — release |
+| explicit false (`skip_<state>: false`, or `--dep-skip=false`) | refuse that state (config, per state) / refuse all stopped states (CLI, global) — the chain breaks into the canceled stop face |
+| always refused regardless | paused (not stopped), "not found" (a vanished id is a broken submit, `run.go:2120-2130`), empty `fallback_branch` |
+
+Precedence: the CLI arg, when present, overrides the config's per-state keys (the `--dep-force`-overrides-everything posture, renamed). The existing `*bool` config fields already carry the tri-state (nil = unset).
+
+## Stamped rulings (2026-12-23, final shape)
+
+1. Preflight red baseline (no `--skip-preflight`, non-test-only) stops the run: cancel error → Temporal Canceled, WingsStatus `canceled`, reason text naming the preflight failure. The suite-runner-missing park (`pipeline.go:1427`) is a resolution failure, not a failed test — it stays a park. `--skip-preflight` and the test-only flow's red-baseline openings unchanged.
+2. Child stop face: the gate's break paths (`run.go:2253-2263`) become the canceled stop — Temporal Canceled, WingsStatus `canceled` — instead of the raw "chain is broken" workflow failure. They fire for an explicit skip=false refusal, a vanished dependency id, and an empty fallback branch. Infrastructure errors (`maxConsecutiveTimeouts`, `run.go:2275`) stay raw failures.
+3. One shared WingsStatus value `canceled` for both faces (`StatusCanceled RunStatus = "canceled"`, `pipeline.go:494-513`); the reason text tells the faces apart, not the vocabulary.
+4. Release defaults true (skip=true by default): every stopped parent state releases onto `fallback_branch` with no flag required. Explicit false is allowed and is the only refusal path besides the structural ones.
+5. Uniform verb `skip` across arg and config: config keys unchanged; the CLI arg renames `--dep-force` → `--dep-skip` (clean-break, no alias). Setting true anywhere is identical to the default.
+6. Superseded (filing session): the parent-side `--dep-continue` mechanism (flag, `WingsDependsRelease` search attribute, probe allowance read) is not built — the release decision lives entirely in `dependencyReleases` over the tri-state knob; no probe change, no new search attribute.
 
 ## File map — before/after
 
-- `internal/workflows/pipeline.go` — `preFlightGate` (:1414-1478): before, the red-baseline path parks (`r.park`, :1476) and CompleteGreen turns it into a green COMPLETED + `PARKED: ` marker; after, it stamps WingsStatus `canceled` and returns a cancel error → Temporal Canceled, behind a fresh GetVersion change id so recorded park histories replay byte-identically. Also: `RunStatus` vocabulary (:494-513) gains `StatusCanceled`, and the `PipelineInput` gains the `DepContinue` frozen-at-start field beside `DepForce` (:231).
-- `internal/workflows/run.go` — `awaitDependency` (:2199+): before, a terminal non-approving face with no release returns the raw "chain is broken" `fmt.Errorf` (:2262) → workflow Failed; after, the break paths (including the empty-fallback forced release, :2253) stamp WingsStatus `canceled` and return a cancel error. The gate additionally releases onto `FallbackBranch` when the probe reports the stopped parent's allowance (an OR beside `dependencyReleases`, per ruling 4). The gate upserts `WingsDependsRelease` beside `WingsDependsOnAttr` (:2202) when the input carries the flag. `setStatus` (:838) untouched — the new value rides the existing vocabulary.
-- `internal/workflows/searchattrs.go` — before: five run-visibility columns; after: plus `WingsDependsRelease` (keyword), registered by `make custom-columns`.
-- `internal/activities/depends.go` — `CheckDependencyActivity` (:182-243): before, it classifies the parent's execution status only; after, it reads the parent's search attributes from the same `DescribeWorkflowExecution` response (no extra call) and reports the allowance on `DependencyProbe` (new field, default false). The (Canceled, WingsStatus `canceled`) pair distinguishes a ruled stop from a wipe cancel (Canceled with a stale live-state stamp, `pipeline.go:471-472`) — the allowance reads the declared attribute, the stop-face classification reads the pair.
-- `cmd/wings/flags.go`, `main.go`, `internal/runstart/runstart.go`, `cmd/wings/help.go`, `cmd/wings/completion.go` — before: no parent-side release arg; after: `--dep-continue` parses fresh-runs-only (the `--dep-force` posture, `flags_test.go:436-437`), help text beside `-dep` (:254-299), completion flag set (:415), threading flags → main → RunStartInput → PipelineInput.
+- `internal/workflows/pipeline.go` — `preFlightGate` (:1414-1478): before, the red-baseline path parks (:1476) and CompleteGreen turns it into green COMPLETED + `PARKED: ` marker; after, it stamps WingsStatus `canceled` and returns a cancel error → Temporal Canceled, behind a fresh GetVersion change id so recorded park histories replay byte-identically. RunStatus vocabulary (:494-513) gains `StatusCanceled`. No input-shape change beyond the arg rename below.
+- `internal/workflows/run.go` — `dependencyReleases` (:2120-2141): before, release needs the force set or a state's skip flag plus release posture; after, the tri-state knob — unset/explicit-true releases the stopped-state set, explicit false refuses that state (config) or all stopped states (CLI), paused and "not found" refuse structurally. `awaitDependency` (:2199+) break paths: before, raw "chain is broken" `fmt.Errorf` (:2262) → workflow Failed; after, canceled stop + WingsStatus `canceled`. The release keeps its loud log and `WingsStartedAt` stamp (:2239-2242).
+- `internal/workflows/pipeline.go` `PipelineInput` (:231 area) — `DepForce bool` becomes the tri-state `DepSkip` (nil = unset / true / false), threaded unchanged otherwise.
+- `cmd/wings/flags.go`, `main.go`, `internal/runstart/runstart.go` — `--dep-force` parses as `--dep-skip` with the `=value` form (unset / `true` / `false`), still fresh-runs-only alongside `-dep` (the `flags_test.go:436-437` posture); `DepForce`'s threading becomes `DepSkip`.
+- `cmd/wings/help.go` (:254-299), `cmd/wings/completion.go` (:415), `config-example.yaml` — text updated: one verb, default release, explicit false refuses; the `dependency:` skip keys documented as tri-state.
 - Display readers (reader map, sequence test each): `cmd/wings/pipeline.go` `runDisplayStatus` (:455-507 — before, a Canceled close renders "paused"; after, WingsStatus `canceled` renders `canceled` distinctly), `cmd/wings/ui.go` `runStatuses` (:770) + status colors (:374-385), `cmd/wings/pool.go` (:782), `cmd/wings/report.go` (:184), `cmd/wings/status.go` (:30, :64).
-- `wings continue` — before: releases past parked/failed/timed-out faces (`help.go:292`); after: also releases past the two canceled stop faces (a preflight stop has no work to preserve — it fires before any worktree/branch/round; a canceled chain-break is likewise pre-work). Verify the current Canceled handling in the continue classification and extend if needed.
+- `wings continue` — verify the continue classification accepts the canceled stop faces (`help.go:292` lists the stopped faces continue releases past; a preflight stop has no work to preserve — it fires before any worktree/branch/round) and extend if needed.
+- `internal/activities/depends.go` — unchanged (no probe change).
 - Labyrinth stamping (`run.go:708`, fail-open): the round reports what the canceled faces stamp in its reply; no new labyrinth state, no new stamps without a ruling.
-- Pending Q1: `cmd/wings/flags.go` (`--dep-force`) and `internal/config/config.go` `DependencyConfig` skip flags (`SkipParked/SkipFailed/SkipStuck/SkipCanceled`, `ReleasePosture` :1092-1097) — removal scope decided by Q1.
 
-## Q1: fate of the child-side release mechanisms
+## Stamp log
 
-Today a child releases past a stopped parent via two child-side channels: the `--dep-force` CLI arg and the `DependencyConfig` skip flags (`skip_parked`/`skip_failed`/`skip_stuck`/`skip_canceled`). The maintainer's ruling says continuation happens only when the failed parent's arg allows it — the child-side channels contradict that literally, and keeping them alongside the parent arg creates a second release mechanism. Options:
+1. Filing session (task #272): preflight stop + parent-break canceled faces; parent-side `--dep-continue` arg; open question on the child-side args' fate.
+2. Maintainer: true default — release defaults on, args set true, no opt-out. Parent-side mechanism dropped as moot; Q1 dissolved.
+3. Maintainer (this stamp): uniform verb `skip`; explicit `skip=false` allowed as the opt-out (updates stamp 2's "no opt-out"); CLI arg renames to `--dep-skip`; config keys keep their skip verb. Q2 resolved: none of its A/B/C — the verb conflict dissolves by adopting one verb with both faces exposed.
 
-- A: Keep both — `--dep-force` and the skip flags keep releasing exactly as today; the parent arg is an additional gate (the natural one for preflight failures). Zero breakage, but two permanent release mechanisms that can drift — taxes the trio's stability axis forever, and the "only if the parent allows it" ruling stays untrue.
-- B: Retire `--dep-force` only — one CLI mechanism gone, but the config skip flags remain a second child-side channel that still releases without the parent's blessing. Half-measure; the same stability tax survives in the config surface.
-- C: Retire both — the child-side channels go (`--dep-force` starts erroring like other misplaced flags per the `flags.go:436` pattern; the skip flags are removed from `DependencyConfig`, validation, and config-example.yaml; `fallback_branch` and `enabled` stay). Release past a stopped parent has exactly one source: the parent's `--dep-continue`. Matches the ruling literally and the clean-break rename precedent (`eb2ff7a`, no compatibility shims). Trade-off: a larger removal diff (config schema, validation, tests), and chains whose parents predate the flag break at the gate — children cancel-stop and are resumable/re-submittable.
+## Execution handoff
 
-Recommendation: C — trio: stability (one release mechanism, no drift), quality (the allowance signal has one source, the parent's declaration — a reader never wonders which channel released a chain), experience (forensics read one search attribute to know why a chain released or broke). The cost is one removal pass, paid once.
+Dev-only session (application code only; record test breakage for the test phase):
 
-- Answer:
+1. `internal/workflows/pipeline.go`: add `StatusCanceled` to the vocabulary; convert the preflight red-baseline path to the canceled stop behind a fresh GetVersion change id; `PipelineInput.DepForce` → tri-state `DepSkip`.
+2. `internal/workflows/run.go`: rewrite `dependencyReleases` to the tri-state knob; convert `awaitDependency` break paths to the canceled stop.
+3. Display readers per the reader map, each with a sequence test.
+4. `cmd/wings/flags.go` + `help.go` + `completion.go` + `main.go` + `internal/runstart/runstart.go`: `--dep-skip` rename and `=value` tri-state parsing; `config-example.yaml` wording.
 
-## Execution handoff (sealed when Q1 closes)
+Test-only session (owns every test edit):
 
-Ordered steps (dev-only session, then test-only session — per labyrinth #272's phases):
-
-1. `internal/workflows/pipeline.go`: add `StatusCanceled` to the vocabulary; add `DepContinue` to `PipelineInput`; convert the preflight red-baseline path to the canceled stop behind a fresh GetVersion change id.
-2. `internal/workflows/run.go`: convert `awaitDependency` break paths to the canceled stop; add the allowance release path (probe-driven OR beside `dependencyReleases`); upsert `WingsDependsRelease` at gate engage.
-3. `internal/workflows/searchattrs.go`: register the new column (`make custom-columns`).
-4. `internal/activities/depends.go`: read the parent's search attributes in `CheckDependencyActivity`; extend `DependencyProbe` with the allowance field.
-5. `cmd/wings/flags.go` + `help.go` + `completion.go` + `main.go` + `internal/runstart/runstart.go`: `--dep-continue` surface; Q1 removals if C.
-6. Display readers per the reader map, each with a sequence test.
-7. Test-only session: rewrite the pinned park-path tests (`flows_test.go:1035-1146`, `pipeline_test.go` preflight rows) and the chain-break matrix (`depends_test.go:358-907`) to the canceled stop with pre-marker replay pins; probe-allowance tests (`internal/activities/depends_test.go`); flag-surface pins; display-reader pins; a continue-resumes-the-canceled-stop pin; full suite green.
+5. Rewrite the pinned preflight-park tests (`internal/workflows/flows_test.go:1035-1146`, `pipeline_test.go` preflight rows) to the canceled stop, with a replay pin that pre-marker history still parks.
+6. Rewrite the release/break matrix (`internal/workflows/depends_test.go:358-907`): default release past every stopped state; explicit false refuses (per-state config and global CLI); explicit true identical to default; paused and "not found" structural refusals; canceled stop faces; arg-overrides-config precedence pins.
+7. Flag-surface pins (`flags_test.go:423-460`, `completion_test.go:620-631`) for `--dep-skip`; display-reader pins for the new status; a continue-resumes-the-canceled-stop pin; full suite green.
 
 Verification: `go build -o /dev/null ./...`, then `TMPDIR=/tmp go test ./...` (hermetic runner: `.run.sh`); targeted: `go test ./internal/workflows/... ./internal/activities/... ./cmd/wings/... ./internal/config/... ./internal/runstart/...`.
