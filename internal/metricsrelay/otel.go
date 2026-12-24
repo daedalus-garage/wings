@@ -28,7 +28,7 @@ import (
 // usage: wings-staged rounds (D4 provenance below) fold as otel; any
 // other exporter on the host folds as otel-external — a label only (D6),
 // shown on the dashboards, excluded from the wings folds, and carried
-// into the golens feed like everything else (D7).
+// into the eyes feed like everything else (D7).
 const (
 	SourceOtel         = "otel"
 	SourceOtelExternal = "otel-external"

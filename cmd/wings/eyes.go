@@ -1,5 +1,5 @@
-// The golens-metrics embed: the registry behind /full-metrics and the
-// feed that fills it. The daemon builds it at boot (startGolens), mounts
+// The eyes embed: the registry behind /full-metrics and the
+// feed that fills it. The daemon builds it at boot (startEyes), mounts
 // its dashboard beside the htmx UI (ui.go's routes), and points the relay
 // ledger's append observer at it, so every recorded provider request
 // lands in the registry as metric samples the dashboard charts. Retention
@@ -15,12 +15,12 @@
 // entries, a Key aliases band when the provider section configures a
 // key_alias, a Managed keys band over the pool's enrolled entries, and a
 // Seats band over the seats — the last two purely additive beside the
-// bands the non-pooled vocabulary already carries (D10/D20). A golens
+// bands the non-pooled vocabulary already carries (D10/D20). An eyes
 // metric is one series per name — labels are
 // last-seen display metadata, not dimensions — so every slice is its own
 // child metric name (the module's own RED-middleware pattern,
 // http_requests_total_<class>): the bounded config vocabularies register
-// their slices up front (golensSyncLayout) and the feed records the
+// their slices up front (eyesSyncLayout) and the feed records the
 // matching names per append. Runs are the unbounded slice: their metrics
 // ride the module's auto-register + idle-eviction flow with the All
 // Metrics placement, never a per-run layout pin — pins would accumulate
@@ -42,14 +42,14 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/GoLens-Project/golens-metrics"
+	eyes "github.com/daedalus-garage/eyes"
 	"github.com/daedalus-garage/wings/internal/config"
 	"github.com/daedalus-garage/wings/internal/metricsrelay"
 )
 
 // The fed metrics' names and label sets. The global six keep their label
 // sets; the per-slice child metrics build on the same kinds — one metric
-// name per slice value, so a per-slice panel exists (golens cannot filter
+// name per slice value, so a per-slice panel exists (eyes cannot filter
 // a single metric by label). Run metrics embed the worker and task so the
 // All Metrics list clusters a run's panels under its worker. The input
 // counter's name is era-stamped on purpose: the fed figure is the
@@ -61,52 +61,52 @@ import (
 // layout sync drops the old daemon-owned panels at the next boot and the
 // old series ends where the new one begins.
 const (
-	golensTokensIn   = "wings_input_tokens_total"
-	golensTokensOut  = "wings_tokens_out_total"
-	golensCacheRead  = "wings_tokens_cache_read_total"
-	golensCacheWrite = "wings_tokens_cache_write_total"
-	golensRequests   = "wings_requests_total"
-	golensDuration   = "wings_request_duration_seconds"
+	eyesTokensIn   = "wings_input_tokens_total"
+	eyesTokensOut  = "wings_tokens_out_total"
+	eyesCacheRead  = "wings_tokens_cache_read_total"
+	eyesCacheWrite = "wings_tokens_cache_write_total"
+	eyesRequests   = "wings_requests_total"
+	eyesDuration   = "wings_request_duration_seconds"
 )
 
 // The slice kinds the child metrics are built from, and the layout
 // document's daemon-owned section ids (the ownership prefix the sync
 // merges on).
 const (
-	golensKIn       = "input_tokens_total"
-	golensKOut      = "tokens_out_total"
-	golensKRead     = "tokens_cache_read_total"
-	golensKWrite    = "tokens_cache_write_total"
-	golensKRequests = "requests_total"
-	golensKDuration = "request_duration_seconds"
+	eyesKIn       = "input_tokens_total"
+	eyesKOut      = "tokens_out_total"
+	eyesKRead     = "tokens_cache_read_total"
+	eyesKWrite    = "tokens_cache_write_total"
+	eyesKRequests = "requests_total"
+	eyesKDuration = "request_duration_seconds"
 
-	golensSectionGlobal  = "wings-global"
-	golensSectionWorker  = "wings-worker-"
-	golensSectionPrices  = "wings-model-prices"
-	golensSectionAliases = "wings-key-aliases"
-	golensSectionManaged = "wings-managed-keys"
-	golensSectionSeats   = "wings-seats"
+	eyesSectionGlobal  = "wings-global"
+	eyesSectionWorker  = "wings-worker-"
+	eyesSectionPrices  = "wings-model-prices"
+	eyesSectionAliases = "wings-key-aliases"
+	eyesSectionManaged = "wings-managed-keys"
+	eyesSectionSeats   = "wings-seats"
 )
 
 var (
-	golensTokenLabels   = []string{"worker", "model", "role", "alias"}
-	golensRequestLabels = []string{"worker", "model", "role", "status", "alias"}
-	// golensDurationBounds spans a provider round's realistic latency in
+	eyesTokenLabels   = []string{"worker", "model", "role", "alias"}
+	eyesRequestLabels = []string{"worker", "model", "role", "status", "alias"}
+	// eyesDurationBounds spans a provider round's realistic latency in
 	// seconds — the library's HTTP-shaped defaults (5ms..10s) would pin
 	// every LLM call into the top bucket.
-	golensDurationBounds = []float64{0.25, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600}
+	eyesDurationBounds = []float64{0.25, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600}
 )
 
-// golensSlices is the token/request counter set both the worker and the
+// eyesSlices is the token/request counter set both the worker and the
 // alias sections lay out; the duration histogram joins the worker side
 // only (the alias gate covers the token/request families).
-var golensSlices = []struct{ kind, label string }{
-	{golensKIn, "input tokens"},
-	{golensKOut, "output tokens"},
-	{golensKRead, "cache-read tokens"},
-	{golensKWrite, "cache-write tokens"},
-	{golensKRequests, "requests"},
-	{golensKDuration, "request duration"},
+var eyesSlices = []struct{ kind, label string }{
+	{eyesKIn, "input tokens"},
+	{eyesKOut, "output tokens"},
+	{eyesKRead, "cache-read tokens"},
+	{eyesKWrite, "cache-write tokens"},
+	{eyesKRequests, "requests"},
+	{eyesKDuration, "request duration"},
 }
 
 // workerMetricName / aliasMetricName / modelCostMetricName build the
@@ -115,7 +115,7 @@ var golensSlices = []struct{ kind, label string }{
 // seat stems differ from all three — a seat is parallel to worker bands
 // everywhere (D20), its metrics included. The seat-model stem carries its
 // own marker: ponytail — the seat/model join inside it has the same
-// underscore-boundary blind spot golensRunStem solves for worker/task
+// underscore-boundary blind spot eyesRunStem solves for worker/task
 // (seat "a_b" + model "c" vs seat "a" + model "b_c" merge); seat names and
 // model ids sharing underscores is rare enough that the length-header
 // machinery is not worth it until a real deployment hits it.
@@ -129,7 +129,7 @@ func seatModelMetricName(kind, seat, model string) string {
 	return "wings_seat_model_" + kind + "_" + seat + "_" + model
 }
 
-// golensRunStem builds the run metric stem for a worker and task. Both
+// eyesRunStem builds the run metric stem for a worker and task. Both
 // fields carry underscores by design (worker ids permit them; task values
 // are scrubbed workflow ids or verbatim OTLP attributes), so a naive join
 // folds distinct runs into one metric pair (worker "w" + task "1_c" vs
@@ -141,23 +141,23 @@ func seatModelMetricName(kind, seat, model string) string {
 // parse back to exactly one fragment split. The branches never meet:
 // after the fixed prefix a clean stem carries exactly one underscore, a
 // marked one at least five.
-func golensRunStem(worker, task string) string {
+func eyesRunStem(worker, task string) string {
 	if !strings.Contains(worker, "_") && !strings.Contains(task, "_") {
 		return "wings_run_" + worker + "_" + task + "_"
 	}
 	return "wings_run_0_" + strconv.Itoa(len(worker)) + "_" + strconv.Itoa(len(task)) + "_" + worker + "_" + task + "_"
 }
 
-// golensBounds types the duration slices: the histogram bounds for the
+// eyesBounds types the duration slices: the histogram bounds for the
 // duration kind, nil (plain counter) for everything else.
-func golensBounds(kind string) []float64 {
-	if kind == golensKDuration {
-		return golensDurationBounds
+func eyesBounds(kind string) []float64 {
+	if kind == eyesKDuration {
+		return eyesDurationBounds
 	}
 	return nil
 }
 
-// startGolens builds and starts the daemon's registry: sqlite retention
+// startEyes builds and starts the daemon's registry: sqlite retention
 // into the shared metrics database (metrics.storage_backend/storage_path —
 // empty backend defaults sqlite, empty path defaults to the shared
 // metrics.db), the layout document persisted into that same database
@@ -165,11 +165,11 @@ func golensBounds(kind string) []float64 {
 // retired), and the six global ledger metrics registered up front so the
 // samples land typed — a Record for an unknown name auto-registers a
 // plain label-less counter, which is not what these are. The per-slice
-// child metrics register in golensSyncLayout, which also pins the
-// sectioned layout; startGolens keeps only what every deployment carries
+// child metrics register in eyesSyncLayout, which also pins the
+// sectioned layout; startEyes keeps only what every deployment carries
 // regardless of config.
-func startGolens(cfg config.Config) (*golens.Registry, error) {
-	gc := golens.DefaultConfig()
+func startEyes(cfg config.Config) (*eyes.Registry, error) {
+	gc := eyes.DefaultConfig()
 	gc.ProjectName = "wings"
 	gc.DashboardSubtitle = "run metrics"
 	// Unlimited label combinations (0): the fed dimensions are bounded
@@ -203,16 +203,16 @@ func startGolens(cfg config.Config) (*golens.Registry, error) {
 		// here, and a pre-DSN'd string would corrupt it.
 		gc.UI.DashboardConfigDB = path
 	}
-	reg, err := golens.New(gc)
+	reg, err := eyes.New(gc)
 	if err != nil {
 		return nil, err
 	}
-	reg.Register(golensTokensIn, golens.CounterType, "Ledger input tokens (cache included)", golensTokenLabels, nil, 0, 0)
-	reg.Register(golensTokensOut, golens.CounterType, "Ledger output tokens", golensTokenLabels, nil, 0, 0)
-	reg.Register(golensCacheRead, golens.CounterType, "Ledger cache-read tokens", golensTokenLabels, nil, 0, 0)
-	reg.Register(golensCacheWrite, golens.CounterType, "Ledger cache-write tokens", golensTokenLabels, nil, 0, 0)
-	reg.Register(golensRequests, golens.CounterType, "Relayed provider requests", golensRequestLabels, nil, 0, 0)
-	reg.Register(golensDuration, golens.HistogramType, "Provider request duration", golensTokenLabels, golensDurationBounds, 0, 0)
+	reg.Register(eyesTokensIn, eyes.CounterType, "Ledger input tokens (cache included)", eyesTokenLabels, nil, 0, 0)
+	reg.Register(eyesTokensOut, eyes.CounterType, "Ledger output tokens", eyesTokenLabels, nil, 0, 0)
+	reg.Register(eyesCacheRead, eyes.CounterType, "Ledger cache-read tokens", eyesTokenLabels, nil, 0, 0)
+	reg.Register(eyesCacheWrite, eyes.CounterType, "Ledger cache-write tokens", eyesTokenLabels, nil, 0, 0)
+	reg.Register(eyesRequests, eyes.CounterType, "Relayed provider requests", eyesRequestLabels, nil, 0, 0)
+	reg.Register(eyesDuration, eyes.HistogramType, "Provider request duration", eyesTokenLabels, eyesDurationBounds, 0, 0)
 	if err := reg.Start(context.Background()); err != nil {
 		reg.Close()
 		return nil, err
@@ -220,10 +220,10 @@ func startGolens(cfg config.Config) (*golens.Registry, error) {
 	return reg, nil
 }
 
-// feedGolensEntry is the ledger's append observer: one recorded provider
+// feedEyesEntry is the ledger's append observer: one recorded provider
 // request becomes the six global samples plus the per-slice child
 // samples — worker, key alias, run, and priced-model cost. Record never
-// blocks (golens ingests through a bounded queue), so the relay's request
+// blocks (eyes ingests through a bounded queue), so the relay's request
 // path does not wait on the dashboard. The input figure is the
 // view-normalized whole input (inputTokensTotal), matching the panels
 // beside which the cache-read samples land. The empty model renders as
@@ -237,8 +237,8 @@ func startGolens(cfg config.Config) (*golens.Registry, error) {
 // is the duration histogram: an auto-register is always a plain counter,
 // which would fold a latency into a running total, so the duration
 // records only for the boot-known worker, whose histogram is registered.
-func (s *uiServer) feedGolensEntry(e metricsrelay.Entry) {
-	reg := s.golens
+func (s *uiServer) feedEyesEntry(e metricsrelay.Entry) {
+	reg := s.eyes
 	if reg == nil {
 		return
 	}
@@ -247,35 +247,35 @@ func (s *uiServer) feedGolensEntry(e metricsrelay.Entry) {
 		model = modelUnknown
 	}
 	in := inputTokensTotal(e)
-	base := []golens.Label{
+	base := []eyes.Label{
 		{Name: "worker", Value: e.Worker},
 		{Name: "model", Value: model},
 		{Name: "role", Value: e.Role},
 		{Name: "alias", Value: e.Alias},
 	}
-	status := append(base, golens.Label{Name: "status", Value: strconv.Itoa(e.Status)})
-	reg.Record(golensTokensIn, float64(in), base...)
-	reg.Record(golensTokensOut, float64(e.OutputTokens), base...)
-	reg.Record(golensCacheRead, float64(e.CacheReadTokens), base...)
-	reg.Record(golensCacheWrite, float64(e.CacheWriteTokens), base...)
-	reg.Record(golensRequests, 1, status...)
-	reg.Record(golensDuration, float64(e.DurationMS)/1000, base...)
+	status := append(base, eyes.Label{Name: "status", Value: strconv.Itoa(e.Status)})
+	reg.Record(eyesTokensIn, float64(in), base...)
+	reg.Record(eyesTokensOut, float64(e.OutputTokens), base...)
+	reg.Record(eyesCacheRead, float64(e.CacheReadTokens), base...)
+	reg.Record(eyesCacheWrite, float64(e.CacheWriteTokens), base...)
+	reg.Record(eyesRequests, 1, status...)
+	reg.Record(eyesDuration, float64(e.DurationMS)/1000, base...)
 	if e.Worker != "" {
-		reg.Record(workerMetricName(golensKIn, e.Worker), float64(in))
-		reg.Record(workerMetricName(golensKOut, e.Worker), float64(e.OutputTokens))
-		reg.Record(workerMetricName(golensKRead, e.Worker), float64(e.CacheReadTokens))
-		reg.Record(workerMetricName(golensKWrite, e.Worker), float64(e.CacheWriteTokens))
-		reg.Record(workerMetricName(golensKRequests, e.Worker), 1)
+		reg.Record(workerMetricName(eyesKIn, e.Worker), float64(in))
+		reg.Record(workerMetricName(eyesKOut, e.Worker), float64(e.OutputTokens))
+		reg.Record(workerMetricName(eyesKRead, e.Worker), float64(e.CacheReadTokens))
+		reg.Record(workerMetricName(eyesKWrite, e.Worker), float64(e.CacheWriteTokens))
+		reg.Record(workerMetricName(eyesKRequests, e.Worker), 1)
 		if e.Worker == s.cfg.WorkerName() {
-			reg.Record(workerMetricName(golensKDuration, e.Worker), float64(e.DurationMS)/1000)
+			reg.Record(workerMetricName(eyesKDuration, e.Worker), float64(e.DurationMS)/1000)
 		}
 	}
 	if e.Alias != "" {
-		reg.Record(aliasMetricName(golensKIn, e.Alias), float64(in))
-		reg.Record(aliasMetricName(golensKOut, e.Alias), float64(e.OutputTokens))
-		reg.Record(aliasMetricName(golensKRead, e.Alias), float64(e.CacheReadTokens))
-		reg.Record(aliasMetricName(golensKWrite, e.Alias), float64(e.CacheWriteTokens))
-		reg.Record(aliasMetricName(golensKRequests, e.Alias), 1)
+		reg.Record(aliasMetricName(eyesKIn, e.Alias), float64(in))
+		reg.Record(aliasMetricName(eyesKOut, e.Alias), float64(e.OutputTokens))
+		reg.Record(aliasMetricName(eyesKRead, e.Alias), float64(e.CacheReadTokens))
+		reg.Record(aliasMetricName(eyesKWrite, e.Alias), float64(e.CacheWriteTokens))
+		reg.Record(aliasMetricName(eyesKRequests, e.Alias), 1)
 	}
 	// Seat traffic (D20): per-seat and per-seat-model children ride the
 	// same append. The seat's rows carry the seat:<name> pseudo-worker and
@@ -287,24 +287,24 @@ func (s *uiServer) feedGolensEntry(e metricsrelay.Entry) {
 	// saves re-run it).
 	if e.ConsumerType == metricsrelay.ConsumerSeat {
 		if seat, ok := strings.CutPrefix(e.Worker, "seat:"); ok && seat != "" {
-			reg.Record(seatMetricName(golensKIn, seat), float64(in))
-			reg.Record(seatMetricName(golensKOut, seat), float64(e.OutputTokens))
-			reg.Record(seatMetricName(golensKRead, seat), float64(e.CacheReadTokens))
-			reg.Record(seatMetricName(golensKWrite, seat), float64(e.CacheWriteTokens))
-			reg.Record(seatMetricName(golensKRequests, seat), 1)
+			reg.Record(seatMetricName(eyesKIn, seat), float64(in))
+			reg.Record(seatMetricName(eyesKOut, seat), float64(e.OutputTokens))
+			reg.Record(seatMetricName(eyesKRead, seat), float64(e.CacheReadTokens))
+			reg.Record(seatMetricName(eyesKWrite, seat), float64(e.CacheWriteTokens))
+			reg.Record(seatMetricName(eyesKRequests, seat), 1)
 			if e.Model != "" {
-				reg.Record(seatModelMetricName(golensKIn, seat, e.Model), float64(in))
-				reg.Record(seatModelMetricName(golensKOut, seat, e.Model), float64(e.OutputTokens))
-				reg.Record(seatModelMetricName(golensKRead, seat, e.Model), float64(e.CacheReadTokens))
-				reg.Record(seatModelMetricName(golensKWrite, seat, e.Model), float64(e.CacheWriteTokens))
-				reg.Record(seatModelMetricName(golensKRequests, seat, e.Model), 1)
+				reg.Record(seatModelMetricName(eyesKIn, seat, e.Model), float64(in))
+				reg.Record(seatModelMetricName(eyesKOut, seat, e.Model), float64(e.OutputTokens))
+				reg.Record(seatModelMetricName(eyesKRead, seat, e.Model), float64(e.CacheReadTokens))
+				reg.Record(seatModelMetricName(eyesKWrite, seat, e.Model), float64(e.CacheWriteTokens))
+				reg.Record(seatModelMetricName(eyesKRequests, seat, e.Model), 1)
 			}
 		}
 	}
 	if e.Task != "" && e.Worker != "" {
-		stem := golensRunStem(e.Worker, e.Task)
-		reg.Record(stem+golensKIn, float64(in))
-		reg.Record(stem+golensKOut, float64(e.OutputTokens))
+		stem := eyesRunStem(e.Worker, e.Task)
+		reg.Record(stem+eyesKIn, float64(in))
+		reg.Record(stem+eyesKOut, float64(e.OutputTokens))
 	}
 	// The price gate: a model with a price-table entry stamps its cost
 	// counter per request (record-time stamped — the charts keep their
@@ -317,23 +317,23 @@ func (s *uiServer) feedGolensEntry(e metricsrelay.Entry) {
 	}
 }
 
-// golensOwnedPanel / golensOwnedSection mark the daemon-owned parts of
+// eyesOwnedPanel / eyesOwnedSection mark the daemon-owned parts of
 // the layout document — panels named for our boot-registered metrics and
 // the wings- prefixed sections. The sync regenerates exactly those and
 // passes everything else (the operator's own pins and bands) through
 // untouched. Run panels are the exception on both sides: their metrics
 // are the feed's, but their placement is the operator's — a pin into the
 // worker's Runs band — so wings_run_ ids are never regenerated.
-func golensOwnedPanel(id string) bool {
+func eyesOwnedPanel(id string) bool {
 	return strings.HasPrefix(id, "wings_") && !strings.HasPrefix(id, "wings_run_")
 }
-func golensOwnedSection(id string) bool { return strings.HasPrefix(id, "wings-") }
+func eyesOwnedSection(id string) bool { return strings.HasPrefix(id, "wings-") }
 
-// golensConfigDoc drives the registry's own /metrics/config handler
+// eyesConfigDoc drives the registry's own /metrics/config handler
 // in-process: the layout document's only writer is the module's PUT
 // (validate, persist, swap memory atomically), so the sync routes through
 // it rather than touching the file the registry owns.
-func golensConfigDoc(reg *golens.Registry, method string, body []byte) (*golens.DashboardConfig, error) {
+func eyesConfigDoc(reg *eyes.Registry, method string, body []byte) (*eyes.DashboardConfig, error) {
 	h := reg.DashboardConfigHTTPHandler()
 	if h == nil {
 		return nil, fmt.Errorf("dashboard UI disabled")
@@ -347,42 +347,42 @@ func golensConfigDoc(reg *golens.Registry, method string, body []byte) (*golens.
 	if method == http.MethodPut {
 		return nil, nil
 	}
-	var d golens.DashboardConfig
+	var d eyes.DashboardConfig
 	if err := json.Unmarshal(rec.Body.Bytes(), &d); err != nil {
 		return nil, err
 	}
 	return &d, nil
 }
 
-// golensBaseBands is the module's built-in layout, appended when a
+// eyesBaseBands is the module's built-in layout, appended when a
 // document reaches the sync carrying none of it (a pre-sections save):
 // All Metrics must stay reachable — it is where the run panels surface.
 // Ids and names mirror the module's defaultDashboardSections.
-func golensBaseBands() []golens.DashboardSection {
-	return []golens.DashboardSection{
-		{ID: golens.BlockRuntimeHealth, Name: "Runtime Health", Items: []string{golens.BlockRuntimeHealth}},
-		{ID: golens.BlockHistogram, Name: "Histogram Time-Series", Items: []string{golens.BlockHistogram}},
-		{ID: golens.BlockHooks, Name: "Hooks", Items: []string{golens.BlockHooks}},
+func eyesBaseBands() []eyes.DashboardSection {
+	return []eyes.DashboardSection{
+		{ID: eyes.BlockRuntimeHealth, Name: "Runtime Health", Items: []string{eyes.BlockRuntimeHealth}},
+		{ID: eyes.BlockHistogram, Name: "Histogram Time-Series", Items: []string{eyes.BlockHistogram}},
+		{ID: eyes.BlockHooks, Name: "Hooks", Items: []string{eyes.BlockHooks}},
 		{ID: "my-charts", Name: "My Charts"},
-		{ID: golens.BlockAllMetrics, Name: "All Metrics", Items: []string{golens.BlockAllMetrics}},
-		{ID: golens.BlockEndpoints, Name: "Endpoint Latency", Items: []string{golens.BlockEndpoints}},
-		{ID: golens.BlockInternals, Name: "Internals", Items: []string{golens.BlockInternals}},
+		{ID: eyes.BlockAllMetrics, Name: "All Metrics", Items: []string{eyes.BlockAllMetrics}},
+		{ID: eyes.BlockEndpoints, Name: "Endpoint Latency", Items: []string{eyes.BlockEndpoints}},
+		{ID: eyes.BlockInternals, Name: "Internals", Items: []string{eyes.BlockInternals}},
 	}
 }
 
-// golensMergeLayout merges the wanted daemon-owned layout into the
+// eyesMergeLayout merges the wanted daemon-owned layout into the
 // current document: wanted panels and bands first, every other panel and
 // band preserved behind them. It reports whether the document is missing
 // wanted parts or carries stale daemon-owned ones — the only conditions
 // that warrant a PUT, so an operator's untouched document is never
 // rewritten at boot. The second return is the merged document.
-func golensMergeLayout(cur *golens.DashboardConfig, wantPanels []golens.DashboardPanel, wantSections []golens.DashboardSection) (*golens.DashboardConfig, bool) {
+func eyesMergeLayout(cur *eyes.DashboardConfig, wantPanels []eyes.DashboardPanel, wantSections []eyes.DashboardSection) (*eyes.DashboardConfig, bool) {
 	dirty := false
 	curPanel := make(map[string]bool, len(cur.Panels))
 	for _, p := range cur.Panels {
 		curPanel[p.ID] = true
 	}
-	merged := &golens.DashboardConfig{
+	merged := &eyes.DashboardConfig{
 		Version:      cur.Version,
 		Order:        cur.Order,
 		HTTPCardView: cur.HTTPCardView,
@@ -396,7 +396,7 @@ func golensMergeLayout(cur *golens.DashboardConfig, wantPanels []golens.Dashboar
 		}
 	}
 	for _, p := range cur.Panels {
-		if golensOwnedPanel(p.ID) {
+		if eyesOwnedPanel(p.ID) {
 			// A slice that left the vocabulary leaves its panel behind.
 			if !wantPanel[p.ID] {
 				dirty = true
@@ -405,7 +405,7 @@ func golensMergeLayout(cur *golens.DashboardConfig, wantPanels []golens.Dashboar
 		}
 		merged.Panels = append(merged.Panels, p)
 	}
-	curSec := make(map[string]golens.DashboardSection, len(cur.Sections))
+	curSec := make(map[string]eyes.DashboardSection, len(cur.Sections))
 	for _, sec := range cur.Sections {
 		curSec[sec.ID] = sec
 	}
@@ -419,7 +419,7 @@ func golensMergeLayout(cur *golens.DashboardConfig, wantPanels []golens.Dashboar
 	// itemless pin home, has no block and stays a plain operator band.
 	baseBlocks := make(map[string]bool)
 	baseBandIDs := make(map[string]bool)
-	for _, b := range golensBaseBands() {
+	for _, b := range eyesBaseBands() {
 		if len(b.Items) == 0 {
 			continue
 		}
@@ -441,7 +441,7 @@ func golensMergeLayout(cur *golens.DashboardConfig, wantPanels []golens.Dashboar
 		if ok && want.Parent != "" && len(got.Items) > 0 {
 			items := make([]string, 0, len(got.Items))
 			for _, item := range got.Items {
-				if golensOwnedPanel(item) || baseBlocks[item] {
+				if eyesOwnedPanel(item) || baseBlocks[item] {
 					dirty = true
 					continue
 				}
@@ -463,9 +463,9 @@ func golensMergeLayout(cur *golens.DashboardConfig, wantPanels []golens.Dashboar
 			dirty = true
 		}
 	}
-	kept := make([]golens.DashboardSection, 0, len(cur.Sections))
+	kept := make([]eyes.DashboardSection, 0, len(cur.Sections))
 	for _, sec := range cur.Sections {
-		if golensOwnedSection(sec.ID) {
+		if eyesOwnedSection(sec.ID) {
 			if !wantSec[sec.ID] {
 				dirty = true
 			}
@@ -476,7 +476,7 @@ func golensMergeLayout(cur *golens.DashboardConfig, wantPanels []golens.Dashboar
 		// is the one legitimate placement.
 		items := make([]string, 0, len(sec.Items))
 		for _, item := range sec.Items {
-			if golensOwnedPanel(item) || (baseBlocks[item] && item != sec.ID) {
+			if eyesOwnedPanel(item) || (baseBlocks[item] && item != sec.ID) {
 				// the duplicate would fail the PUT validator (in two places)
 				dirty = true
 				continue
@@ -495,13 +495,13 @@ func golensMergeLayout(cur *golens.DashboardConfig, wantPanels []golens.Dashboar
 	}
 	hasBase := false
 	for _, sec := range kept {
-		if !golensOwnedSection(sec.ID) {
+		if !eyesOwnedSection(sec.ID) {
 			hasBase = true
 			break
 		}
 	}
 	if !hasBase {
-		kept = append(kept, golensBaseBands()...)
+		kept = append(kept, eyesBaseBands()...)
 		dirty = true
 	}
 	merged.Sections = append(wantSections, kept...)
@@ -521,7 +521,7 @@ func golensMergeLayout(cur *golens.DashboardConfig, wantPanels []golens.Dashboar
 	return merged, dirty
 }
 
-// golensSyncLayout registers the bounded vocabularies' child metrics —
+// eyesSyncLayout registers the bounded vocabularies' child metrics —
 // the config-known worker, the provider section's key_alias, the price
 // table's models — and makes the persisted layout document carry the
 // sectioned dashboard: Global, the per-worker band with its nested Runs
@@ -533,50 +533,50 @@ func golensMergeLayout(cur *golens.DashboardConfig, wantPanels []golens.Dashboar
 // price-table save — the two points the price gate is ruled to be
 // evaluated. A failure logs and stands until the next call: the
 // dashboard renders unsectioned, never broken.
-func (s *uiServer) golensSyncLayout() {
-	reg := s.golens
+func (s *uiServer) eyesSyncLayout() {
+	reg := s.eyes
 	if reg == nil {
 		return
 	}
 	register := func(name, desc string, bounds []float64) {
 		if bounds != nil {
-			reg.Register(name, golens.HistogramType, desc, nil, bounds, 0, 0)
+			reg.Register(name, eyes.HistogramType, desc, nil, bounds, 0, 0)
 			return
 		}
-		reg.Register(name, golens.CounterType, desc, nil, nil, 0, 0)
+		reg.Register(name, eyes.CounterType, desc, nil, nil, 0, 0)
 	}
-	panels := make([]golens.DashboardPanel, 0, 16)
-	globalItems := []string{golensTokensIn, golensTokensOut, golensCacheRead, golensCacheWrite, golensRequests, golensDuration}
+	panels := make([]eyes.DashboardPanel, 0, 16)
+	globalItems := []string{eyesTokensIn, eyesTokensOut, eyesCacheRead, eyesCacheWrite, eyesRequests, eyesDuration}
 	for _, name := range globalItems {
-		panels = append(panels, golens.DashboardPanel{ID: name, Metric: name})
+		panels = append(panels, eyes.DashboardPanel{ID: name, Metric: name})
 	}
-	sections := []golens.DashboardSection{{ID: golensSectionGlobal, Name: "Global", Items: globalItems}}
+	sections := []eyes.DashboardSection{{ID: eyesSectionGlobal, Name: "Global", Items: globalItems}}
 	if worker := s.cfg.WorkerName(); worker != "" {
-		items := make([]string, 0, len(golensSlices))
-		for _, sl := range golensSlices {
+		items := make([]string, 0, len(eyesSlices))
+		for _, sl := range eyesSlices {
 			name := workerMetricName(sl.kind, worker)
-			register(name, sl.label+" — worker "+worker, golensBounds(sl.kind))
+			register(name, sl.label+" — worker "+worker, eyesBounds(sl.kind))
 			items = append(items, name)
-			panels = append(panels, golens.DashboardPanel{ID: name, Metric: name})
+			panels = append(panels, eyes.DashboardPanel{ID: name, Metric: name})
 		}
 		sections = append(sections,
-			golens.DashboardSection{ID: golensSectionWorker + worker, Name: "Worker " + worker, Items: items},
+			eyes.DashboardSection{ID: eyesSectionWorker + worker, Name: "Worker " + worker, Items: items},
 			// The Runs band: empty by design — view mode hides it, edit
 			// mode reveals it as the drop target for the per-run panels
 			// the feed auto-registers into All Metrics.
-			golens.DashboardSection{ID: golensSectionWorker + worker + "-runs", Name: "Runs", Parent: golensSectionWorker + worker},
+			eyes.DashboardSection{ID: eyesSectionWorker + worker + "-runs", Name: "Runs", Parent: eyesSectionWorker + worker},
 		)
 	}
 	if s.cfg.Provider != nil && s.cfg.Provider.KeyAlias != "" {
 		alias := s.cfg.Provider.KeyAlias
-		items := make([]string, 0, len(golensSlices)-1)
-		for _, sl := range golensSlices[:len(golensSlices)-1] {
+		items := make([]string, 0, len(eyesSlices)-1)
+		for _, sl := range eyesSlices[:len(eyesSlices)-1] {
 			name := aliasMetricName(sl.kind, alias)
 			register(name, sl.label+" — key alias "+alias, nil)
 			items = append(items, name)
-			panels = append(panels, golens.DashboardPanel{ID: name, Metric: name})
+			panels = append(panels, eyes.DashboardPanel{ID: name, Metric: name})
 		}
-		sections = append(sections, golens.DashboardSection{ID: golensSectionAliases, Name: "Key aliases", Items: items})
+		sections = append(sections, eyes.DashboardSection{ID: eyesSectionAliases, Name: "Key aliases", Items: items})
 	}
 	prices := s.currentPrices()
 	models := make([]string, 0, len(prices))
@@ -593,9 +593,9 @@ func (s *uiServer) golensSyncLayout() {
 			name := modelCostMetricName(m)
 			register(name, "cost (USD, stamped per request) — model "+m, nil)
 			items = append(items, name)
-			panels = append(panels, golens.DashboardPanel{ID: name, Metric: name})
+			panels = append(panels, eyes.DashboardPanel{ID: name, Metric: name})
 		}
-		sections = append(sections, golens.DashboardSection{ID: golensSectionPrices, Name: "Model prices", Items: items})
+		sections = append(sections, eyes.DashboardSection{ID: eyesSectionPrices, Name: "Model prices", Items: items})
 	}
 	// The managed pool's sections (D10/D20), purely additive: the
 	// non-pooled key_alias band above is untouched, and the pool's
@@ -615,34 +615,34 @@ func (s *uiServer) golensSyncLayout() {
 		if keys, err := s.mstore.Keys(); err != nil {
 			fmt.Printf("metrics: read managed keys for the layout: %v\n", err)
 		} else if len(keys) > 0 {
-			items := make([]string, 0, len(keys)*(len(golensSlices)-1))
+			items := make([]string, 0, len(keys)*(len(eyesSlices)-1))
 			for _, k := range keys {
-				for _, sl := range golensSlices[:len(golensSlices)-1] {
+				for _, sl := range eyesSlices[:len(eyesSlices)-1] {
 					name := aliasMetricName(sl.kind, k.Alias)
 					register(name, sl.label+" — key alias "+k.Alias, nil)
 					if !placed[name] {
 						placed[name] = true
 						items = append(items, name)
-						panels = append(panels, golens.DashboardPanel{ID: name, Metric: name})
+						panels = append(panels, eyes.DashboardPanel{ID: name, Metric: name})
 					}
 				}
 			}
 			if len(items) > 0 {
-				sections = append(sections, golens.DashboardSection{ID: golensSectionManaged, Name: "Managed keys", Items: items})
+				sections = append(sections, eyes.DashboardSection{ID: eyesSectionManaged, Name: "Managed keys", Items: items})
 			}
 		}
 		if seats, err := s.mstore.Seats(); err != nil {
 			fmt.Printf("metrics: read seats for the layout: %v\n", err)
 		} else if len(seats) > 0 {
-			items := make([]string, 0, len(seats)*len(golensSlices))
+			items := make([]string, 0, len(seats)*len(eyesSlices))
 			for _, st := range seats {
-				for _, sl := range golensSlices[:len(golensSlices)-1] {
+				for _, sl := range eyesSlices[:len(eyesSlices)-1] {
 					name := seatMetricName(sl.kind, st.Name)
 					register(name, sl.label+" — seat "+st.Name, nil)
 					if !placed[name] {
 						placed[name] = true
 						items = append(items, name)
-						panels = append(panels, golens.DashboardPanel{ID: name, Metric: name})
+						panels = append(panels, eyes.DashboardPanel{ID: name, Metric: name})
 					}
 				}
 			}
@@ -669,27 +669,27 @@ func (s *uiServer) golensSyncLayout() {
 			sort.Strings(pairKeys)
 			for _, joined := range pairKeys {
 				seat, model, _ := strings.Cut(joined, "\x00")
-				for _, sl := range golensSlices[:len(golensSlices)-1] {
+				for _, sl := range eyesSlices[:len(eyesSlices)-1] {
 					name := seatModelMetricName(sl.kind, seat, model)
 					register(name, sl.label+" — seat "+seat+", model "+model, nil)
 					if !placed[name] {
 						placed[name] = true
 						items = append(items, name)
-						panels = append(panels, golens.DashboardPanel{ID: name, Metric: name})
+						panels = append(panels, eyes.DashboardPanel{ID: name, Metric: name})
 					}
 				}
 			}
 			if len(items) > 0 {
-				sections = append(sections, golens.DashboardSection{ID: golensSectionSeats, Name: "Seats", Items: items})
+				sections = append(sections, eyes.DashboardSection{ID: eyesSectionSeats, Name: "Seats", Items: items})
 			}
 		}
 	}
-	cur, err := golensConfigDoc(reg, http.MethodGet, nil)
+	cur, err := eyesConfigDoc(reg, http.MethodGet, nil)
 	if err != nil {
 		fmt.Printf("metrics: read dashboard layout: %v\n", err)
 		return
 	}
-	merged, dirty := golensMergeLayout(cur, panels, sections)
+	merged, dirty := eyesMergeLayout(cur, panels, sections)
 	if !dirty {
 		return
 	}
@@ -697,7 +697,7 @@ func (s *uiServer) golensSyncLayout() {
 	if err != nil { // unreachable: DashboardConfig is all marshalable
 		return
 	}
-	if _, err := golensConfigDoc(reg, http.MethodPut, data); err != nil {
+	if _, err := eyesConfigDoc(reg, http.MethodPut, data); err != nil {
 		fmt.Printf("metrics: persist dashboard layout: %v\n", err)
 	}
 }

@@ -507,7 +507,7 @@ func TestFoldUsageRows(t *testing.T) {
 // input_tokens excludes both cache classes so they fold in — making the
 // cache columns visibly subsets of the input column on every wire, unlike
 // the raw wire-native figures. The pricing figure stays entryCost's
-// inputTokensExCache (pinned beside the golens feed's tests).
+// inputTokensExCache (pinned beside the eyes feed's tests).
 func TestInputTokensTotalNormalizesTheView(t *testing.T) {
 	e := metricsrelay.Entry{InputTokens: 1000, CacheReadTokens: 300, CacheWriteTokens: 50}
 	if got := inputTokensTotal(e); got != 1350 {
@@ -770,8 +770,8 @@ func TestBuildFormRowsGatesTheUnknownBucket(t *testing.T) {
 // TestBuildModelsViewAssemblesTheSurfaces pins the Models tab's assembly:
 // one fold over one ledger window feeds both tables, the price form's
 // rows, and the derived tiles — the empty window renders its no-calls
-// note with nothing else. The charts are the golens-metrics mount's
-// (/full-metrics, golens.go), fed per append from the same ledger — the
+// note with nothing else. The charts are the eyes mount's
+// (/full-metrics, eyes.go), fed per append from the same ledger — the
 // view carries no chart of its own to gate on data.
 func TestBuildModelsViewAssemblesTheSurfaces(t *testing.T) {
 	now := time.Now()
@@ -965,7 +965,7 @@ func TestUIModelsTab(t *testing.T) {
 			`disabled value="" title="failed calls carry no model name`,
 			"Usage by model", "Usage by worker",
 			`>1.00M</td>`, `>2.00M</td>`,
-			// The charts serve at the golens-metrics mount now; the tab's
+			// The charts serve at the eyes mount now; the tab's
 			// coverage card is where the tab points at them.
 			`href="/full-metrics"`,
 		} {
@@ -1176,7 +1176,7 @@ func TestUIRunDetailLedgerCost(t *testing.T) {
 
 // TestLedgerEntriesDropsExternalOtel pins the main dashboard's ledger face
 // (D6): external otel batches — any other exporter on the host — never
-// enter a main-dashboard fold; they render only on the golens-served
+// enter a main-dashboard fold; they render only on the eyes-served
 // full-metrics page. Relay rows and wings otel rows both stay.
 func TestLedgerEntriesDropsExternalOtel(t *testing.T) {
 	useDaemonDir(t)

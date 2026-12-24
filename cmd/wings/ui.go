@@ -42,7 +42,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/GoLens-Project/golens-metrics"
+	eyes "github.com/daedalus-garage/eyes"
 
 	commonpb "go.temporal.io/api/common/v1"
 	enums "go.temporal.io/api/enums/v1"
@@ -82,8 +82,8 @@ const uiTestExcerptMax = 64 << 10
 // Workers and Runs renderers, the TTL-cached provider probes, the relay
 // ledger — the same ledger the relay appends to (sqlite-backed in the
 // daemon; the memory shape only where no store is wired), read here for
-// the metrics views — the golens-metrics registry whose dashboard mounts
-// beside this route map (golens.go; nil only in tests that exercise the
+// the metrics views — the eyes registry whose dashboard mounts
+// beside this route map (eyes.go; nil only in tests that exercise the
 // htmx surfaces without the embed), the operator's model price table
 // (loaded from the shared metrics db at boot, swapped whole on save,
 // read-only to every renderer; priceStore nil in memory mode), and the
@@ -92,7 +92,7 @@ type uiServer struct {
 	cfg        config.Config
 	tpl        *template.Template
 	ledger     *metricsrelay.Ledger
-	golens     *golens.Registry
+	eyes       *eyes.Registry
 	priceStore *priceStore
 	// The managed key pool's in-process faces (D21): the pool object for
 	// the runtime state (in-flight counters, hold queues, probe journal,
@@ -117,7 +117,7 @@ type uiServer struct {
 	prices  map[string]modelPrice
 }
 
-func newUIServer(cfg config.Config, ledger *metricsrelay.Ledger, gl *golens.Registry, pstore *priceStore) *uiServer {
+func newUIServer(cfg config.Config, ledger *metricsrelay.Ledger, gl *eyes.Registry, pstore *priceStore) *uiServer {
 	tpl := template.Must(template.New("ui").Funcs(template.FuncMap{
 		// div100 is the slots bar's integer percentage — busy*100/total,
 		// total-proof.
@@ -136,7 +136,7 @@ func newUIServer(cfg config.Config, ledger *metricsrelay.Ledger, gl *golens.Regi
 		// round-trips through PathValue exactly.
 		"pathseg": url.PathEscape,
 	}).ParseFS(uiTemplateFS, "ui_templates.html"))
-	return &uiServer{cfg: cfg, tpl: tpl, ledger: ledger, golens: gl, priceStore: pstore,
+	return &uiServer{cfg: cfg, tpl: tpl, ledger: ledger, eyes: gl, priceStore: pstore,
 		inputs: map[string]workflows.PipelineInput{},
 		probes: map[string]uiProbe{}, frags: map[string][]byte{},
 		prices: pstore.load()}
@@ -282,7 +282,7 @@ func (s *uiServer) routes() http.Handler {
 	mux.HandleFunc("POST /models", s.saveModels)
 	// /metrics and its polled body are the daemon's own aggregates view;
 	// the trailing-slash face renders the same page. Everything else under
-	// /metrics is the golens-metrics mount's — its HTML references its
+	// /metrics is the eyes mount's — its HTML references its
 	// data/static/history paths absolutely, so its namespace serves beside
 	// the daemon's exact routes, with /full-metrics the dashboard's entry
 	// link. Pattern specificity keeps the two apart: the daemon's
@@ -291,9 +291,9 @@ func (s *uiServer) routes() http.Handler {
 	mux.HandleFunc("GET /metrics", s.pageMetrics)
 	mux.HandleFunc("GET /metrics/body", s.fragMetrics)
 	mux.HandleFunc("GET /metrics/{$}", s.pageMetrics)
-	if s.golens != nil {
-		s.golens.MountUI(mux)
-		mux.HandleFunc("GET /full-metrics", s.golens.DashboardHandler)
+	if s.eyes != nil {
+		s.eyes.MountUI(mux)
+		mux.HandleFunc("GET /full-metrics", s.eyes.DashboardHandler)
 	}
 	return mux
 }
@@ -821,7 +821,7 @@ func (s *uiServer) runsView(w http.ResponseWriter, req *http.Request, tpl string
 
 // uiUsage is one usage-table row — the per-round figures `wings worker
 // report` aggregates, here raw per the no-truncation stance (the sums are
-// GoLens's charts' job). NA renders the literal `n/a` for agents without
+// eyes' charts' job). NA renders the literal `n/a` for agents without
 // capture. Alias is the serving pool entry the round's provider calls rode
 // (D18 — the ledger fold's newest stamp for the round), "-" when the run
 // has no managed attribution.
@@ -1449,7 +1449,7 @@ func (s *uiServer) metricsView() uiMetricsView {
 
 // pageMetrics renders the metrics view: the daemon's own aggregates —
 // the relay ledger's counters and the live session counts — plus the
-// pointer to the golens-metrics dashboard at /full-metrics, where the
+// pointer to the eyes dashboard at /full-metrics, where the
 // same ledger's charts serve. The counters come from the same folds the
 // Models tab reads (foldRelayTotals), so the two views can never
 // disagree.

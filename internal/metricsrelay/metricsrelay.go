@@ -198,7 +198,7 @@ type Ledger struct {
 func NewLedger(store *Store) *Ledger { return &Ledger{store: store} }
 
 // SetOnAppend installs fn as the ledger's append observer — the daemon
-// feeds its golens-metrics registry this way. fn runs after the entry is
+// feeds its eyes registry this way. fn runs after the entry is
 // stored, once per Append, on the relay's serving goroutine; the invoke
 // happens outside the ledger lock, so fn may call back into the ledger
 // (Query, Len) without deadlocking, though two concurrent appends may

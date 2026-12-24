@@ -1132,7 +1132,7 @@ func TestUIPolledFragmentsAnswer204WhenUnchanged(t *testing.T) {
 		t.Errorf("changed /models/body poll = %d, want 200 re-sending the new model row", code)
 	}
 
-	// The metrics body fragment: chartless today (the GoLens embed is
+	// The metrics body fragment: chartless today (the eyes embed is
 	// absent from this build), so the face is stable between ledger
 	// changes and the dedupe holds. The seeded entry's age stays in the
 	// milliseconds across the two polls, five orders below the window
@@ -1819,7 +1819,7 @@ func TestUIMetricsBodyFragment(t *testing.T) {
 	for _, want := range []string{
 		">w-f</td>",   // the per-worker ledger row
 		"Relay calls", // the tile grid, the fragment's top
-		// The closing card points the charts at the golens-metrics mount.
+		// The closing card points the charts at the eyes mount.
 		"These aggregates are the daemon's own folds",
 		`href="/full-metrics"`,
 		"Check full-metrics",

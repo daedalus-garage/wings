@@ -872,7 +872,7 @@ metrics:
   relay_port: 7778
   # All metrics persistence — one knob for the whole subsystem.
   # "sqlite" (the default when unset) writes the relay ledger's
-  # per-request rows, the model price table, the golens-metrics roll-ups,
+  # per-request rows, the model price table, the eyes roll-ups,
   # and the dashboard layout document into one shared sqlite database, so
   # everything survives daemon restarts; "memory" keeps all of it
   # in-process only — no file at all.

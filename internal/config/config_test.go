@@ -4947,7 +4947,7 @@ func TestLoadMetricsNegativePorts(t *testing.T) {
 	}
 }
 
-// TestLoadMetricsStorageBackend pins the golens embed's retention knobs:
+// TestLoadMetricsStorageBackend pins the eyes embed's retention knobs:
 // both load through verbatim when set, an unset backend is empty (the
 // daemon side defaults it to sqlite), an unknown backend is a load error
 // naming the field, and storage_path next to storage_backend: memory is
@@ -4963,11 +4963,11 @@ func TestLoadMetricsStorageBackend(t *testing.T) {
 			cfg.Metrics.StorageBackend, cfg.Metrics.StoragePath)
 	}
 
-	cfg, err = Load(writeConfig(t, "metrics:\n  storage_backend: sqlite\n  storage_path: /var/wings/golens.db\n"))
+	cfg, err = Load(writeConfig(t, "metrics:\n  storage_backend: sqlite\n  storage_path: /var/wings/eyes.db\n"))
 	if err != nil {
 		t.Fatalf("Load(sqlite): %v", err)
 	}
-	if cfg.Metrics.StorageBackend != "sqlite" || cfg.Metrics.StoragePath != "/var/wings/golens.db" {
+	if cfg.Metrics.StorageBackend != "sqlite" || cfg.Metrics.StoragePath != "/var/wings/eyes.db" {
 		t.Errorf("knobs = (%q, %q), want both verbatim", cfg.Metrics.StorageBackend, cfg.Metrics.StoragePath)
 	}
 
@@ -4980,7 +4980,7 @@ func TestLoadMetricsStorageBackend(t *testing.T) {
 	}
 
 	// A path alone is fine — the backend it rides defaults to sqlite.
-	if _, err := Load(writeConfig(t, "metrics:\n  storage_path: /var/wings/golens.db\n")); err != nil {
+	if _, err := Load(writeConfig(t, "metrics:\n  storage_path: /var/wings/eyes.db\n")); err != nil {
 		t.Errorf("Load(path only) = %v, want the defaulted backend to accept it", err)
 	}
 
@@ -4994,13 +4994,13 @@ func TestLoadMetricsStorageBackend(t *testing.T) {
 		}
 	}
 
-	_, err = Load(writeConfig(t, "metrics:\n  storage_backend: memory\n  storage_path: /var/wings/golens.db\n"))
+	_, err = Load(writeConfig(t, "metrics:\n  storage_backend: memory\n  storage_path: /var/wings/eyes.db\n"))
 	if err == nil || !strings.Contains(err.Error(), "drop one of the two") {
 		t.Errorf("Load(memory + path) error = %v, want the named-together rejection", err)
 	}
 
 	// The rendered section carries the knobs back: a round-trip keeps them.
-	raw, err := LoadRaw(writeConfig(t, "metrics:\n  storage_backend: sqlite\n  storage_path: /var/wings/golens.db\n"))
+	raw, err := LoadRaw(writeConfig(t, "metrics:\n  storage_backend: sqlite\n  storage_path: /var/wings/eyes.db\n"))
 	if err != nil {
 		t.Fatalf("LoadRaw: %v", err)
 	}
@@ -5008,7 +5008,7 @@ func TestLoadMetricsStorageBackend(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RenderYAML: %v", err)
 	}
-	for _, want := range []string{"storage_backend: sqlite", "storage_path: /var/wings/golens.db"} {
+	for _, want := range []string{"storage_backend: sqlite", "storage_path: /var/wings/eyes.db"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("RenderYAML output is missing %q:\n%s", want, out)
 		}

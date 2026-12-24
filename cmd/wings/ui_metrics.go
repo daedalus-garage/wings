@@ -7,7 +7,7 @@
 // computed at render time from the saved prices and never stored — a
 // retroactive price edit reprices the whole window on the next render,
 // and Entry.CostUSD stays the reserved zero it has always been.
-// Charts live in the golens-metrics dashboard (golens.go) at
+// Charts live in the eyes dashboard (eyes.go) at
 // /full-metrics, fed per append from the same ledger — the server-built
 // SVG charts this file once rendered were removed once that mount served.
 package main
@@ -177,7 +177,7 @@ func (s *uiServer) savePrices(upsert map[string]modelPrice) error {
 // first/last bookkeeping in the folds depends on chronological order
 // (the sqlite read returns it ordered; the memory slice is append-order,
 // so the sort stands for both). External otel batches are dropped here
-// (D6): they render only on the golens-served full-metrics page, never
+// (D6): they render only on the eyes-served full-metrics page, never
 // in a main-dashboard fold.
 func (s *uiServer) ledgerEntries() []metricsrelay.Entry {
 	if s.ledger == nil {
@@ -248,7 +248,7 @@ func inputTokensExCache(e metricsrelay.Entry) int64 {
 // cache-heavy calls, because openai's input already contains the reads
 // (a subset) while the anthropic wire's input excludes both cache sides
 // (disjoint). The usage tables, the hit% denominators, the tokens/run
-// and drift and Tokens/worker tiles, the price preview, and the golens
+// and drift and Tokens/worker tiles, the price preview, and the eyes
 // feed's input samples all read this; pricing keeps inputTokensExCache,
 // and the -cot usage stamp keeps the claude-native raw counts (claude
 // only, disjoint classes there).
@@ -746,7 +746,7 @@ func formatRate(v float64) string {
 // ledger-known model, plus the usage tables and derived tiles — all from
 // one fold and one price snapshot, so the tab can never show a table
 // disagreeing with its tiles. The charts serve at /full-metrics (the
-// golens-metrics mount, golens.go), fed from the same ledger.
+// eyes mount, eyes.go), fed from the same ledger.
 func (s *uiServer) pageModels(w http.ResponseWriter, req *http.Request) {
 	now := time.Now()
 	v := buildModelsView(now, s.ledgerEntries(), s.currentPrices())
@@ -769,9 +769,9 @@ func (s *uiServer) fragModels(w http.ResponseWriter, req *http.Request) {
 // saveModels upserts the submitted rates and redirects back to the form.
 // Only the form's own editable rows are taken (parseModelPrices), the
 // save refreshes the snapshot to the reloaded table — the next render
-// prices through the new rates, and the golens sync re-evaluates the
+// prices through the new rates, and the eyes sync re-evaluates the
 // price gate (a newly priced model's cost counter and its Model prices
-// panel appear; golensSyncLayout).
+// panel appear; eyesSyncLayout).
 func (s *uiServer) saveModels(w http.ResponseWriter, req *http.Request) {
 	if err := req.ParseForm(); err != nil {
 		http.Error(w, "read form: "+err.Error(), http.StatusBadRequest)
@@ -793,7 +793,7 @@ func (s *uiServer) saveModels(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 	}
-	s.golensSyncLayout()
+	s.eyesSyncLayout()
 	http.Redirect(w, req, "/models", http.StatusSeeOther)
 }
 
@@ -953,7 +953,7 @@ type usageTable struct {
 }
 
 // uiModelsView is the Models tab's data: the folds and tiles. The charts
-// serve at /full-metrics (the golens-metrics mount, golens.go), fed from
+// serve at /full-metrics (the eyes mount, eyes.go), fed from
 // the same ledger.
 type uiModelsView struct {
 	Window      string

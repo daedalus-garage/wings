@@ -113,7 +113,7 @@ const (
 	DefaultTestOutputDir = ".wings/test-output"
 	// DefaultMetricsUIPort is the metrics daemon's UI listener port when
 	// metrics.port is unset — the dashboard's own decided default (htmx-ui
-	// pt1 design, Q14/Q17): the wings dashboard and the GoLens mount.
+	// pt1 design, Q14/Q17): the wings dashboard and the eyes mount.
 	DefaultMetricsUIPort = 7777
 	// DefaultMetricsRelayPort is the metrics daemon's relay listener port
 	// when metrics.relay_port is unset: loopback-only, physically
@@ -1621,14 +1621,14 @@ type MetricsConfig struct {
 	RelayPort int `yaml:"relay_port"`
 	// StorageBackend governs all metrics persistence: "sqlite" (the
 	// default when unset) writes the relay ledger rows, the model price
-	// table, and the golens-metrics roll-ups into the shared metrics
+	// table, and the eyes roll-ups into the shared metrics
 	// database — history survives daemon restarts; "memory" keeps all of
 	// it in-process only, no file at all (the no-disk posture).
 	StorageBackend string `yaml:"storage_backend,omitempty"`
 	// StoragePath is the shared metrics database file when storage_backend
 	// is (or defaults to) sqlite; empty defaults to
 	// ~/.config/wings/metrics.db. Everything durable lives here: the
-	// relay ledger's rows, the model price table, the golens roll-ups, and
+	// relay ledger's rows, the model price table, the eyes roll-ups, and
 	// the dashboard layout document. Meaningless with memory — named
 	// together they are a load error.
 	StoragePath string `yaml:"storage_path,omitempty"`
