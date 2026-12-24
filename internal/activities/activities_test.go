@@ -4515,7 +4515,7 @@ func TestResolveTestCommandActivityQuotesCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	command, err := ResolveTestCommandActivity(context.Background(), wt, "")
+	command, err := ResolveTestCommandActivity(context.Background(), wt, "", "")
 	if err != nil {
 		t.Fatalf("ResolveTestCommandActivity: %v", err)
 	}

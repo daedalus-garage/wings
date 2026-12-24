@@ -51,6 +51,17 @@ const exampleBase1 = `# Wings configuration. Copy to config.yaml and edit; every
 # obligations and the caller-side suite stays the only ground truth).
 agent: claude
 
+# The run's test-suite command. Set, every suite execution of a run uses
+# it outright — preflight gate, mid-run fix/test rounds, and the terminal
+# freshness run alike — with no other resolution: a .wings.yaml tests:
+# declaration, a Makefile test: rule, and the AI discovery round are all
+# skipped. The command runs through sh -c in the run's worktree and is
+# frozen in at submit, so editing it mid-run never retargets a live run.
+# Unset (the default), each run resolves its suite command the usual way:
+# the repo's .wings.yaml tests: declaration first, then Makefile and
+# language detection, then a short AI discovery round.
+# test_cmd: make test
+
 # Thinking toggle for the jailed agents, independent of tiny: defaults to
 # true. With the default (or an explicit true) wings sends no thinking
 # signal at all and every agent follows its own default. Only an explicit

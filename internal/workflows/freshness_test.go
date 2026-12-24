@@ -271,8 +271,8 @@ func TestReviewerCompletionStampsSuiteGate(t *testing.T) {
 	if len(suiteRec.runs) != 3 {
 		t.Fatalf("suite ran %d times, want 3 — the completion stamps nothing (no stamping reviewer armed; the digest gate refuses a bare approval regardless): no re-entry, the run finalizes on the first green pass", len(suiteRec.runs))
 	}
-	if len(disc.agents) != 3 {
-		t.Errorf("discovery ran %d times, want 3 (one per suite round)", len(disc.agents))
+	if len(disc.agents) != 1 {
+		t.Errorf("discovery ran %d times, want 1 — the first resolution is the run's command, and every later suite round reuses it without re-dispatching", len(disc.agents))
 	}
 	// The recorded dispatches: the slot-busy code gate, its same-focus
 	// re-queue (approved — but carrying no digest, so no stamp), and the
