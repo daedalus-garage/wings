@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -475,39 +476,49 @@ func orFallback(model string) string {
 	return model
 }
 
-// printReportTable renders the report as tabwriter sections.
+// printReportTable renders the report as tabwriter sections. Each section
+// is its own flex table — the widest free-text column absorbs a narrow
+// terminal's squeeze (workers: WORKER and QUEUE; runs: WORKFLOW ID and
+// LAST ROUND; the usage sections: the label; STAGE MODELS: MODEL), the
+// numeric and duration columns stay byte-intact.
 func printReportTable(rep *usageReport) {
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
 	fmt.Fprintf(w, "AI PROVIDER USAGE — generated %s, queues: %s\n\n",
 		rep.Generated.Local().Format("2006-01-02 15:04:05"), strings.Join(rep.Queues, ", "))
 
 	fmt.Fprintln(w, "WORKERS ON THIS HOST")
-	fmt.Fprintln(w, "WORKER\tSTATE\tSLOTS\tWAITING\tQUEUE\tSTATUS")
+	workers := newFlexTable(6, 0, 4)
+	workers.row("WORKER", "STATE", "SLOTS", "WAITING", "QUEUE", "STATUS")
 	for _, wr := range rep.Workers {
 		state := "not running"
 		if wr.Running {
 			state = fmt.Sprintf("running (pid %d)", wr.PID)
 		}
-		fmt.Fprintf(w, "%s\t%s\t%d/%d\t%d\t%s\t%s\n",
-			wr.Name, state, wr.SlotsBusy, wr.SlotsTotal, wr.RoundsWaiting, wr.TaskQueue, wr.StatusAge)
+		workers.row(wr.Name, state, fmt.Sprintf("%d/%d", wr.SlotsBusy, wr.SlotsTotal),
+			strconv.Itoa(wr.RoundsWaiting), wr.TaskQueue, wr.StatusAge)
 	}
+	workers.flush(w)
 	fmt.Fprintln(w, "")
 
 	// Live runs and their health verdicts — the section that tells a
 	// provider-starved crawl apart from a wedge (see runRow).
 	fmt.Fprintln(w, "RUNS ON THIS QUEUE")
-	fmt.Fprintln(w, "WORKFLOW ID\tSTATE\tLAST ROUND")
+	runs := newFlexTable(3, 0, 2)
+	runs.row("WORKFLOW ID", "STATE", "LAST ROUND")
 	for _, row := range rep.Runs {
-		fmt.Fprintf(w, "%s\t%s\t%s\n", row.WorkflowID, row.State, row.LastRound)
+		runs.row(row.WorkflowID, row.State, row.LastRound)
 	}
+	runs.flush(w)
 	fmt.Fprintln(w, "")
 
 	writeUsageSection := func(title string, rows map[string]usageTotals) {
 		fmt.Fprintln(w, title)
-		fmt.Fprintln(w, "\tROUNDS\tCOST USD\tTOKENS IN\tTOKENS OUT\tCACHE READ\tCACHE WRITE\tTIME")
+		t := newFlexTable(8, 0)
+		t.row("", "ROUNDS", "COST USD", "TOKENS IN", "TOKENS OUT", "CACHE READ", "CACHE WRITE", "TIME")
 		for _, key := range sortedUsageKeys(rows) {
-			writeTotalsRow(w, key, rows[key])
+			t.row(usageTotalsCells(key, rows[key])...)
 		}
+		t.flush(w)
 		fmt.Fprintln(w, "")
 	}
 	writeUsageSection("BY SESSION", rep.Sessions)
@@ -515,22 +526,35 @@ func printReportTable(rep *usageReport) {
 	writeUsageSection("BY WORKER", rep.ByWorker)
 	if len(rep.StageModels) > 0 {
 		fmt.Fprintln(w, "STAGE MODELS")
-		fmt.Fprintln(w, "STAGE\tMODEL")
+		models := newFlexTable(2, 1)
+		models.row("STAGE", "MODEL")
 		for _, stage := range slices.Sorted(maps.Keys(rep.StageModels)) {
-			fmt.Fprintf(w, "%s\t%s\n", stage, rep.StageModels[stage])
+			models.row(stage, rep.StageModels[stage])
 		}
+		models.flush(w)
 		fmt.Fprintln(w, "")
 	}
 	fmt.Fprintln(w, "TOTAL")
-	fmt.Fprintln(w, "\tROUNDS\tCOST USD\tTOKENS IN\tTOKENS OUT\tCACHE READ\tCACHE WRITE\tTIME")
-	writeTotalsRow(w, "all", rep.Total)
+	total := newFlexTable(8, 0)
+	total.row("", "ROUNDS", "COST USD", "TOKENS IN", "TOKENS OUT", "CACHE READ", "CACHE WRITE", "TIME")
+	total.row(usageTotalsCells("all", rep.Total)...)
+	total.flush(w)
 	w.Flush()
 }
 
-func writeTotalsRow(w *tabwriter.Writer, label string, t usageTotals) {
-	fmt.Fprintf(w, "%s\t%d\t%.4f\t%d\t%d\t%d\t%d\t%s\n",
-		label, t.Rounds, t.CostUSD, t.InputTokens, t.OutputTokens,
-		t.CacheReadTokens, t.CacheWriteTokens, t.Duration.Round(time.Second))
+// usageTotalsCells renders one usage row's cells — the exact shape
+// writeTotalsRow printed before the flex-table port.
+func usageTotalsCells(label string, t usageTotals) []string {
+	return []string{
+		label,
+		strconv.Itoa(t.Rounds),
+		fmt.Sprintf("%.4f", t.CostUSD),
+		strconv.FormatInt(t.InputTokens, 10),
+		strconv.FormatInt(t.OutputTokens, 10),
+		strconv.FormatInt(t.CacheReadTokens, 10),
+		strconv.FormatInt(t.CacheWriteTokens, 10),
+		t.Duration.Round(time.Second).String(),
+	}
 }
 
 func sortedUsageKeys(m map[string]usageTotals) []string {

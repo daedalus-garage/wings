@@ -121,6 +121,14 @@ type PipelineInput struct {
 	// derive the repo-root basename from RepoPath — labyrinth's own
 	// project convention.
 	LabyrinthProject string
+	// LabyrinthTaskID is the numeric labyrinth task id behind the -l
+	// reference, resolved by the CLI at submit (`labyrinth show --json`
+	// carries it). Zero — unset, the dashboard's form, or a run whose
+	// input predates the field — stamps no WingsLabyrinthTask attribute
+	// at start. Pure metadata for visibility (`wings list`'s TASK
+	// column): nothing here reads labyrinth, and the status stamps stay
+	// gated on LabyrinthTask's presence alone.
+	LabyrinthTaskID int
 	// TestTimeout bounds one execution of the native test suite (config
 	// tests_timeout). Zero — a run whose input predates the field, replayed
 	// by a newer worker — falls back to config.DefaultTestsTimeout.
@@ -488,14 +496,17 @@ func IsParkedResult(result string) bool { return strings.HasPrefix(result, Parke
 // wait is not billed as runtime. WingsTaskFile records the -task task
 // file the run was submitted with (stamped at start, absent when unset);
 // WingsRepo names the repo the run works on — the run-identity pair an
-// operator queries across the namespace.
+// operator queries across the namespace. WingsLabyrinthTask records the
+// numeric labyrinth task id behind the -l reference, stamped beside the
+// lifecycle stamps' write gate (stamped at start, absent when unset).
 const (
-	WingsStatusAttr    = "WingsStatus"
-	LastActivityAttr   = "LastActivityAt"
-	WingsDependsOnAttr = "WingsDependsOn"
-	WingsStartedAtAttr = "WingsStartedAt"
-	WingsTaskFileAttr  = "WingsTaskFile"
-	WingsRepoAttr      = "WingsRepo"
+	WingsStatusAttr        = "WingsStatus"
+	LastActivityAttr       = "LastActivityAt"
+	WingsDependsOnAttr     = "WingsDependsOn"
+	WingsStartedAtAttr     = "WingsStartedAt"
+	WingsTaskFileAttr      = "WingsTaskFile"
+	WingsRepoAttr          = "WingsRepo"
+	WingsLabyrinthTaskAttr = "WingsLabyrinthTask"
 )
 
 // RunStatus is the value space of the WingsStatus keyword attribute.

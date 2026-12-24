@@ -319,11 +319,12 @@ func main() {
 			if err != nil {
 				usageFail("%v", err)
 			}
+			labyrinthTaskID := 0
 			if configPath.labyrinthRef != "" {
 				if !cfg.Labyrinth.Enabled {
 					usageFail("-l/--labyrinth requires labyrinth.enabled: true in the config")
 				}
-				prompt, err = resolveLabyrinthTask(configPath.labyrinthRef, cfg, args[1])
+				prompt, labyrinthTaskID, err = resolveLabyrinthTask(configPath.labyrinthRef, cfg, args[1])
 				if err != nil {
 					usageFail("%v", err)
 				}
@@ -349,7 +350,7 @@ func main() {
 					exitf("%v", err)
 				}
 			}
-			err = startPipelineFolders(cfg, configPath.configPath, workflowName, args[1], args[2], prompt, configPath.taskFile, configPath.taskPath, configPath.labyrinthRef, configPath.detach,
+			err = startPipelineFolders(cfg, configPath.configPath, workflowName, args[1], args[2], prompt, configPath.taskFile, configPath.taskPath, configPath.labyrinthRef, labyrinthTaskID, configPath.detach,
 				configPath.skipPreflight, configPath.depForce, resolveBranchPrefix(configPath.branchPrefix, cfg.BranchPrefix), configPath.agentCLI, folders, configPath.depends)
 			if err != nil {
 				fail("run", err)
@@ -515,28 +516,32 @@ func main() {
 
 // labyrinthTask is the machine face of `labyrinth show <ref> --json`:
 // one indented JSON task object, parsed as a whole document. Only the
-// fields the prompt composition consumes are named.
+// fields the prompt composition consumes are named, plus the numeric id
+// the run stamps into its WingsLabyrinthTask visibility attribute.
 type labyrinthTask struct {
+	ID       int    `json:"id"`
 	Title    string `json:"title"`
 	Brief    string `json:"brief"`
 	FullDesc string `json:"full_desc"`
 }
 
 // resolveLabyrinthTask resolves a `-l/--labyrinth <task-ref>` reference
-// into the run's prompt text: it execs `labyrinth show <ref> --json
-// -p <project>` — the project being the config's labyrinth.project
-// override, else the repo root's basename (labyrinth's own project
-// convention) — and composes the task's title, brief, and full
-// description into the prompt. Resolution happens once, at submit: the
-// prompt is a snapshot, so later labyrinth edits or retention pruning
-// never touch the running pipeline. The error face mirrors the -f seam
-// ("read task file: …"): every failure reads "read labyrinth task: …".
-func resolveLabyrinthTask(ref string, cfg config.Config, repoPath string) (string, error) {
+// into the run's prompt text and numeric task id: it execs `labyrinth
+// show <ref> --json -p <project>` — the project being the config's
+// labyrinth.project override, else the repo root's basename (labyrinth's
+// own project convention) — and composes the task's title, brief, and
+// full description into the prompt; the id rides beside it for the
+// WingsLabyrinthTask attribute (`wings list`'s TASK column). Resolution
+// happens once, at submit: the prompt is a snapshot, so later labyrinth
+// edits or retention pruning never touch the running pipeline. The error
+// face mirrors the -f seam ("read task file: …"): every failure reads
+// "read labyrinth task: …".
+func resolveLabyrinthTask(ref string, cfg config.Config, repoPath string) (string, int, error) {
 	project := cfg.Labyrinth.Project
 	if project == "" {
 		abs, err := filepath.Abs(repoPath)
 		if err != nil {
-			return "", fmt.Errorf("read labyrinth task: resolve repo path: %w", err)
+			return "", 0, fmt.Errorf("read labyrinth task: resolve repo path: %w", err)
 		}
 		project = filepath.Base(abs)
 	}
@@ -544,13 +549,13 @@ func resolveLabyrinthTask(ref string, cfg config.Config, repoPath string) (strin
 	if err != nil {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) && len(ee.Stderr) > 0 {
-			return "", fmt.Errorf("read labyrinth task: %s", strings.TrimSpace(string(ee.Stderr)))
+			return "", 0, fmt.Errorf("read labyrinth task: %s", strings.TrimSpace(string(ee.Stderr)))
 		}
-		return "", fmt.Errorf("read labyrinth task: %v", err)
+		return "", 0, fmt.Errorf("read labyrinth task: %v", err)
 	}
 	var task labyrinthTask
 	if err := json.Unmarshal(out, &task); err != nil {
-		return "", fmt.Errorf("read labyrinth task: parse %s: %w", ref, err)
+		return "", 0, fmt.Errorf("read labyrinth task: parse %s: %w", ref, err)
 	}
 	var parts []string
 	for _, s := range []string{task.Title, task.Brief, task.FullDesc} {
@@ -559,9 +564,9 @@ func resolveLabyrinthTask(ref string, cfg config.Config, repoPath string) (strin
 		}
 	}
 	if len(parts) == 0 {
-		return "", fmt.Errorf("read labyrinth task: %s: the task carries no title, brief, or full description", ref)
+		return "", 0, fmt.Errorf("read labyrinth task: %s: the task carries no title, brief, or full description", ref)
 	}
-	return strings.Join(parts, "\n\n"), nil
+	return strings.Join(parts, "\n\n"), task.ID, nil
 }
 
 // writeProfiledExample regenerates ./config-example.yaml as the base

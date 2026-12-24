@@ -51,11 +51,14 @@ func labyrinthCalls(t *testing.T, log string) []string {
 // resolves once through `labyrinth show <ref> --json -p <project>`, the
 // task's title, brief, and full description compose into the prompt the way
 // -f content replaces it (blank fields skipped, pieces separated by a blank
-// line), the project is the config override or the repo root's basename,
-// and every failure reads "read labyrinth task: …" — the -f seam's face.
+// line), the numeric id the machine face carries rides beside the prompt
+// for the WingsLabyrinthTask attribute (`wings list`'s TASK column), the
+// project is the config override or the repo root's basename, and every
+// failure reads "read labyrinth task: …" — the -f seam's face.
 func TestResolveLabyrinthTask(t *testing.T) {
 	taskJSON := `{
   "slug": "labyrinth-integration",
+  "id": 307,
   "title": "  Implement labyrinth integration  ",
   "brief": "Feed a labyrinth task as the run's prompt.",
   "full_desc": "The whole design record.",
@@ -66,7 +69,7 @@ func TestResolveLabyrinthTask(t *testing.T) {
 		installLabyrinthShow(t)
 		t.Setenv("WINGS_TEST_LABYRINTH_JSON", taskJSON)
 		cfg := config.Config{Labyrinth: config.LabyrinthConfig{Enabled: true, Project: "proj-x"}}
-		got, err := resolveLabyrinthTask("task-9", cfg, filepath.Join(t.TempDir(), "myrepo"))
+		got, gotID, err := resolveLabyrinthTask("task-9", cfg, filepath.Join(t.TempDir(), "myrepo"))
 		if err != nil {
 			t.Fatalf("resolveLabyrinthTask: %v", err)
 		}
@@ -74,18 +77,24 @@ func TestResolveLabyrinthTask(t *testing.T) {
 		if got != want {
 			t.Errorf("resolveLabyrinthTask = %q, want the three fields trimmed and blank-line joined: %q", got, want)
 		}
+		if gotID != 307 {
+			t.Errorf("resolveLabyrinthTask id = %d, want 307 — the machine face's numeric id rides beside the prompt for `wings list`'s TASK column", gotID)
+		}
 	})
 
 	t.Run("empty fields drop out of the composition", func(t *testing.T) {
 		installLabyrinthShow(t)
 		t.Setenv("WINGS_TEST_LABYRINTH_JSON", `{"title": "", "brief": "  Only the brief.  ", "full_desc": ""}`)
 		cfg := config.Config{Labyrinth: config.LabyrinthConfig{Enabled: true}}
-		got, err := resolveLabyrinthTask("brief-only", cfg, filepath.Join(t.TempDir(), "myrepo"))
+		got, gotID, err := resolveLabyrinthTask("brief-only", cfg, filepath.Join(t.TempDir(), "myrepo"))
 		if err != nil {
 			t.Fatalf("resolveLabyrinthTask: %v", err)
 		}
 		if got != "Only the brief." {
 			t.Errorf("resolveLabyrinthTask = %q, want the blank fields skipped, not blank-line artifacts", got)
+		}
+		if gotID != 0 {
+			t.Errorf("resolveLabyrinthTask id = %d, want 0 — a machine face without an id resolves to none", gotID)
 		}
 	})
 
@@ -93,7 +102,7 @@ func TestResolveLabyrinthTask(t *testing.T) {
 		log := installLabyrinthShow(t)
 		t.Setenv("WINGS_TEST_LABYRINTH_JSON", taskJSON)
 		cfg := config.Config{Labyrinth: config.LabyrinthConfig{Enabled: true, Project: "proj-x"}}
-		if _, err := resolveLabyrinthTask("task-9", cfg, filepath.Join(t.TempDir(), "myrepo")); err != nil {
+		if _, _, err := resolveLabyrinthTask("task-9", cfg, filepath.Join(t.TempDir(), "myrepo")); err != nil {
 			t.Fatalf("resolveLabyrinthTask: %v", err)
 		}
 		want := []string{"show task-9 --json -p proj-x"}
@@ -106,7 +115,7 @@ func TestResolveLabyrinthTask(t *testing.T) {
 		log := installLabyrinthShow(t)
 		t.Setenv("WINGS_TEST_LABYRINTH_JSON", taskJSON)
 		cfg := config.Config{Labyrinth: config.LabyrinthConfig{Enabled: true}}
-		if _, err := resolveLabyrinthTask("task-9", cfg, filepath.Join(t.TempDir(), "myrepo")); err != nil {
+		if _, _, err := resolveLabyrinthTask("task-9", cfg, filepath.Join(t.TempDir(), "myrepo")); err != nil {
 			t.Fatalf("resolveLabyrinthTask: %v", err)
 		}
 		want := []string{"show task-9 --json -p myrepo"}
@@ -119,10 +128,13 @@ func TestResolveLabyrinthTask(t *testing.T) {
 		installLabyrinthShow(t)
 		t.Setenv("WINGS_TEST_LABYRINTH_JSON", `{"title": "  ", "brief": "", "full_desc": ""}`)
 		cfg := config.Config{Labyrinth: config.LabyrinthConfig{Enabled: true}}
-		_, err := resolveLabyrinthTask("empty-task", cfg, filepath.Join(t.TempDir(), "myrepo"))
+		_, gotID, err := resolveLabyrinthTask("empty-task", cfg, filepath.Join(t.TempDir(), "myrepo"))
 		if err == nil || !strings.Contains(err.Error(), "read labyrinth task") ||
 			!strings.Contains(err.Error(), "empty-task") {
 			t.Errorf("resolveLabyrinthTask(empty task) err = %v, want the read-labyrinth-task face naming the ref", err)
+		}
+		if gotID != 0 {
+			t.Errorf("resolveLabyrinthTask(empty task) id = %d, want 0 — a failed resolution resolves no id", gotID)
 		}
 	})
 
@@ -131,7 +143,7 @@ func TestResolveLabyrinthTask(t *testing.T) {
 		t.Setenv("WINGS_TEST_LABYRINTH_FAIL", "1")
 		t.Setenv("WINGS_TEST_LABYRINTH_ERR", "labyrinth: unknown task 'nope'")
 		cfg := config.Config{Labyrinth: config.LabyrinthConfig{Enabled: true, Project: "proj-x"}}
-		_, err := resolveLabyrinthTask("nope", cfg, filepath.Join(t.TempDir(), "myrepo"))
+		_, _, err := resolveLabyrinthTask("nope", cfg, filepath.Join(t.TempDir(), "myrepo"))
 		if err == nil || !strings.Contains(err.Error(), "read labyrinth task: labyrinth: unknown task 'nope'") {
 			t.Errorf("resolveLabyrinthTask(unknown ref) err = %v, want the labyrinth: stderr through the read-labyrinth-task seam", err)
 		}
@@ -141,7 +153,7 @@ func TestResolveLabyrinthTask(t *testing.T) {
 		installLabyrinthShow(t)
 		t.Setenv("WINGS_TEST_LABYRINTH_JSON", "this is not json")
 		cfg := config.Config{Labyrinth: config.LabyrinthConfig{Enabled: true, Project: "proj-x"}}
-		_, err := resolveLabyrinthTask("task-9", cfg, filepath.Join(t.TempDir(), "myrepo"))
+		_, _, err := resolveLabyrinthTask("task-9", cfg, filepath.Join(t.TempDir(), "myrepo"))
 		if err == nil || !strings.Contains(err.Error(), "read labyrinth task: parse task-9") {
 			t.Errorf("resolveLabyrinthTask(garbage json) err = %v, want the parse face through the seam", err)
 		}
@@ -150,7 +162,7 @@ func TestResolveLabyrinthTask(t *testing.T) {
 	t.Run("a missing labyrinth binary fails on the same seam", func(t *testing.T) {
 		t.Setenv("PATH", t.TempDir())
 		cfg := config.Config{Labyrinth: config.LabyrinthConfig{Enabled: true, Project: "proj-x"}}
-		_, err := resolveLabyrinthTask("task-9", cfg, filepath.Join(t.TempDir(), "myrepo"))
+		_, _, err := resolveLabyrinthTask("task-9", cfg, filepath.Join(t.TempDir(), "myrepo"))
 		if err == nil || !strings.Contains(err.Error(), "read labyrinth task:") {
 			t.Errorf("resolveLabyrinthTask(no binary) err = %v, want the read-labyrinth-task face", err)
 		}

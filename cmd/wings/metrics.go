@@ -810,13 +810,15 @@ func runMetricsList(args []string) error {
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
 	fmt.Fprintf(w, "METRICS LEDGER — %d entr%s, page %d (page size %d)%s\n\n",
 		doc.Total, pluralY(doc.Total), doc.Page, doc.PageSize, workerFilterNote(worker))
-	fmt.Fprintln(w, "TIME\tWORKER\tTASK\tROLE\tROUND\tMODEL\tSRC\tIN\tOUT\tCACHE R/W\tMS\tSTATUS")
+	t := newFlexTable(12, 1, 5) // WORKER and MODEL are the flex columns
+	t.row("TIME", "WORKER", "TASK", "ROLE", "ROUND", "MODEL", "SRC", "IN", "OUT", "CACHE R/W", "MS", "STATUS")
 	for _, e := range doc.Entries {
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%d/%d\t%d\t%d\n",
-			e.At.Local().Format("15:04:05"), cellText(e.Worker), cellText(e.Task), cellText(e.Role), cellText(e.Round), cellText(e.Model), cellText(e.Source),
-			e.InputTokens, e.OutputTokens, e.CacheReadTokens, e.CacheWriteTokens,
-			e.DurationMS, e.Status)
+		t.row(e.At.Local().Format("15:04:05"), cellText(e.Worker), cellText(e.Task), cellText(e.Role), cellText(e.Round), cellText(e.Model), cellText(e.Source),
+			strconv.FormatInt(e.InputTokens, 10), strconv.FormatInt(e.OutputTokens, 10),
+			strconv.FormatInt(e.CacheReadTokens, 10)+"/"+strconv.FormatInt(e.CacheWriteTokens, 10),
+			strconv.FormatInt(e.DurationMS, 10), strconv.Itoa(e.Status))
 	}
+	t.flush(w)
 	w.Flush()
 	return nil
 }

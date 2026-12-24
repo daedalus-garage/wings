@@ -108,11 +108,18 @@ type Request struct {
 	// validated nowhere: a bad ref fails open at the write sites, never
 	// the run.
 	LabyrinthTask string
-	BranchPrefix  string
-	Agent         string
-	Folders       []string
-	Depends       string
-	Warn          io.Writer
+	// LabyrinthTaskID carries the numeric labyrinth task id resolved
+	// beside the reference at submit (the `labyrinth show --json` id),
+	// stamped into the WingsLabyrinthTask visibility attribute for
+	// `wings list`'s TASK column. Zero — the dashboard's form submit, or
+	// a run without the flag — stamps nothing. Optional pass-through
+	// beside LabyrinthTask, validated nowhere.
+	LabyrinthTaskID int
+	BranchPrefix    string
+	Agent           string
+	Folders         []string
+	Depends         string
+	Warn            io.Writer
 	// DirtyOK carries the CLI's affirmed dirty-repo confirm across the
 	// seam: Start skips checkCleanRepo when it is set, so an operator who
 	// answered "y" is not refused by the gate they just passed. The
@@ -483,8 +490,11 @@ func Start(cfg config.Config, req Request) (Run, error) {
 		// config override, verbatim. The ref is the per-run write gate for
 		// the workflow's status stamps (empty stamps nothing); an empty
 		// project makes the write sites derive the repo-root basename —
-		// labyrinth's own project convention.
+		// labyrinth's own project convention. The numeric id beside the
+		// ref stamps the WingsLabyrinthTask attribute (zero stamps
+		// nothing) for `wings list`'s TASK column.
 		LabyrinthTask:    req.LabyrinthTask,
+		LabyrinthTaskID:  req.LabyrinthTaskID,
 		LabyrinthProject: cfg.Labyrinth.Project,
 	})
 	if err != nil {
