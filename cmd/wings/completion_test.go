@@ -547,7 +547,7 @@ func TestCompleteValueCandidates(t *testing.T) {
 		liveWorkflowIDs = oldLive
 		daemonDir = oldDaemonDir
 	})
-	liveWorkflowIDs = func(string) []string { return []string{"wings-alpha", "wings-beta"} }
+	liveWorkflowIDs = func(string, []string) []string { return []string{"wings-alpha", "wings-beta"} }
 	daemonDir = t.TempDir()
 	for _, name := range []string{"worker-zeta.conf", "worker-alpha.conf"} {
 		if err := os.WriteFile(filepath.Join(daemonDir, name), []byte("config\n"), 0o644); err != nil {
