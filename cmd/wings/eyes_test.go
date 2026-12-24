@@ -516,10 +516,10 @@ func sectionRefsOnce(t *testing.T, sections []eyes.DashboardSection) {
 	seen := map[string]string{}
 	for _, sec := range sections {
 		for _, item := range sec.Items {
-			if prev, dup := seen[item]; dup {
-				t.Errorf("item %q sits in both %q and %q", item, prev, sec.ID)
+			if prev, dup := seen[item.ID]; dup {
+				t.Errorf("item %q sits in both %q and %q", item.ID, prev, sec.ID)
 			}
-			seen[item] = sec.ID
+			seen[item.ID] = sec.ID
 		}
 	}
 }
@@ -542,8 +542,8 @@ func TestEyesMergeLayoutMergeRules(t *testing.T) {
 	}
 	wantSections := func() []eyes.DashboardSection {
 		return []eyes.DashboardSection{
-			{ID: eyesSectionGlobal, Name: "Global", Items: []string{eyesTokensIn}},
-			{ID: eyesSectionWorker + "w-a", Name: "Worker w-a", Items: []string{workerMetricName(eyesKRequests, "w-a")}},
+			{ID: eyesSectionGlobal, Name: "Global", Items: []eyes.DashboardSectionItem{{ID: eyesTokensIn}}},
+			{ID: eyesSectionWorker + "w-a", Name: "Worker w-a", Items: []eyes.DashboardSectionItem{{ID: workerMetricName(eyesKRequests, "w-a")}}},
 			{ID: eyesSectionWorker + "w-a" + "-runs", Name: "Runs", Parent: eyesSectionWorker + "w-a"},
 		}
 	}
@@ -584,8 +584,8 @@ func TestEyesMergeLayoutMergeRules(t *testing.T) {
 			Version: 1,
 			Panels:  []eyes.DashboardPanel{{ID: "op-panel", Metric: "op_metric"}},
 			Sections: []eyes.DashboardSection{
-				{ID: "my-band", Name: "Mine", Items: []string{"op-panel"}},
-				{ID: eyes.BlockAllMetrics, Name: "All Metrics", Items: []string{eyes.BlockAllMetrics}},
+				{ID: "my-band", Name: "Mine", Items: []eyes.DashboardSectionItem{{ID: "op-panel"}}},
+				{ID: eyes.BlockAllMetrics, Name: "All Metrics", Items: []eyes.DashboardSectionItem{{ID: eyes.BlockAllMetrics}}},
 			},
 		}
 		merged, dirty := eyesMergeLayout(cur, wantPanels, wantSections())
@@ -599,7 +599,7 @@ func TestEyesMergeLayoutMergeRules(t *testing.T) {
 		if !ok {
 			t.Fatal("the operator's band was dropped")
 		}
-		if !slices.Equal(mine.Items, []string{"op-panel"}) {
+		if !slices.Equal(mine.Items, []eyes.DashboardSectionItem{{ID: "op-panel"}}) {
 			t.Errorf("the operator's band items = %v, want [op-panel]", mine.Items)
 		}
 		if n := len(merged.Sections); n != len(wantSections())+2 {
@@ -614,8 +614,8 @@ func TestEyesMergeLayoutMergeRules(t *testing.T) {
 			Version: 1,
 			Panels:  []eyes.DashboardPanel{{ID: stale, Metric: stale}},
 			Sections: []eyes.DashboardSection{
-				{ID: eyesSectionWorker + "w-gone", Name: "Worker w-gone", Items: []string{stale}},
-				{ID: eyes.BlockAllMetrics, Name: "All Metrics", Items: []string{eyes.BlockAllMetrics}},
+				{ID: eyesSectionWorker + "w-gone", Name: "Worker w-gone", Items: []eyes.DashboardSectionItem{{ID: stale}}},
+				{ID: eyes.BlockAllMetrics, Name: "All Metrics", Items: []eyes.DashboardSectionItem{{ID: eyes.BlockAllMetrics}}},
 			},
 		}
 		merged, dirty := eyesMergeLayout(cur, wantPanels, wantSections())
@@ -637,10 +637,10 @@ func TestEyesMergeLayoutMergeRules(t *testing.T) {
 			Version: 1,
 			Panels:  append(append([]eyes.DashboardPanel{}, wantPanels...), eyes.DashboardPanel{ID: run, Metric: run}),
 			Sections: []eyes.DashboardSection{
-				{ID: eyesSectionGlobal, Name: "Global", Items: []string{eyesTokensIn}},
-				{ID: eyesSectionWorker + "w-a", Name: "Worker w-a", Items: []string{workerMetricName(eyesKRequests, "w-a")}},
-				{ID: eyesSectionWorker + "w-a" + "-runs", Name: "Runs", Parent: eyesSectionWorker + "w-a", Items: []string{run}},
-				{ID: eyes.BlockAllMetrics, Name: "All Metrics", Items: []string{eyes.BlockAllMetrics}},
+				{ID: eyesSectionGlobal, Name: "Global", Items: []eyes.DashboardSectionItem{{ID: eyesTokensIn}}},
+				{ID: eyesSectionWorker + "w-a", Name: "Worker w-a", Items: []eyes.DashboardSectionItem{{ID: workerMetricName(eyesKRequests, "w-a")}}},
+				{ID: eyesSectionWorker + "w-a" + "-runs", Name: "Runs", Parent: eyesSectionWorker + "w-a", Items: []eyes.DashboardSectionItem{{ID: run}}},
+				{ID: eyes.BlockAllMetrics, Name: "All Metrics", Items: []eyes.DashboardSectionItem{{ID: eyes.BlockAllMetrics}}},
 			},
 		}
 		merged, dirty := eyesMergeLayout(cur, wantPanels, wantSections())
@@ -651,7 +651,7 @@ func TestEyesMergeLayoutMergeRules(t *testing.T) {
 		if !ok {
 			t.Fatal("the Runs band vanished")
 		}
-		if !slices.Equal(runs.Items, []string{run}) {
+		if !slices.Equal(runs.Items, []eyes.DashboardSectionItem{{ID: run}}) {
 			t.Errorf("the Runs band items = %v, want the operator's run pin kept", runs.Items)
 		}
 		if _, ok := panelByID(merged.Panels, run); !ok {
@@ -666,8 +666,8 @@ func TestEyesMergeLayoutMergeRules(t *testing.T) {
 			Panels: append(append([]eyes.DashboardPanel{}, wantPanels...),
 				eyes.DashboardPanel{ID: "op-panel", Metric: "op_metric"}),
 			Sections: []eyes.DashboardSection{
-				{ID: "my-charts", Name: "My Charts", Items: []string{"op-panel", eyesTokensIn}},
-				{ID: eyes.BlockAllMetrics, Name: "All Metrics", Items: []string{eyes.BlockAllMetrics}},
+				{ID: "my-charts", Name: "My Charts", Items: []eyes.DashboardSectionItem{{ID: "op-panel"}, {ID: eyesTokensIn}}},
+				{ID: eyes.BlockAllMetrics, Name: "All Metrics", Items: []eyes.DashboardSectionItem{{ID: eyes.BlockAllMetrics}}},
 			},
 		}
 		merged, dirty := eyesMergeLayout(cur, wantPanels, wantSections())
@@ -678,14 +678,14 @@ func TestEyesMergeLayoutMergeRules(t *testing.T) {
 		if !ok {
 			t.Fatal("the operator's band was dropped")
 		}
-		if !slices.Equal(mine.Items, []string{"op-panel"}) {
+		if !slices.Equal(mine.Items, []eyes.DashboardSectionItem{{ID: "op-panel"}}) {
 			t.Errorf("the operator's own pins = %v, want [op-panel] untouched", mine.Items)
 		}
 		// Exactly one reference remains — its canonical daemon band. Two
 		// would fail the PUT validator.
 		n := 0
 		for _, sec := range merged.Sections {
-			if slices.Contains(sec.Items, eyesTokensIn) {
+			if slices.ContainsFunc(sec.Items, func(it eyes.DashboardSectionItem) bool { return it.ID == eyesTokensIn }) {
 				n++
 			}
 		}
@@ -701,7 +701,7 @@ func TestEyesMergeLayoutMergeRules(t *testing.T) {
 			Sections: []eyes.DashboardSection{
 				{ID: eyesSectionWorker + "w-gone", Name: "Worker w-gone"},
 				{ID: "my-band", Name: "Mine", Parent: eyesSectionWorker + "w-gone"},
-				{ID: eyes.BlockAllMetrics, Name: "All Metrics", Items: []string{eyes.BlockAllMetrics}},
+				{ID: eyes.BlockAllMetrics, Name: "All Metrics", Items: []eyes.DashboardSectionItem{{ID: eyes.BlockAllMetrics}}},
 			},
 		}
 		merged, dirty := eyesMergeLayout(cur, wantPanels, wantSections())
@@ -779,16 +779,16 @@ func TestEyesSyncLayoutSeesTheConfigVocabularies(t *testing.T) {
 		if !ok {
 			t.Fatal("the Global band is missing")
 		}
-		if want := []string{eyesTokensIn, eyesTokensOut, eyesCacheRead, eyesCacheWrite, eyesRequests, eyesDuration}; !slices.Equal(global.Items, want) {
+		if want := []eyes.DashboardSectionItem{{ID: eyesTokensIn}, {ID: eyesTokensOut}, {ID: eyesCacheRead}, {ID: eyesCacheWrite}, {ID: eyesRequests}, {ID: eyesDuration}}; !slices.Equal(global.Items, want) {
 			t.Errorf("Global items = %v, want %v", global.Items, want)
 		}
 		worker, ok := sectionByID(doc.Sections, eyesSectionWorker+"w-a")
 		if !ok {
 			t.Fatal("the worker band is missing")
 		}
-		wantWorker := make([]string, 0, len(eyesSlices))
+		wantWorker := make([]eyes.DashboardSectionItem, 0, len(eyesSlices))
 		for _, sl := range eyesSlices {
-			wantWorker = append(wantWorker, workerMetricName(sl.kind, "w-a"))
+			wantWorker = append(wantWorker, eyes.DashboardSectionItem{ID: workerMetricName(sl.kind, "w-a")})
 		}
 		if !slices.Equal(worker.Items, wantWorker) {
 			t.Errorf("worker band items = %v, want %v", worker.Items, wantWorker)
@@ -804,9 +804,9 @@ func TestEyesSyncLayoutSeesTheConfigVocabularies(t *testing.T) {
 		if !ok {
 			t.Fatal("the alias band is missing")
 		}
-		wantAlias := make([]string, 0, len(eyesSlices)-1)
+		wantAlias := make([]eyes.DashboardSectionItem, 0, len(eyesSlices)-1)
 		for _, sl := range eyesSlices[:len(eyesSlices)-1] {
-			wantAlias = append(wantAlias, aliasMetricName(sl.kind, "k1"))
+			wantAlias = append(wantAlias, eyes.DashboardSectionItem{ID: aliasMetricName(sl.kind, "k1")})
 		}
 		if !slices.Equal(aliases.Items, wantAlias) {
 			t.Errorf("alias band items = %v, want %v", aliases.Items, wantAlias)
@@ -815,7 +815,7 @@ func TestEyesSyncLayoutSeesTheConfigVocabularies(t *testing.T) {
 		if !ok {
 			t.Fatal("the prices band is missing")
 		}
-		if want := []string{modelCostMetricName("mA"), modelCostMetricName("zB")}; !slices.Equal(prices.Items, want) {
+		if want := []eyes.DashboardSectionItem{{ID: modelCostMetricName("mA")}, {ID: modelCostMetricName("zB")}}; !slices.Equal(prices.Items, want) {
 			t.Errorf("prices band items = %v, want the models sorted %v", prices.Items, want)
 		}
 		// The file-backed layout store is retired: the document lives in
@@ -978,7 +978,7 @@ func TestSaveModelsResyncsTheEyesLayout(t *testing.T) {
 	if !ok {
 		t.Fatal("the save left no Model prices band — the sync did not re-run")
 	}
-	if !slices.Contains(prices.Items, modelCostMetricName("mA")) {
+	if !slices.ContainsFunc(prices.Items, func(it eyes.DashboardSectionItem) bool { return it.ID == modelCostMetricName("mA") }) {
 		t.Errorf("the prices band items = %v, want the newly priced model's cost panel", prices.Items)
 	}
 

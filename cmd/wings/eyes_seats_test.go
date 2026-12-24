@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	eyes "github.com/daedalus-garage/eyes"
 	"github.com/daedalus-garage/wings/internal/config"
 	"github.com/daedalus-garage/wings/internal/metricsrelay"
 )
@@ -134,9 +135,9 @@ func TestEyesSyncLayoutPlacesTheManagedBands(t *testing.T) {
 	if !ok {
 		t.Fatal("the config alias band is missing")
 	}
-	wantAlias := make([]string, 0, len(eyesSlices)-1)
+	wantAlias := make([]eyes.DashboardSectionItem, 0, len(eyesSlices)-1)
 	for _, sl := range eyesSlices[:len(eyesSlices)-1] {
-		wantAlias = append(wantAlias, aliasMetricName(sl.kind, "k1"))
+		wantAlias = append(wantAlias, eyes.DashboardSectionItem{ID: aliasMetricName(sl.kind, "k1")})
 	}
 	if !slices.Equal(aliases.Items, wantAlias) {
 		t.Errorf("alias band items = %v, want %v", aliases.Items, wantAlias)
@@ -148,9 +149,9 @@ func TestEyesSyncLayoutPlacesTheManagedBands(t *testing.T) {
 	if !ok {
 		t.Fatal("the managed keys band is missing")
 	}
-	wantManaged := make([]string, 0, len(eyesSlices)-1)
+	wantManaged := make([]eyes.DashboardSectionItem, 0, len(eyesSlices)-1)
 	for _, sl := range eyesSlices[:len(eyesSlices)-1] {
-		wantManaged = append(wantManaged, aliasMetricName(sl.kind, "k2"))
+		wantManaged = append(wantManaged, eyes.DashboardSectionItem{ID: aliasMetricName(sl.kind, "k2")})
 	}
 	if !slices.Equal(managed.Items, wantManaged) {
 		t.Errorf("managed keys band items = %v, want only k2's slices %v (k1 placed in the alias band)", managed.Items, wantManaged)
@@ -162,12 +163,12 @@ func TestEyesSyncLayoutPlacesTheManagedBands(t *testing.T) {
 	if !ok {
 		t.Fatal("the seats band is missing")
 	}
-	wantSeats := make([]string, 0, 2*(len(eyesSlices)-1))
+	wantSeats := make([]eyes.DashboardSectionItem, 0, 2*(len(eyesSlices)-1))
 	for _, sl := range eyesSlices[:len(eyesSlices)-1] {
-		wantSeats = append(wantSeats, seatMetricName(sl.kind, "ci"))
+		wantSeats = append(wantSeats, eyes.DashboardSectionItem{ID: seatMetricName(sl.kind, "ci")})
 	}
 	for _, sl := range eyesSlices[:len(eyesSlices)-1] {
-		wantSeats = append(wantSeats, seatModelMetricName(sl.kind, "ci", "m-b"))
+		wantSeats = append(wantSeats, eyes.DashboardSectionItem{ID: seatModelMetricName(sl.kind, "ci", "m-b")})
 	}
 	if !slices.Equal(seats.Items, wantSeats) {
 		t.Errorf("seats band items = %v, want the seat's slices then the traffic's pair %v", seats.Items, wantSeats)

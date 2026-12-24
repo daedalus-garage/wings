@@ -360,13 +360,13 @@ func eyesConfigDoc(reg *eyes.Registry, method string, body []byte) (*eyes.Dashbo
 // Ids and names mirror the module's defaultDashboardSections.
 func eyesBaseBands() []eyes.DashboardSection {
 	return []eyes.DashboardSection{
-		{ID: eyes.BlockRuntimeHealth, Name: "Runtime Health", Items: []string{eyes.BlockRuntimeHealth}},
-		{ID: eyes.BlockHistogram, Name: "Histogram Time-Series", Items: []string{eyes.BlockHistogram}},
-		{ID: eyes.BlockHooks, Name: "Hooks", Items: []string{eyes.BlockHooks}},
+		{ID: eyes.BlockRuntimeHealth, Name: "Runtime Health", Items: []eyes.DashboardSectionItem{{ID: eyes.BlockRuntimeHealth}}},
+		{ID: eyes.BlockHistogram, Name: "Histogram Time-Series", Items: []eyes.DashboardSectionItem{{ID: eyes.BlockHistogram}}},
+		{ID: eyes.BlockHooks, Name: "Hooks", Items: []eyes.DashboardSectionItem{{ID: eyes.BlockHooks}}},
 		{ID: "my-charts", Name: "My Charts"},
-		{ID: eyes.BlockAllMetrics, Name: "All Metrics", Items: []string{eyes.BlockAllMetrics}},
-		{ID: eyes.BlockEndpoints, Name: "Endpoint Latency", Items: []string{eyes.BlockEndpoints}},
-		{ID: eyes.BlockInternals, Name: "Internals", Items: []string{eyes.BlockInternals}},
+		{ID: eyes.BlockAllMetrics, Name: "All Metrics", Items: []eyes.DashboardSectionItem{{ID: eyes.BlockAllMetrics}}},
+		{ID: eyes.BlockEndpoints, Name: "Endpoint Latency", Items: []eyes.DashboardSectionItem{{ID: eyes.BlockEndpoints}}},
+		{ID: eyes.BlockInternals, Name: "Internals", Items: []eyes.DashboardSectionItem{{ID: eyes.BlockInternals}}},
 	}
 }
 
@@ -425,7 +425,7 @@ func eyesMergeLayout(cur *eyes.DashboardConfig, wantPanels []eyes.DashboardPanel
 		}
 		baseBandIDs[b.ID] = true
 		for _, item := range b.Items {
-			baseBlocks[item] = true
+			baseBlocks[item.ID] = true
 		}
 	}
 	for i := range wantSections {
@@ -439,9 +439,9 @@ func eyesMergeLayout(cur *eyes.DashboardConfig, wantPanels []eyes.DashboardPanel
 		// come back under their canonical bands — the duplicate reference
 		// would fail the PUT validator (in two places).
 		if ok && want.Parent != "" && len(got.Items) > 0 {
-			items := make([]string, 0, len(got.Items))
+			items := make([]eyes.DashboardSectionItem, 0, len(got.Items))
 			for _, item := range got.Items {
-				if eyesOwnedPanel(item) || baseBlocks[item] {
+				if eyesOwnedPanel(item.ID) || baseBlocks[item.ID] {
 					dirty = true
 					continue
 				}
@@ -474,18 +474,18 @@ func eyesMergeLayout(cur *eyes.DashboardConfig, wantPanels []eyes.DashboardPanel
 		// Daemon panels come home from any band; a block comes home from
 		// every band but the base band named for it — its self-reference
 		// is the one legitimate placement.
-		items := make([]string, 0, len(sec.Items))
+		items := make([]eyes.DashboardSectionItem, 0, len(sec.Items))
 		for _, item := range sec.Items {
-			if eyesOwnedPanel(item) || (baseBlocks[item] && item != sec.ID) {
+			if eyesOwnedPanel(item.ID) || (baseBlocks[item.ID] && item.ID != sec.ID) {
 				// the duplicate would fail the PUT validator (in two places)
 				dirty = true
 				continue
 			}
 			items = append(items, item)
 		}
-		if baseBandIDs[sec.ID] && !slices.Contains(items, sec.ID) {
+		if baseBandIDs[sec.ID] && !slices.ContainsFunc(items, func(it eyes.DashboardSectionItem) bool { return it.ID == sec.ID }) {
 			// the operator moved the band's own block away — seat it back
-			items = append(items, sec.ID)
+			items = append(items, eyes.DashboardSectionItem{ID: sec.ID})
 			dirty = true
 		}
 		if len(items) != len(sec.Items) {
@@ -546,17 +546,19 @@ func (s *uiServer) eyesSyncLayout() {
 		reg.Register(name, eyes.CounterType, desc, nil, nil, 0, 0)
 	}
 	panels := make([]eyes.DashboardPanel, 0, 16)
-	globalItems := []string{eyesTokensIn, eyesTokensOut, eyesCacheRead, eyesCacheWrite, eyesRequests, eyesDuration}
+	globalItems := []eyes.DashboardSectionItem{
+		{ID: eyesTokensIn}, {ID: eyesTokensOut}, {ID: eyesCacheRead}, {ID: eyesCacheWrite}, {ID: eyesRequests}, {ID: eyesDuration},
+	}
 	for _, name := range globalItems {
-		panels = append(panels, eyes.DashboardPanel{ID: name, Metric: name})
+		panels = append(panels, eyes.DashboardPanel{ID: name.ID, Metric: name.ID})
 	}
 	sections := []eyes.DashboardSection{{ID: eyesSectionGlobal, Name: "Global", Items: globalItems}}
 	if worker := s.cfg.WorkerName(); worker != "" {
-		items := make([]string, 0, len(eyesSlices))
+		items := make([]eyes.DashboardSectionItem, 0, len(eyesSlices))
 		for _, sl := range eyesSlices {
 			name := workerMetricName(sl.kind, worker)
 			register(name, sl.label+" — worker "+worker, eyesBounds(sl.kind))
-			items = append(items, name)
+			items = append(items, eyes.DashboardSectionItem{ID: name})
 			panels = append(panels, eyes.DashboardPanel{ID: name, Metric: name})
 		}
 		sections = append(sections,
@@ -569,11 +571,11 @@ func (s *uiServer) eyesSyncLayout() {
 	}
 	if s.cfg.Provider != nil && s.cfg.Provider.KeyAlias != "" {
 		alias := s.cfg.Provider.KeyAlias
-		items := make([]string, 0, len(eyesSlices)-1)
+		items := make([]eyes.DashboardSectionItem, 0, len(eyesSlices)-1)
 		for _, sl := range eyesSlices[:len(eyesSlices)-1] {
 			name := aliasMetricName(sl.kind, alias)
 			register(name, sl.label+" — key alias "+alias, nil)
-			items = append(items, name)
+			items = append(items, eyes.DashboardSectionItem{ID: name})
 			panels = append(panels, eyes.DashboardPanel{ID: name, Metric: name})
 		}
 		sections = append(sections, eyes.DashboardSection{ID: eyesSectionAliases, Name: "Key aliases", Items: items})
@@ -588,11 +590,11 @@ func (s *uiServer) eyesSyncLayout() {
 	}
 	sort.Strings(models)
 	if len(models) > 0 {
-		items := make([]string, 0, len(models))
+		items := make([]eyes.DashboardSectionItem, 0, len(models))
 		for _, m := range models {
 			name := modelCostMetricName(m)
 			register(name, "cost (USD, stamped per request) — model "+m, nil)
-			items = append(items, name)
+			items = append(items, eyes.DashboardSectionItem{ID: name})
 			panels = append(panels, eyes.DashboardPanel{ID: name, Metric: name})
 		}
 		sections = append(sections, eyes.DashboardSection{ID: eyesSectionPrices, Name: "Model prices", Items: items})
@@ -615,14 +617,14 @@ func (s *uiServer) eyesSyncLayout() {
 		if keys, err := s.mstore.Keys(); err != nil {
 			fmt.Printf("metrics: read managed keys for the layout: %v\n", err)
 		} else if len(keys) > 0 {
-			items := make([]string, 0, len(keys)*(len(eyesSlices)-1))
+			items := make([]eyes.DashboardSectionItem, 0, len(keys)*(len(eyesSlices)-1))
 			for _, k := range keys {
 				for _, sl := range eyesSlices[:len(eyesSlices)-1] {
 					name := aliasMetricName(sl.kind, k.Alias)
 					register(name, sl.label+" — key alias "+k.Alias, nil)
 					if !placed[name] {
 						placed[name] = true
-						items = append(items, name)
+						items = append(items, eyes.DashboardSectionItem{ID: name})
 						panels = append(panels, eyes.DashboardPanel{ID: name, Metric: name})
 					}
 				}
@@ -634,14 +636,14 @@ func (s *uiServer) eyesSyncLayout() {
 		if seats, err := s.mstore.Seats(); err != nil {
 			fmt.Printf("metrics: read seats for the layout: %v\n", err)
 		} else if len(seats) > 0 {
-			items := make([]string, 0, len(seats)*len(eyesSlices))
+			items := make([]eyes.DashboardSectionItem, 0, len(seats)*len(eyesSlices))
 			for _, st := range seats {
 				for _, sl := range eyesSlices[:len(eyesSlices)-1] {
 					name := seatMetricName(sl.kind, st.Name)
 					register(name, sl.label+" — seat "+st.Name, nil)
 					if !placed[name] {
 						placed[name] = true
-						items = append(items, name)
+						items = append(items, eyes.DashboardSectionItem{ID: name})
 						panels = append(panels, eyes.DashboardPanel{ID: name, Metric: name})
 					}
 				}
@@ -674,7 +676,7 @@ func (s *uiServer) eyesSyncLayout() {
 					register(name, sl.label+" — seat "+seat+", model "+model, nil)
 					if !placed[name] {
 						placed[name] = true
-						items = append(items, name)
+						items = append(items, eyes.DashboardSectionItem{ID: name})
 						panels = append(panels, eyes.DashboardPanel{ID: name, Metric: name})
 					}
 				}
