@@ -10,7 +10,7 @@ build:
 test: test-coverage 
 
 # -race -count=1: identical semantics to master CI (`.github/workflows/
-# ci.yml` runs `go test -race -coverprofile=coverage.out ./...`). The
+# ci.yml` runs this same `make test`). The
 # wings suite gate resolves through `make test` (detectedTestCommand),
 # so the gate's evidence is race-true and uncached — gate-green means
 # CI-green; a cached (count-default) pass is vacuous evidence and has

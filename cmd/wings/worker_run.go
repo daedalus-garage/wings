@@ -808,6 +808,7 @@ func runWorker(cfg config.Config, workerType string) error {
 		w.RegisterActivity(activities.ResolveTestCommandActivity)
 		w.RegisterActivity(activities.RunSelfTestActivity)
 		w.RegisterActivity(activities.FinalizeWorktreeActivity)
+		w.RegisterActivity(activities.BranchTipActivity)
 		w.RegisterActivity(activities.CleanupWorktreeActivity)
 		w.RegisterActivity(activities.VerifyWriteScopeActivity)
 		w.RegisterActivity(activities.ReproFirstGateActivity)
@@ -816,8 +817,11 @@ func runWorker(cfg config.Config, workerType string) error {
 		// The dependency probe is a closure over this daemon's client (c is
 		// dialed above, before registration) — no second dial, no env
 		// channel. Its name is pinned as a string on both ends. The
+		// configured branch prefix rides the closure too: the probe
+		// re-resolves a dependency's dead in-flight base through the
+		// preserved-prefix rename, which used exactly this prefix. The
 		// dependent-release poke shares the closure shape and the client.
-		w.RegisterActivityWithOptions(activities.NewCheckDependencyActivity(c),
+		w.RegisterActivityWithOptions(activities.NewCheckDependencyActivity(c, cfg.BranchPrefix),
 			activity.RegisterOptions{Name: activities.CheckDependencyActivityName})
 		w.RegisterActivityWithOptions(activities.NewNotifyDependentsActivity(c),
 			activity.RegisterOptions{Name: activities.NotifyDependentsActivityName})

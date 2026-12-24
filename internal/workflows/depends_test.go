@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -26,10 +29,15 @@ type depProbeStep struct {
 // depProbeRecorder captures every CheckDependencyActivity call — the
 // workflow gate's one poll per round — and plays its script in order, the
 // last entry repeating once exhausted (a wait-then-approve script needs
-// only its terminal outcome written once).
+// only its terminal outcome written once). The captured inputs keep the
+// probe's input shape pinned: the gate's dispatch must carry the
+// dependency id and — on post-gate executions — the run's repo path, the
+// field that lets the real probe verify the dependency's base ref before
+// any worktree is built on it.
 type depProbeRecorder struct {
 	env    *testsuite.TestWorkflowEnvironment
 	ids    []string
+	inputs []activities.DependencyProbeInput
 	script []depProbeStep
 }
 
@@ -45,12 +53,13 @@ func (r *depProbeRecorder) record() {
 	r.env.OnActivity(activities.CheckDependencyActivityName, mock.Anything, mock.Anything).Maybe().
 		Run(func(args mock.Arguments) {
 			for _, a := range args {
-				if id, ok := a.(string); ok {
-					r.ids = append(r.ids, id)
+				if in, ok := a.(activities.DependencyProbeInput); ok {
+					r.ids = append(r.ids, in.WorkflowID)
+					r.inputs = append(r.inputs, in)
 				}
 			}
 		}).
-		Return(func(ctx context.Context, id string) (activities.DependencyProbe, error) {
+		Return(func(ctx context.Context, in activities.DependencyProbeInput) (activities.DependencyProbe, error) {
 			if len(r.script) == 0 {
 				return activities.DependencyProbe{}, errors.New("no scripted probes")
 			}
@@ -899,4 +908,117 @@ func TestCompleteGreenPokesDependents(t *testing.T) {
 		}
 		env.AssertExpectations(t)
 	})
+}
+
+// dependencyBaseFixtureRepo builds a real repository carrying the renamed
+// base the probe hands a chained run — the surviving ref the incident's
+// preserve step left behind (aborted/issue-surface-preflight) — so the
+// workflow-level pins can require the injected BaseBranch to resolve in
+// the run's own repo.
+func dependencyBaseFixtureRepo(t *testing.T) string {
+	t.Helper()
+	repo := t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	git("init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "-A")
+	git("-c", "user.name=wings", "-c", "user.email=wings@local", "commit", "-q", "-m", "base")
+	git("branch", "aborted/issue-surface-preflight")
+	return repo
+}
+
+// TestDependentRunStartsFromResolvedDependencyBase pins the incident's
+// fix at the workflow seam: the gate's probe dispatch carries the
+// dependency id together with this run's repo path — the field that lets
+// the real probe verify the dependency's published base against the repo
+// and re-resolve wings' renames (pinned activities-side) — and the base
+// the probe returns lands as the worktree's BaseBranch, a ref that
+// resolves in the run's own repository. The dead dash-shutdown shape — a
+// dead feat/ result reaching worktree creation as a raw git exit 128 —
+// must be unreachable from here.
+func TestDependentRunStartsFromResolvedDependencyBase(t *testing.T) {
+	repo := dependencyBaseFixtureRepo(t)
+	env := newTestEnv(t)
+	// The scripted result is the re-resolved base — what the real probe
+	// returns once it has verified it resolves in repo.
+	probe := &depProbeRecorder{env: env, script: []depProbeStep{
+		{probe: activities.DependencyProbe{Terminal: true, Completed: true, Result: "aborted/issue-surface-preflight", Status: "completed"}},
+	}}
+	probe.record()
+	created, _ := stubDependentHappyPath(t, env)
+
+	in := baseInput()
+	in.RepoPath = repo
+	in.DependsOn = "tf-issue-surface-preflight"
+	env.ExecuteWorkflow(FeatureDevWorkflow, in)
+
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	if len(probe.inputs) != 1 {
+		t.Fatalf("probe calls = %d, want exactly one", len(probe.inputs))
+	}
+	if want := (activities.DependencyProbeInput{WorkflowID: "tf-issue-surface-preflight", RepoPath: repo}); probe.inputs[0] != want {
+		t.Errorf("probe input = %+v, want %v — the repo path rides the probe so the base is verified before any worktree is created", probe.inputs[0], want)
+	}
+	if created.BaseBranch != "aborted/issue-surface-preflight" {
+		t.Errorf("worktree BaseBranch = %q, want the base the probe resolved", created.BaseBranch)
+	}
+	// The base resolves in the run's own repository — the invariant a
+	// dead published ref used to break at worktree creation.
+	if out, err := exec.Command("git", "-C", repo, "rev-parse", "--verify", "--quiet",
+		"refs/heads/"+created.BaseBranch).CombinedOutput(); err != nil {
+		t.Fatalf("BaseBranch %q does not resolve in %s: %v: %s", created.BaseBranch, repo, err, out)
+	}
+	env.AssertExpectations(t)
+}
+
+// TestDependentRunLegacyProbeInputReplay pins the probe input's replay
+// contract (decision 4 of the dead-base fix): with the probe's repo-path
+// marker absent from the recorded history — GetVersion hands back the
+// default — the gate dispatches the bare workflow id with no repo path,
+// today's shape byte-identically, and the recorded result is injected as
+// BaseBranch verbatim, dead ref included. An in-flight run replaying on an
+// upgraded worker must neither wedge on the new input shape nor change
+// what its recorded history did.
+func TestDependentRunLegacyProbeInputReplay(t *testing.T) {
+	env := newTestEnv(t)
+	dead := "feat/issue-surface-preflight-20261223-1300"
+	probe := &depProbeRecorder{env: env, script: []depProbeStep{
+		{probe: activities.DependencyProbe{Terminal: true, Completed: true, Result: dead, Status: "completed"}},
+	}}
+	probe.record()
+	created, _ := stubDependentHappyPath(t, env)
+
+	// Ordering as in TestDependentRunLegacyReplayGate: the version mock —
+	// the recorded history carrying no probe repo-path marker, GetVersion
+	// hands back the default — lands after registration and before
+	// execution.
+	env.OnGetVersion(dependencyProbeRepoPathChangeID, workflow.DefaultVersion, 1).Return(workflow.DefaultVersion)
+
+	in := baseInput()
+	in.DependsOn = "tf-issue-surface-preflight"
+	env.ExecuteWorkflow(FeatureDevWorkflow, in)
+
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	if len(probe.inputs) != 1 {
+		t.Fatalf("probe calls = %d, want exactly one", len(probe.inputs))
+	}
+	if want := (activities.DependencyProbeInput{WorkflowID: "tf-issue-surface-preflight"}); probe.inputs[0] != want {
+		t.Errorf("probe input = %+v, want %v — a pre-gate replay issues the bare workflow id, no repo path", probe.inputs[0], want)
+	}
+	if created.BaseBranch != dead {
+		t.Errorf("worktree BaseBranch = %q, want the recorded result verbatim — today's behavior, byte-identically", created.BaseBranch)
+	}
+	env.AssertExpectations(t)
 }

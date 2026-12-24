@@ -2,7 +2,7 @@
 // shared metrics database — the ring's replacement (Q7, shared-metrics-db
 // design). One row per recorded provider request, the json-tagged Entry
 // fields as columns, At indexed for the age prune and the ascending
-// walks. The golens-metrics embed opens its own connections to the same
+// walks. The eyes embed opens its own connections to the same
 // file (its tables are black-box); this package owns only its namespaced
 // tables and touches nothing else in the database. The managed key pool's
 // persistent state lives beside the ledger in the same file — managed_keys
@@ -26,7 +26,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	// The pure-Go sqlite driver the golens-metrics embed already requires —
+	// The pure-Go sqlite driver the eyes embed already requires —
 	// no new dependency, one driver serving both owners' connections.
 	_ "modernc.org/sqlite"
 )

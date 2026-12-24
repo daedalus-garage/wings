@@ -125,6 +125,9 @@ func rotateKeysArgvConfig(t *testing.T) (config.Config, string) {
 // of TestMain (the child is this test binary; its stdout is the log).
 func TestMetricsStartReexecRotateKeys(t *testing.T) {
 	useDaemonDir(t)
+	// The child re-execs with the real `dash foreground --rotate-keys`
+	// argv before it dumps and exits — sweep-shape for its whole (brief) life.
+	holdSweepProcLock(t)
 	t.Setenv(reexecDumpArgsEnv, "1")
 	cfg, cfgPath := rotateKeysArgvConfig(t)
 	out := captureStdout(t, func() {

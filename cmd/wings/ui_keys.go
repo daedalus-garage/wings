@@ -1200,7 +1200,7 @@ func (s *uiServer) saveKey(w http.ResponseWriter, req *http.Request) {
 			log.Printf("dash: initial quota check %s: %v", k.Alias, err)
 		}
 	}
-	s.golensSyncLayout()
+	s.eyesSyncLayout()
 	// BP-D: PutKey stores the url normalized (trailing slash, the wire's
 	// endpoint tail trimmed) — a stored value that differs from the typed
 	// one never passes silently.
@@ -1580,7 +1580,7 @@ func (s *uiServer) deleteKey(w http.ResponseWriter, req *http.Request) {
 		flash("delete key: " + err.Error())
 		return
 	}
-	s.golensSyncLayout()
+	s.eyesSyncLayout()
 	msg := "deleted " + alias + " — key_assignments cascaded; in-flight rounds die loud pool-config at their next request."
 	if len(workers) > 0 {
 		msg += " Formerly assigned: " + strings.Join(workers, ", ") + "."
@@ -1959,7 +1959,7 @@ func (s *uiServer) saveSeat(w http.ResponseWriter, req *http.Request) {
 		fail(form)
 		return
 	}
-	s.golensSyncLayout()
+	s.eyesSyncLayout()
 	s.seeOtherKeys(w, req, "/keys?seatSaved="+url.QueryEscape(st.Name))
 }
 
@@ -2000,7 +2000,7 @@ func (s *uiServer) deleteSeat(w http.ResponseWriter, req *http.Request) {
 		flash("delete seat: " + err.Error())
 		return
 	}
-	s.golensSyncLayout()
+	s.eyesSyncLayout()
 	flash("deleted seat " + name + " — its endpoint answers not-found from the next request")
 }
 

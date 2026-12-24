@@ -112,8 +112,8 @@ func TestApprovingReviewConvergesToFinalize(t *testing.T) {
 	if len(suiteRec.runs) != 3 {
 		t.Fatalf("suite ran %d times, want 3 (preflight, green pass, the gate's validation) — more means the approval re-entered the test phase", len(suiteRec.runs))
 	}
-	if len(disc.agents) != 3 {
-		t.Errorf("discovery ran %d times, want 3 (one per suite round)", len(disc.agents))
+	if len(disc.agents) != 1 {
+		t.Errorf("discovery ran %d times, want 1 — the first resolution is the run's command, and every later suite round reuses it without re-dispatching", len(disc.agents))
 	}
 	// Three reviewer dispatches: the slot-busy attempt, its re-queue (the
 	// approval), and the suite review. A re-entry would add the reopened
@@ -191,8 +191,8 @@ func TestApprovalDigestGateStampsOnlyOnEditEvidence(t *testing.T) {
 	if len(suiteRec.runs) != 5 {
 		t.Fatalf("suite ran %d times, want 5 (the reviewer edit stales the gate into exactly one revalidation)", len(suiteRec.runs))
 	}
-	if len(disc.agents) != 5 {
-		t.Errorf("discovery ran %d times, want 5 (one per suite round)", len(disc.agents))
+	if len(disc.agents) != 1 {
+		t.Errorf("discovery ran %d times, want 1 — the first resolution is the run's command, and every later suite round reuses it without re-dispatching", len(disc.agents))
 	}
 	// Four dispatches: the slot-busy attempt, its approving re-queue (the
 	// edit), the reopened gate's approval, and the suite review. A second

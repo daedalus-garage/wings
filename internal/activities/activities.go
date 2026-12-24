@@ -898,7 +898,21 @@ func RunJailedReviewerActivity(ctx context.Context, input ReviewInput) (ReviewRe
 	if input.InputDeniedRetry {
 		prompt += InputDeniedRider
 	}
-	agent, _, agentArgs, err := jailedAgentCLI(input.Agent)
+	// The reviewer agent override lands here, before the argv composition:
+	// every reviewer round's flags, resume form, and claim below must
+	// follow the CLI the round actually runs, and runJailedRoundFolders
+	// retargets the same override (same gate — reviewer roles only, the
+	// tiny.final_review=false bypass) before its own resolve. Resolving
+	// the serving agent here instead would compose the serving CLI's
+	// headless set and resume argv around a binary the round never execs
+	// (claude's --output-format json riding a codex launch, a --resume the
+	// reviewer CLI rejects), and a non-empty caller list would then strip
+	// the reviewer CLI's own fixed headless set as a precomposed round.
+	effAgent := input.Agent
+	if a := reviewerAgent(input.Role); a != "" {
+		effAgent = a
+	}
+	agent, _, agentArgs, err := jailedAgentCLI(effAgent)
 	if err != nil {
 		return ReviewResult{}, err
 	}

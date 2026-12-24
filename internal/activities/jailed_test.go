@@ -2140,6 +2140,271 @@ func TestCodexRoundStagesProvider(t *testing.T) {
 	})
 }
 
+// TestReviewerRoundAgentAndAuthAtRoundBoundary pins the round-boundary
+// composition of the reviewer agent override and the auth postures — the
+// resolutions runJailedRoundFolders applies before any staging reads the
+// env. A configured provider.reviewer.agent retargets the reviewer roles'
+// CLI seat: the jail launches the reviewer CLI with its own per-CLI staging
+// derived from the reviewer chain, while non-reviewer rounds and the gated
+// terminal review keep the serving agent and serving wire. The postures
+// reach the jail door exactly as resolved: unkeyed with no credential
+// channel, cli with no wings-staged wire at all (and no staged overrides —
+// the per-CLI bridge stages nothing from an empty wire), keyed with the
+// reviewer's own credential on both families.
+func TestReviewerRoundAgentAndAuthAtRoundBoundary(t *testing.T) {
+	base := func() []string {
+		return append(reviewerRoundBaseEnv(), "PATH="+os.Getenv("PATH"))
+	}
+	// launchedCLI returns the agent segment the jail argv carries after the
+	// "--" separator — the CLI seat the round resolved.
+	launchedCLI := func(t *testing.T, args []string) string {
+		t.Helper()
+		i := slices.Index(args, "--")
+		if i < 0 || i+1 >= len(args) {
+			t.Fatalf("jail argv %v carries no -- <cli> segment", args)
+		}
+		return args[i+1]
+	}
+
+	t.Run("a reviewer round launches the configured reviewer agent", func(t *testing.T) {
+		scrubBugFilingEnv(t)
+		cxMount := codexTestEnv(t)
+		t.Setenv(config.ProviderReviewerAgentEnv, "codex")
+		t.Setenv(config.ProviderReviewerURLEnv, "https://review.example")
+		t.Setenv(config.ProviderReviewerKeyEnv, "sk-review")
+		t.Setenv(config.ProviderReviewerModelEnv, "qwen3-review")
+		log := newStubLog(t)
+		stubBin(t, "ai-jail", "exit 0")
+
+		if _, err := runJailedRound(context.Background(), base(), RoleDevReview, "claude", t.TempDir(), "review prompt"); err != nil {
+			t.Fatalf("runJailedRound: %v", err)
+		}
+
+		calls := readCalls(t, log)
+		if len(calls) != 1 {
+			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+		}
+		assertArgs(t, calls[0].Args, slices.Concat(
+			[]string{"--worktree",
+				"--no-save-config",
+				"--allow-host",
+				"review.example"},
+			roundEnvRiders(calls[0].Env),
+			[]string{"--mask",
+				".claude/settings.json",
+				"--mask",
+				".claude/settings.local.json",
+				"--mask",
+				homeClaudeMask(t)},
+			cxMount,
+			[]string{"--",
+				"codex",
+				"exec",
+				"--dangerously-bypass-approvals-and-sandbox"},
+			stagedCodexArgs("https://review.example", true, "qwen3-review"),
+		), "ai-jail")
+		for name, want := range map[string]string{
+			"ANTHROPIC_BASE_URL": "https://review.example",
+			"ANTHROPIC_API_KEY":  "sk-review",
+			"ANTHROPIC_MODEL":    "qwen3-review",
+			"OPENAI_BASE_URL":    "https://review.example",
+			"OPENAI_API_KEY":     "sk-review",
+			"OPENAI_MODEL":       "qwen3-review",
+		} {
+			if got := calls[0].Env[name]; got != want {
+				t.Errorf("reviewer round %s = %q, want %q (the reviewer chain)", name, got, want)
+			}
+		}
+	})
+
+	t.Run("a non-reviewer round keeps the serving agent and serving wire", func(t *testing.T) {
+		scrubBugFilingEnv(t)
+		t.Setenv(config.ProviderReviewerAgentEnv, "codex")
+		t.Setenv(config.ProviderReviewerURLEnv, "https://review.example")
+		t.Setenv(config.ProviderReviewerKeyEnv, "sk-review")
+		log := newStubLog(t)
+		stubBin(t, "ai-jail", "exit 0")
+
+		if _, err := runJailedRound(context.Background(), base(), RoleDev, "claude", t.TempDir(), "dev prompt"); err != nil {
+			t.Fatalf("runJailedRound: %v", err)
+		}
+
+		calls := readCalls(t, log)
+		if len(calls) != 1 {
+			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+		}
+		if got := launchedCLI(t, calls[0].Args); got != "claude" {
+			t.Errorf("dev round launched %q, want the serving agent", got)
+		}
+		for name, want := range map[string]string{
+			"ANTHROPIC_BASE_URL": "https://primary.example",
+			"ANTHROPIC_API_KEY":  "sk-primary",
+			"ANTHROPIC_MODEL":    "claude-opus-5",
+		} {
+			if got := calls[0].Env[name]; got != want {
+				t.Errorf("dev round %s = %q, want the serving value", name, got)
+			}
+		}
+	})
+
+	t.Run("the gated terminal review keeps the serving agent", func(t *testing.T) {
+		scrubBugFilingEnv(t)
+		t.Setenv(config.TinyFinalReviewEnv, "false")
+		t.Setenv(config.ProviderReviewerAgentEnv, "codex")
+		t.Setenv(config.ProviderReviewerURLEnv, "https://review.example")
+		t.Setenv(config.ProviderReviewerKeyEnv, "sk-review")
+		log := newStubLog(t)
+		stubBin(t, "ai-jail", "exit 0")
+
+		if _, err := runJailedRound(context.Background(), base(), RoleFinalReview, "claude", t.TempDir(), "final review prompt"); err != nil {
+			t.Fatalf("runJailedRound: %v", err)
+		}
+
+		calls := readCalls(t, log)
+		if len(calls) != 1 {
+			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+		}
+		if got := launchedCLI(t, calls[0].Args); got != "claude" {
+			t.Errorf("gated final review launched %q, want the serving agent (the gate bypasses the reviewer override)", got)
+		}
+		if got := calls[0].Env["ANTHROPIC_BASE_URL"]; got != "https://primary.example" {
+			t.Errorf("gated final review ANTHROPIC_BASE_URL = %q, want the serving value", got)
+		}
+	})
+
+	t.Run("an unkeyed reviewer round reaches the jail with no credential", func(t *testing.T) {
+		scrubBugFilingEnv(t)
+		t.Setenv(config.ProviderReviewerAgentEnv, "claude")
+		t.Setenv(config.ProviderReviewerAuthEnv, config.ReviewerAuthUnkeyed)
+		t.Setenv(config.ProviderReviewerURLEnv, "https://review.example")
+		log := newStubLog(t)
+		stubBin(t, "ai-jail", "exit 0")
+
+		if _, err := runJailedRound(context.Background(), base(), RoleTestReview, "claude", t.TempDir(), "review prompt"); err != nil {
+			t.Fatalf("runJailedRound: %v", err)
+		}
+
+		calls := readCalls(t, log)
+		if len(calls) != 1 {
+			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+		}
+		// The serving provider is keyed (base env); the unkeyed posture
+		// strips both families' credentials at the jail door.
+		for _, name := range []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY"} {
+			if got := calls[0].Env[name]; got != "" {
+				t.Errorf("unkeyed reviewer round %s = %q, want no credential at the jail door", name, got)
+			}
+		}
+		if got := calls[0].Env["ANTHROPIC_BASE_URL"]; got != "https://review.example" {
+			t.Errorf("unkeyed reviewer round ANTHROPIC_BASE_URL = %q, want the reviewer endpoint", got)
+		}
+		if got := calls[0].Env["OPENAI_BASE_URL"]; got != "https://review.example" {
+			t.Errorf("unkeyed reviewer round OPENAI_BASE_URL = %q, want the reviewer endpoint", got)
+		}
+	})
+
+	t.Run("a keyed reviewer round carries the reviewer's own key", func(t *testing.T) {
+		scrubBugFilingEnv(t)
+		// No auth posture set: the keyed-by-fallback chain delivers the
+		// reviewer key to the triage seat (a reviewer role) while the
+		// serving key stays what a dev round would carry.
+		t.Setenv(config.ProviderReviewerURLEnv, "https://review.example")
+		t.Setenv(config.ProviderReviewerKeyEnv, "sk-review")
+		log := newStubLog(t)
+		stubBin(t, "ai-jail", "exit 0")
+
+		if _, err := runJailedRound(context.Background(), base(), RoleTriage, "claude", t.TempDir(), "classify the failures"); err != nil {
+			t.Fatalf("runJailedRound: %v", err)
+		}
+
+		calls := readCalls(t, log)
+		if len(calls) != 1 {
+			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+		}
+		for _, name := range []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY"} {
+			if got := calls[0].Env[name]; got != "sk-review" {
+				t.Errorf("keyed reviewer round %s = %q, want the reviewer key", name, got)
+			}
+		}
+	})
+
+	t.Run("a keyed reviewer round on an unkeyed serving provider carries the reviewer key", func(t *testing.T) {
+		scrubBugFilingEnv(t)
+		t.Setenv(config.ProviderReviewerURLEnv, "https://review.example")
+		t.Setenv(config.ProviderReviewerKeyEnv, "sk-review")
+		// The serving posture is unkeyed — endpoints and models only.
+		ambient := []string{
+			"ANTHROPIC_BASE_URL=https://primary.example",
+			"ANTHROPIC_MODEL=claude-opus-5",
+			"OPENAI_BASE_URL=https://oai.example",
+			"PATH=" + os.Getenv("PATH"),
+		}
+		log := newStubLog(t)
+		stubBin(t, "ai-jail", "exit 0")
+
+		if _, err := runJailedRound(context.Background(), ambient, RoleDevReview, "claude", t.TempDir(), "review prompt"); err != nil {
+			t.Fatalf("runJailedRound: %v", err)
+		}
+
+		calls := readCalls(t, log)
+		if len(calls) != 1 {
+			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+		}
+		for _, name := range []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY"} {
+			if got := calls[0].Env[name]; got != "sk-review" {
+				t.Errorf("reviewer round on an unkeyed serving provider %s = %q, want the reviewer key", name, got)
+			}
+		}
+	})
+
+	t.Run("a cli-authenticated reviewer round reaches the jail with no staged wire", func(t *testing.T) {
+		scrubBugFilingEnv(t)
+		cxMount := codexTestEnv(t)
+		t.Setenv(config.ProviderReviewerAgentEnv, "codex")
+		t.Setenv(config.ProviderReviewerAuthEnv, config.ReviewerAuthCLI)
+		log := newStubLog(t)
+		stubBin(t, "ai-jail", "exit 0")
+
+		if _, err := runJailedRound(context.Background(), base(), RoleDevReview, "claude", t.TempDir(), "review prompt"); err != nil {
+			t.Fatalf("runJailedRound: %v", err)
+		}
+
+		calls := readCalls(t, log)
+		if len(calls) != 1 {
+			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+		}
+		// The serving wire is keyed (base env); the cli posture strips it
+		// whole, so the reviewer codex falls back to its own host config —
+		// the jail grants its public API host and stages no overrides.
+		assertArgs(t, calls[0].Args, slices.Concat(
+			[]string{"--worktree",
+				"--no-save-config",
+				"--allow-host",
+				"api.openai.com"},
+			roundEnvRiders(calls[0].Env),
+			[]string{"--mask",
+				".claude/settings.json",
+				"--mask",
+				".claude/settings.local.json",
+				"--mask",
+				homeClaudeMask(t)},
+			cxMount,
+			[]string{"--",
+				"codex",
+				"exec",
+				"--dangerously-bypass-approvals-and-sandbox"},
+		), "ai-jail")
+		for _, name := range []string{
+			"ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL",
+			"OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_API_KEY", "OPENAI_MODEL",
+		} {
+			if got := calls[0].Env[name]; got != "" {
+				t.Errorf("cli reviewer round %s = %q, want no wings-staged wire var", name, got)
+			}
+		}
+	})
+}
+
 // TestCodexRoundAPIErrorText pins the plain-text face classification: a
 // codex round that exits 0 with a litellm marker in its output is a failed
 // round (ErrAPIExhausted), never a silent success — codex joined aider and

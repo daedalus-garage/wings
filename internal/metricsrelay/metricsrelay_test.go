@@ -235,7 +235,7 @@ func TestLedgerQuery(t *testing.T) {
 }
 
 // TestLedgerAppendObserver pins the append observer — the daemon's
-// golens-metrics feed hangs off it: each Append delivers its entry exactly
+// eyes feed hangs off it: each Append delivers its entry exactly
 // once, to an observer installed mid-stream (earlier appends stay
 // unobserved — the unset observer is the ordinary shape), and the invoke
 // happens outside the ledger lock, so an observer that reads the ledger
@@ -248,7 +248,7 @@ func TestLedgerAppendObserver(t *testing.T) {
 			l := &Ledger{}
 			var seen []Entry
 			// observe reads the ledger back on every delivery — as the
-			// golens feed's neighbors do — which must not deadlock against
+			// eyes feed's neighbors do — which must not deadlock against
 			// the append in flight; only the installed-late observer
 			// records, so the pre-install append stays unobserved.
 			observe := func(record bool) func(Entry) {

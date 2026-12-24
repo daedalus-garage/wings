@@ -8,11 +8,65 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/daedalus-garage/wings/internal/config"
 )
+
+// sweepProcLockPath is the host-wide lock file serializing the /proc-sweep
+// tests across concurrent suite executions. It sits under os.TempDir() —
+// never a per-test dir — so every suite execution on this host resolves the
+// same path (concurrent suites share the operator's TMPDIR by deployment;
+// the acceptance stress pins the shared-TMPDIR shape).
+func sweepProcLockPath() string {
+	return filepath.Join(os.TempDir(), "wings-sweep-tests.lock")
+}
+
+// sweepProcLock holds the suite's one host-wide sweep lock while a test's
+// sweep-shape fixture children are alive. The sweeps identify targets
+// host-wide — the invoking binary's basename plus a consecutive
+// dash/worker foreground argv pair — so two suite executions running at
+// once on one host cross-see each other's fixtures: the foreign sweep
+// absorbs (and zombie-fies) this suite's children, and this suite's
+// bare-sweep assertions absorb the foreign suite's. The observed faces:
+// absorbed 2 (own + foreign), absorbed 0 (own fixture already zombie —
+// a zombie has no mm, so /proc/<pid>/exe ENOENTs and the scan silently
+// skips it), and nothing_running absorbing a foreign pid. One exclusive
+// flock across every spawner and every sweep-presence assertor makes
+// foreign fixtures and own sweeps never coexist. Package-level holder,
+// not per-call: flock denies a second LOCK_EX from the same process on a
+// different fd, so a test spawning several children must not re-acquire.
+// Tests are sequential, so the holder is always released by the previous
+// test's cleanup before the next test starts. The unlock cleanup is
+// registered on first acquisition — before any child-kill cleanup — so
+// LIFO releases it only after every fixture of the test is killed AND
+// reaped: a released child must never carry its argv past the lock window.
+var sweepProcLock *os.File
+
+func holdSweepProcLock(t *testing.T) {
+	t.Helper()
+	if sweepProcLock != nil {
+		return // this test already holds the lock
+	}
+	f, err := os.OpenFile(sweepProcLockPath(), os.O_CREATE|os.O_RDWR, 0o666)
+	if err != nil {
+		t.Fatalf("open sweep-test lock: %v", err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		f.Close()
+		t.Fatalf("lock the sweep-test lock: %v", err)
+	}
+	sweepProcLock = f
+	t.Cleanup(func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+		if sweepProcLock == f {
+			sweepProcLock = nil
+		}
+	})
+}
 
 // spawnSweepChild execs a byte copy of this test binary — in its own
 // subdirectory of dir, under the binary's own basename — with the
@@ -25,6 +79,7 @@ import (
 // other name.
 func spawnSweepChild(t *testing.T, dir, markerName string, args ...string) (cmd *exec.Cmd, copyPath string) {
 	t.Helper()
+	holdSweepProcLock(t)
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatalf("resolve test binary: %v", err)

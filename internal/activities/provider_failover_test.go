@@ -789,10 +789,10 @@ func countEnv(env []string, name string) int {
 // pointed at the config's reviewer endpoint (both wire families, replaced
 // in place) while dev and test rounds — and role-less one-shot rounds —
 // keep the serving provider's environment untouched, and model vars travel
-// through everywhere. RoleFinalReview resolves the same chain — with only
-// reviewer vars set, its final_reviewer fields are unset and every pick
-// falls back to the reviewer section's, so its staging is byte-identical
-// here; the chain's own precedence is TestReviewerEnvFinalReviewFallbackChain's.
+// through everywhere. RoleFinalReview resolves the same chain — there is
+// one level, no per-final-reviewer override, so with only reviewer vars set
+// its staging is byte-identical here; the chain's precedence is
+// TestReviewerEnvProviderReviewerChain's.
 // RoleTriage (the entry classification) stages from the same reviewer
 // chain — the same per-role wiring a reviewer round dials.
 func TestReviewerEnvOverridesReviewerRoundsOnly(t *testing.T) {
@@ -946,11 +946,6 @@ func TestReviewerEnvModelOverride(t *testing.T) {
 	})
 }
 
-// TestReviewerEnvFinalReviewFallbackChain pins the terminal review's
-// per-field precedence: a final_reviewer field set wins over the reviewer
-// section's for that field alone, an unset field falls back to the
-// reviewer section's, and an unset reviewer field leaves the serving
-// value — so a final url composes with a reviewer key, the window
 // TestReviewerEnvProviderReviewerChain pins the provider.reviewer override:
 // reviewer.url/key/model (ProviderReviewerURLEnv / KeyEnv / ModelEnv) rewire
 // both wire families for every review role (dev-review, test-review,
@@ -1046,6 +1041,182 @@ func TestReviewerEnvProviderReviewerChain(t *testing.T) {
 			if got := reviewerEnv(slices.Clone(base), role); !slices.Equal(got, base) {
 				t.Errorf("reviewerEnv(%q) rewired an all-unset chain: %v", role, got)
 			}
+		}
+	})
+}
+
+// TestReviewerEnvAuthPostures pins the configured auth posture's resolution
+// on top of the provider.reviewer chain: "unkeyed" applies the
+// endpoint/model override but strips every credential channel — both
+// families' API keys plus the metrics relay's staging inputs, whose
+// credential substitution would leak the serving key right back — while
+// "cli" strips the whole serving wire so the reviewer CLI falls back to its
+// own host config and login; "keyed" spells the historical
+// keyed-by-fallback chain; and an ambient garbage value is never read as a
+// posture. Both explicit postures obey the tiny.final_review=false gate —
+// the terminal review bypasses the whole reviewer chain, strip included —
+// and neither posture ever touches a non-reviewer round.
+func TestReviewerEnvAuthPostures(t *testing.T) {
+	reviewerRoles := []SessionRole{RoleDevReview, RoleTestReview, RoleFinalReview, RoleTriage}
+	plainRoles := []SessionRole{RoleDev, RoleTest, ""}
+	// The serving provider's env plus every relay staging input: the
+	// unkeyed strip's own work is visible only against a base that carries
+	// them (the relay roots an endpoint override drops, the token var only
+	// the posture strip drops).
+	relayBase := append(reviewerRoundBaseEnv(),
+		config.ToolRelayURLEnv+"=http://127.0.0.1:41238/v1",
+		config.MetricsRelayAnthropicEnv+"=http://127.0.0.1:7778",
+		config.MetricsRelayOpenAIEnv+"=http://127.0.0.1:7778",
+		config.MetricsRelayTokenEnv+"=tok-relay",
+	)
+	credNames := []string{
+		"ANTHROPIC_API_KEY", "OPENAI_API_KEY",
+		config.MetricsRelayAnthropicEnv, config.MetricsRelayOpenAIEnv, config.MetricsRelayTokenEnv,
+	}
+	wireNames := []string{
+		"ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL",
+		"OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_API_KEY", "OPENAI_MODEL",
+		config.ToolRelayURLEnv,
+		config.MetricsRelayAnthropicEnv, config.MetricsRelayOpenAIEnv, config.MetricsRelayTokenEnv,
+	}
+
+	t.Run("unkeyed strips every credential from the reviewer rounds", func(t *testing.T) {
+		t.Setenv(config.ProviderReviewerAuthEnv, config.ReviewerAuthUnkeyed)
+		t.Setenv(config.ProviderReviewerURLEnv, "https://review.example")
+		t.Setenv(config.ProviderReviewerModelEnv, "qwen3-review")
+		for _, role := range reviewerRoles {
+			got := reviewerEnv(slices.Clone(relayBase), role)
+			for _, name := range credNames {
+				if n := countEnv(got, name); n != 0 {
+					t.Errorf("reviewerEnv(%q) kept %s (%d entries); an unkeyed round carries no credential", role, name, n)
+				}
+			}
+			// The endpoint/model override still resolves: the round dials
+			// the keyless reviewer endpoint with the reviewer model.
+			for name, want := range map[string]string{
+				"ANTHROPIC_BASE_URL": "https://review.example",
+				"OPENAI_BASE_URL":    "https://review.example",
+				"OPENAI_API_BASE":    "https://review.example",
+				"ANTHROPIC_MODEL":    "qwen3-review",
+				"OPENAI_MODEL":       "qwen3-review",
+			} {
+				if v := envValue(got, name); v != want {
+					t.Errorf("reviewerEnv(%q) %s = %q, want %q", role, name, v, want)
+				}
+			}
+		}
+		for _, role := range plainRoles {
+			if got := reviewerEnv(slices.Clone(relayBase), role); !slices.Equal(got, relayBase) {
+				t.Errorf("reviewerEnv(%q) stripped a non-reviewer round: %v", role, got)
+			}
+		}
+	})
+
+	t.Run("unkeyed falls back to the serving endpoint", func(t *testing.T) {
+		t.Setenv(config.ProviderReviewerAuthEnv, config.ReviewerAuthUnkeyed)
+		// No reviewer url or model: the serving endpoints stand per field;
+		// only the credential dimension is stripped.
+		for _, role := range reviewerRoles {
+			got := reviewerEnv(slices.Clone(relayBase), role)
+			for _, name := range credNames {
+				if n := countEnv(got, name); n != 0 {
+					t.Errorf("reviewerEnv(%q) kept %s (%d entries); an unkeyed round carries no credential", role, name, n)
+				}
+			}
+			if v := envValue(got, "ANTHROPIC_BASE_URL"); v != "https://primary.example" {
+				t.Errorf("reviewerEnv(%q) ANTHROPIC_BASE_URL = %q, want the serving value", role, v)
+			}
+			if v := envValue(got, "OPENAI_BASE_URL"); v != "https://oai.example" {
+				t.Errorf("reviewerEnv(%q) OPENAI_BASE_URL = %q, want the serving value", role, v)
+			}
+			if v := envValue(got, "ANTHROPIC_MODEL"); v != "claude-opus-5" {
+				t.Errorf("reviewerEnv(%q) ANTHROPIC_MODEL = %q, want the serving value", role, v)
+			}
+		}
+	})
+
+	t.Run("unkeyed yields to the final_review gate", func(t *testing.T) {
+		t.Setenv(config.ProviderReviewerAuthEnv, config.ReviewerAuthUnkeyed)
+		t.Setenv(config.TinyFinalReviewEnv, "false")
+		// The gated terminal review serves straight: no strip, no override.
+		if got := reviewerEnv(slices.Clone(relayBase), RoleFinalReview); !slices.Equal(got, relayBase) {
+			t.Errorf("reviewerEnv(RoleFinalReview) stripped under the final_review gate: %v", got)
+		}
+		// The gate scopes to the terminal review alone.
+		if got := reviewerEnv(slices.Clone(relayBase), RoleDevReview); envValue(got, "ANTHROPIC_API_KEY") != "" {
+			t.Errorf("reviewerEnv(RoleDevReview) kept a credential beside the gated final review: %v", got)
+		}
+	})
+
+	t.Run("cli strips the whole serving wire from the reviewer rounds", func(t *testing.T) {
+		t.Setenv(config.ProviderReviewerAuthEnv, config.ReviewerAuthCLI)
+		for _, role := range reviewerRoles {
+			got := reviewerEnv(slices.Clone(relayBase), role)
+			for _, name := range wireNames {
+				if n := countEnv(got, name); n != 0 {
+					t.Errorf("reviewerEnv(%q) kept %s (%d entries); a cli round dials nothing wings staged", role, name, n)
+				}
+			}
+		}
+		for _, role := range plainRoles {
+			if got := reviewerEnv(slices.Clone(relayBase), role); !slices.Equal(got, relayBase) {
+				t.Errorf("reviewerEnv(%q) stripped a non-reviewer round: %v", role, got)
+			}
+		}
+	})
+
+	t.Run("cli yields to the final_review gate", func(t *testing.T) {
+		t.Setenv(config.ProviderReviewerAuthEnv, config.ReviewerAuthCLI)
+		t.Setenv(config.TinyFinalReviewEnv, "false")
+		if got := reviewerEnv(slices.Clone(relayBase), RoleFinalReview); !slices.Equal(got, relayBase) {
+			t.Errorf("reviewerEnv(RoleFinalReview) stripped under the final_review gate: %v", got)
+		}
+	})
+
+	t.Run("keyed spells the historical chain", func(t *testing.T) {
+		t.Setenv(config.ProviderReviewerAuthEnv, config.ReviewerAuthKeyed)
+		t.Setenv(config.ProviderReviewerURLEnv, "https://review.example")
+		t.Setenv(config.ProviderReviewerKeyEnv, "sk-review")
+		for _, role := range reviewerRoles {
+			got := reviewerEnv(slices.Clone(relayBase), role)
+			for name, want := range map[string]string{
+				"ANTHROPIC_BASE_URL": "https://review.example",
+				"ANTHROPIC_API_KEY":  "sk-review",
+				"OPENAI_BASE_URL":    "https://review.example",
+				"OPENAI_API_KEY":     "sk-review",
+			} {
+				if v := envValue(got, name); v != want {
+					t.Errorf("reviewerEnv(%q) %s = %q, want %q", role, name, v, want)
+				}
+			}
+			// The endpoint override drops the relay roots exactly as the
+			// default posture does — and the token var, which no endpoint
+			// override ever removed, stands: the keyed posture is the
+			// documented chain byte-identically.
+			if n := countEnv(got, config.MetricsRelayTokenEnv); n != 1 {
+				t.Errorf("reviewerEnv(%q) left %d entries for %s, want exactly one", role, n, config.MetricsRelayTokenEnv)
+			}
+		}
+	})
+
+	t.Run("an ambient garbage value is never read as a posture", func(t *testing.T) {
+		t.Setenv(config.ProviderReviewerAuthEnv, "oauth-ambient")
+		t.Setenv(config.ProviderReviewerURLEnv, "https://review.example")
+		// Keyed-by-fallback: the serving key stands (no reviewer key), the
+		// endpoint override applies, the token var survives — the
+		// documented chain, never a silent strip.
+		got := reviewerEnv(slices.Clone(relayBase), RoleTestReview)
+		for name, want := range map[string]string{
+			"ANTHROPIC_BASE_URL": "https://review.example",
+			"ANTHROPIC_API_KEY":  "sk-primary",
+			"OPENAI_API_KEY":     "sk-oai",
+		} {
+			if v := envValue(got, name); v != want {
+				t.Errorf("reviewerEnv(RoleTestReview) %s = %q, want %q", name, v, want)
+			}
+		}
+		if n := countEnv(got, config.MetricsRelayTokenEnv); n != 1 {
+			t.Errorf("garbage auth left %d entries for %s, want exactly one", n, config.MetricsRelayTokenEnv)
 		}
 	})
 }

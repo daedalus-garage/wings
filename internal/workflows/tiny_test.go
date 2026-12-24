@@ -789,7 +789,7 @@ func TestTinyWorkflowNoSuiteParks(t *testing.T) {
 	env.OnActivity(activities.RunJailedAgentActivity, mock.Anything, mock.Anything).
 		Run(func(args mock.Arguments) { agentCalls++ }).
 		Return(activities.AgentRunResult{}, nil).Maybe()
-	env.OnActivity(activities.ResolveTestCommandActivity, mock.Anything, mock.Anything, mock.Anything).
+	env.OnActivity(activities.ResolveTestCommandActivity, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 		Return("", activities.ErrNoSuite)
 	var cleanupCount int
 	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).

@@ -66,7 +66,7 @@ type TestResult struct {
 // suite queue); it remains registered so histories and callers
 // of the combined form keep working.
 func RunNativeTestsActivity(ctx context.Context, worktreePath, agent string) (TestResult, error) {
-	argv, err := nativeTestCommand(ctx, worktreePath, agent)
+	argv, err := nativeTestCommand(ctx, worktreePath, agent, "")
 	if err != nil {
 		return TestResult{}, err
 	}
@@ -444,15 +444,16 @@ func goTotalCoverage(ctx context.Context, profile string) string {
 }
 
 // ResolveTestCommandActivity resolves the worktree's test-suite entrypoint
-// — a `.wings.yaml` declaration first, then static detection, then an
+// — the run's config test_cmd first, winning outright over every discovery
+// surface, then a `.wings.yaml` declaration, then static detection, then an
 // AI discovery round for repos nothing recognizes (see nativeTestCommand) —
 // and returns the command string for RunTestSuiteActivity. It stays on the
 // main task queue because the AI-discovery fallback is a jailed agent round
 // needing the worker's provider environment, unlike the suite execution
 // itself. agent is the run's -cli/--cli override, honored by the discovery
 // round alone; empty falls back to the worker's WINGS_AGENT.
-func ResolveTestCommandActivity(ctx context.Context, worktreePath, agent string) (string, error) {
-	argv, err := nativeTestCommand(ctx, worktreePath, agent)
+func ResolveTestCommandActivity(ctx context.Context, worktreePath, agent, testCmd string) (string, error) {
+	argv, err := nativeTestCommand(ctx, worktreePath, agent, testCmd)
 	if err != nil {
 		// The AI discovery round is a jailed agent round; its taxonomy kind
 		// rides as typed detail data like every jailed round's (see
@@ -472,21 +473,29 @@ func ResolveTestCommandActivity(ctx context.Context, worktreePath, agent string)
 }
 
 // nativeTestCommand resolves how to run the worktree's own test suite:
-//  1. a `tests:` declaration in the repo's .wings.yaml — the repo owner's
-//     explicit word, always winning;
-//  2. static detection: a plain Makefile test: rule, then the language
+//  1. the run's config test_cmd — the operator's explicit word, which
+//     outranks even the repo's declaration: set, it is the command,
+//     wrapped ["sh", "-c", cmd] exactly like the declared path, and the
+//     whole search below is skipped (no .wings.yaml read, no Makefile or
+//     language detection, no runner probe, no AI discovery round);
+//  2. a `tests:` declaration in the repo's .wings.yaml — the repo owner's
+//     explicit word;
+//  3. static detection: a plain Makefile test: rule, then the language
 //     marker files (go.mod, package.json with a test script, pytest
 //     config), then Makefile test-ui/test-api targets — every detected
 //     candidate probed for runner existence before it is trusted
 //     (probeTestCommand), a failed probe degrading to ErrSuiteRunnerMissing
 //     rather than a command-not-found that would reach the gate dressed as
 //     a red baseline;
-//  3. an AI discovery round — a short jailed agent run that answers with
+//  4. an AI discovery round — a short jailed agent run that answers with
 //     the command — for repositories none of the above recognize.
 //
 // agent is the run's -cli/--cli override, honored by the discovery round
 // alone; empty falls back to the worker's WINGS_AGENT.
-func nativeTestCommand(ctx context.Context, worktreePath, agent string) ([]string, error) {
+func nativeTestCommand(ctx context.Context, worktreePath, agent, testCmd string) ([]string, error) {
+	if s := strings.TrimSpace(testCmd); s != "" {
+		return []string{"sh", "-c", s}, nil
+	}
 	if declared, ok := declaredTestCommand(worktreePath); ok {
 		return []string{"sh", "-c", declared}, nil
 	}

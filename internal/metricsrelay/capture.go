@@ -11,7 +11,7 @@
 // eviction. The capture is keyed-only by construction — an unkeyed round
 // has no per-round attribution to file it under. `wings log <wf> -cot`
 // reads it as its primary source (see cmd/wings/tasklog.go) over the
-// /capture endpoint; durable roll-ups stay the golens-metrics embed's
+// /capture endpoint; durable roll-ups stay the eyes embed's
 // concern.
 package metricsrelay
 

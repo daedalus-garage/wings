@@ -1594,6 +1594,17 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 	env = reviewerEnv(env, role)
 	env = devEnv(env, role)
 	env = plannerEnv(env, role)
+	// The reviewer agent override lands before the CLI resolve: a
+	// configured provider.reviewer.agent retargets the round's CLI seat on
+	// reviewer rounds (same gate as reviewerEnv above — reviewer roles
+	// only, the tiny.final_review=false terminal review bypasses it), so
+	// every downstream consumer — the per-CLI staging, the host-state
+	// mounts, the metrics selection, the session tracking, and the hands
+	// serve branch — sees the reviewer's own agent, while non-reviewer
+	// rounds keep the caller's agent or WINGS_AGENT untouched.
+	if a := reviewerAgent(role); a != "" {
+		agent = a
+	}
 	// The wire-level thinking knob resolves per role into the round env
 	// (see wireThinkingEnv), before any staging reads it.
 	env = wireThinkingEnv(env, role)

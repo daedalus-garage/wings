@@ -269,7 +269,7 @@ func applyRoleOverride(env []string, url, key, model, window string) []string {
 // (ANTHROPIC_BASE_URL / ANTHROPIC_API_KEY / ANTHROPIC_MODEL, already on
 // the round env from AgentEnv), so an unset group is byte-identical to
 // serving-only behavior. Applied to the round's assembled environment —
-// primary or fallback side alike — in runJailedRound, the one invoker
+// primary or fallback side alike — in runJailedRoundFolders, the one invoker
 // every jailed round goes through. The tiny flow's terminal review
 // (RoleFinalReview, the last sub-task's review loop — the rounds that see
 // the cumulative diff of the whole run) is gated by tiny.final_review:
@@ -277,6 +277,18 @@ func applyRoleOverride(env []string, url, key, model, window string) []string {
 // values directly with no reviewer override; unset or true applies the
 // provider.reviewer → serving chain. All vars absent (the default) leaves
 // the environment untouched.
+//
+// The configured auth posture (ProviderReviewerAuthEnv, from config
+// provider.reviewer.auth) resolves the credential handling on top of the
+// chain: the default and "keyed" keep the per-field fallback exactly as
+// documented; "unkeyed" applies the endpoint/model override but strips
+// every credential channel (stripReviewerCredentials), so no serving key
+// or relay-substituted credential can ride a reviewer round that said it
+// dials keyless; "cli" strips the whole serving wire
+// (stripReviewerWire), leaving the reviewer CLI on its own host config
+// and login state. The value is matched strictly — an ambient garbage
+// export is never read as a posture, matching WINGS_THINKING's
+// convention; load validation rejects unknown values in a real config.
 func reviewerEnv(env []string, role SessionRole) []string {
 	if !reviewRole(role) {
 		return env
@@ -284,12 +296,91 @@ func reviewerEnv(env []string, role SessionRole) []string {
 	if role == RoleFinalReview && os.Getenv(config.TinyFinalReviewEnv) == "false" {
 		return env
 	}
-	return applyRoleOverride(env,
-		os.Getenv(config.ProviderReviewerURLEnv),
-		os.Getenv(config.ProviderReviewerKeyEnv),
-		os.Getenv(config.ProviderReviewerModelEnv),
-		"",
-	)
+	switch os.Getenv(config.ProviderReviewerAuthEnv) {
+	case config.ReviewerAuthUnkeyed:
+		// The endpoint/model override still resolves reviewer → serving
+		// per field (an unkeyed endpoint inherits the serving one); the
+		// credential dimension is stripped outright.
+		if url, model := os.Getenv(config.ProviderReviewerURLEnv), os.Getenv(config.ProviderReviewerModelEnv); url != "" || model != "" {
+			env = applyRoleOverride(env, url, "", model, "")
+		}
+		return stripReviewerCredentials(env)
+	case config.ReviewerAuthCLI:
+		return stripReviewerWire(env)
+	default:
+		// "" (the keyed-by-fallback posture) and "keyed" — plus any ambient
+		// garbage value, never read as a posture — keep the documented
+		// chain byte-identical.
+		return applyRoleOverride(env,
+			os.Getenv(config.ProviderReviewerURLEnv),
+			os.Getenv(config.ProviderReviewerKeyEnv),
+			os.Getenv(config.ProviderReviewerModelEnv),
+			"",
+		)
+	}
+}
+
+// reviewerAgent reports the jailed CLI a reviewer round runs:
+// provider.reviewer.agent (ProviderReviewerAgentEnv, exported by runWorker)
+// when set, "" otherwise — the caller's agent or WINGS_AGENT stands, the
+// historical behavior. Same gate as reviewerEnv: reviewer roles only, and
+// the tiny.final_review=false terminal review bypasses the override with
+// the rest of the reviewer chain. runJailedRoundFolders applies the value
+// to the round's agent selection before the CLI resolve, so staging, the
+// per-agent host-state mounts, resume tracking, metrics selection, and the
+// hands serve path all follow the reviewer's own CLI.
+func reviewerAgent(role SessionRole) string {
+	if !reviewRole(role) {
+		return ""
+	}
+	if role == RoleFinalReview && os.Getenv(config.TinyFinalReviewEnv) == "false" {
+		return ""
+	}
+	return os.Getenv(config.ProviderReviewerAgentEnv)
+}
+
+// stripReviewerCredentials removes every credential channel from the round
+// env: both families' API keys plus the metrics relay's staging inputs —
+// left in place, metricsRelayEnv would stage the relay URL and the
+// synthetic attribution key, and the relay would substitute the serving
+// entry's real credential on every request, the exact inheritance an
+// explicit unkeyed posture refuses. The endpoint/model vars stand, and the
+// tiny tool relay is untouched (it preserves whatever key the round
+// carries — none, after this strip).
+func stripReviewerCredentials(env []string) []string {
+	for _, name := range []string{
+		"ANTHROPIC_API_KEY", "OPENAI_API_KEY",
+		config.MetricsRelayAnthropicEnv, config.MetricsRelayOpenAIEnv, config.MetricsRelayTokenEnv,
+	} {
+		env = removeEnvVar(env, name)
+	}
+	return env
+}
+
+// stripReviewerWire removes every serving-provider wire var from the round
+// env — endpoints, keys, models (claude's small/fast var included:
+// ANTHROPIC_DEFAULT_HAIKU_MODEL rides the heartbeat_model export and claude
+// reads it natively, so left in place it pins the round's background calls
+// to the serving provider's model name through the ambient login), and
+// both relays (the metrics relay would re-stage a serving endpoint, the
+// tiny tool relay's upstream is pinned to the primary's openai url) — so a
+// cli-authenticated reviewer round dials nothing wings staged: the CLI
+// follows its own host config and login state (the mounted ~/.claude,
+// ~/.codex, ~/.pi, opencode data home), which is the posture's
+// definition. The per-CLI staging sees no openai exports and stages
+// nothing, and jailEgressHosts grants the agent's serving channel its
+// public default host, so the login round stays reachable inside the jail.
+func stripReviewerWire(env []string) []string {
+	for _, name := range []string{
+		"ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL",
+		"ANTHROPIC_DEFAULT_HAIKU_MODEL",
+		"OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_API_KEY", "OPENAI_MODEL",
+		config.ToolRelayURLEnv,
+		config.MetricsRelayAnthropicEnv, config.MetricsRelayOpenAIEnv, config.MetricsRelayTokenEnv,
+	} {
+		env = removeEnvVar(env, name)
+	}
+	return env
 }
 
 // plannerEnv applies tiny.planner to RolePlanner rounds — the tiny flow's

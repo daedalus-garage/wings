@@ -221,6 +221,11 @@ func TestMetricsStop(t *testing.T) {
 
 	t.Run("nothing running", func(t *testing.T) {
 		useDaemonDir(t)
+		// The stop runs the orphan sweep behind the stale record, so this
+		// assertion pins an absence — no sweep-shape child anywhere on the
+		// host. Hold the sweep lock or a concurrent suite's fixture lands
+		// in the scan and the not-running line never comes.
+		holdSweepProcLock(t)
 		pidFile, _, _ := metricsPaths()
 		if err := os.WriteFile(pidFile, []byte(strconv.Itoa(reapedChild(t))), 0o644); err != nil {
 			t.Fatal(err)
@@ -997,6 +1002,9 @@ func TestCompleteMetricsActions(t *testing.T) {
 // this test binary; its stdout is the daemon log).
 func TestMetricsStartReexecArgv(t *testing.T) {
 	useDaemonDir(t)
+	// The child re-execs with the real `dash foreground` argv before it
+	// dumps and exits — sweep-shape for its whole (brief) life.
+	holdSweepProcLock(t)
 	t.Setenv(reexecDumpArgsEnv, "1")
 	dbPath := filepath.Join(t.TempDir(), "metrics.db")
 	cfgPath := filepath.Join(t.TempDir(), "config.yaml")

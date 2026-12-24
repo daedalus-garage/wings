@@ -5,13 +5,14 @@
 // sources are the dispatch's own tables (commandHelp for commands,
 // workerActions for worker subcommands, initProfiles for init's profiles,
 // flagTable for flags), completion's own shells, and — for the positions
-// that take a workflow id — one bounded Temporal visibility query, so a
-// command, action, flag, or live id is completed without touching this
-// file.
+// that take a workflow id or a labyrinth task ref — one bounded Temporal
+// visibility query or one `labyrinth list` exec, so a command, action,
+// flag, live id, or task slug is completed without touching this file.
 package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -39,7 +40,7 @@ var completionShells = []string{"bash", "zsh"}
 // Package vars so the suite can stub them (the daemonDir pattern) — the
 // probe never dials a real Temporal.
 var (
-	liveWorkflowIDs   = func(configPath string) []string { return listCompletionIDs(true, configPath) }
+	liveWorkflowIDs   = func(configPath string, _ []string) []string { return listCompletionIDs(true, configPath) }
 	recentWorkflowIDs = func(configPath string) []string { return listCompletionIDs(false, configPath) }
 )
 
@@ -161,6 +162,87 @@ var runCompletionIDs = func(configPath, workflowID string) []string {
 	return out
 }
 
+// labyrinthTaskRow is one row of `labyrinth list --json`: only the fields
+// the completion consumes (the resolveLabyrinthTask precedent names only
+// consumed fields).
+type labyrinthTaskRow struct {
+	Slug   string `json:"slug"`
+	Status string `json:"status"`
+}
+
+// labyrinthTaskRows is the completion's labyrinth probe: one
+// `labyrinth list --json -p <project>` exec, parsed into its rows. Bounded
+// by completionIDTimeout like the other probes: the scripts run this
+// synchronously on every tab press, so a hung labyrinth must not hold the
+// shell past the budget. Every failure — a missing binary, a nonzero
+// exit, an overrun budget, unparseable JSON — returns empty, never an
+// error: the completion scripts fall back to shell file completion on
+// empty, so a dead labyrinth degrades to the status quo. Package var so
+// the suite can stub it, like the id sources above — the suite never
+// execs a real labyrinth.
+var labyrinthTaskRows = func(project string) []labyrinthTaskRow {
+	ctx, cancel := context.WithTimeout(context.Background(), completionIDTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "labyrinth", "list", "--json", "-p", project).Output()
+	if err != nil {
+		return nil
+	}
+	var rows []labyrinthTaskRow
+	if err := json.Unmarshal(out, &rows); err != nil {
+		return nil
+	}
+	return rows
+}
+
+// labyrinthCompletionCandidates is -l/--labyrinth's value source: the
+// filed and failed task slugs of the project the submit-time resolution
+// will address, mirroring resolveLabyrinthTask's precedence — the
+// config's labyrinth.project override when set, else the repo positional
+// typed before the cursor (the first positional word after the command
+// word, made absolute and basenamed), else nothing: with no override and
+// no repo typed, a cwd-derived project would silently list the wrong
+// project's tasks and complete into a ref `labyrinth show` refuses at
+// submit — misleading candidates are worse than none, the principle the
+// id sources' queue matching already follows. Only those two states are
+// offered: filed is execution-ready, failed is the retry path (a fresh
+// run being the new attempt); started is held by a live run and a second
+// would double-claim the stamps, implemented is accepted work awaiting
+// landing, undefined carries open QNAs, and deferred and
+// merged/indexed/deleted are parked or closed.
+func labyrinthCompletionCandidates(configPath string, typed []string) []string {
+	given := configPath
+	if given == "" {
+		given = defaultConfigPath
+	}
+	path, err := resolveConfigPath(given)
+	if err != nil {
+		return nil
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		return nil
+	}
+	project := cfg.Labyrinth.Project
+	if project == "" {
+		words := positionalWords(typed)
+		if len(words) < 2 {
+			return nil
+		}
+		abs, err := filepath.Abs(words[1])
+		if err != nil {
+			return nil
+		}
+		project = filepath.Base(abs)
+	}
+	var slugs []string
+	for _, r := range labyrinthTaskRows(project) {
+		if r.Status == "filed" || r.Status == "failed" {
+			slugs = append(slugs, r.Slug)
+		}
+	}
+	return slugs
+}
+
 // complete returns the completion candidates for the word being completed.
 // words is the command line so far with the partial word last ("" when only
 // tab was pressed). Depth follows the CLI's own grammar: top-level commands;
@@ -169,8 +251,11 @@ var runCompletionIDs = func(configPath, workflowID string) []string {
 // workflow-id positions — a bounded visibility query per tab press
 // (listCompletionIDs), running ids where only a running run can be
 // addressed, recent ones where a closed session still means something,
-// degrading to an empty reply on a dead Temporal. Paths and -f/--file
-// values stay served by the shell's default file completion.
+// degrading to an empty reply on a dead Temporal — and -l/--labyrinth's
+// value, the filed and failed task slugs of the project the line
+// addresses (labyrinthCompletionCandidates), silent-empty on any
+// failure. Paths and -f/--file values stay served by the shell's default
+// file completion.
 func complete(words []string) []string {
 	var typed []string
 	toComplete := ""
@@ -182,16 +267,16 @@ func complete(words []string) []string {
 	// the invocation would act on.
 	cfgPath := typedConfigPath(typed)
 	// A value-taking flag as the previous word is consuming this word: its
-	// own candidates when it has one — -a and -dep offer live ids, run
-	// being the only command that parses them — else none (file completion
-	// covers -f/--file's value). -f in the restart scope is boolean force:
-	// it consumes nothing, so the line falls through to the positional
-	// machinery below.
+	// own candidates when it has one — -a and -dep offer live ids, -l the
+	// labyrinth task slugs, run/fly being the only commands that parse
+	// them — else none (file completion covers -f/--file's value). -f in
+	// the restart scope is boolean force: it consumes nothing, so the line
+	// falls through to the positional machinery below.
 	if n := len(typed); n > 0 {
 		prev := typed[n-1]
 		if s, ok := flagTable[prev]; ok && s.value && !(prev == "-f" && n-1 >= restartForceFrom(typed)) {
-			if s.candidates != nil && (commandWord(typed) == "" || inScope(s, commandWord(typed))) && (s.name != "type" || commandWord(typed) == "" || slices.Contains([]string{"worker", "worker start", "worker foreground"}, completionFlagSetKey(typed)) || (completionFlagSetKey(typed) == "worker restart" && len(positionalWords(stripRestartForce(typed))) == 2)) && !(s.name == "depends" && hasFlagName(typed, "append")) {
-				return prefixed(s.candidates(cfgPath), toComplete)
+			if s.candidates != nil && (commandWord(typed) == "" || inScope(s, commandWord(typed))) && (s.name != "type" || commandWord(typed) == "" || slices.Contains([]string{"worker", "worker start", "worker foreground"}, completionFlagSetKey(typed)) || (completionFlagSetKey(typed) == "worker restart" && len(positionalWords(stripRestartForce(typed))) == 2)) && !(s.name == "depends" && hasFlagName(typed, "append")) && !(s.name == "labyrinth" && hasFlagName(typed, "file")) {
+				return prefixed(s.candidates(cfgPath, typed), toComplete)
 			}
 			return nil
 		}
@@ -259,7 +344,7 @@ func complete(words []string) []string {
 			return prefixed(targets, toComplete)
 		case len(rest) == 1 && rest[0] == "wakeup":
 			// The workflow id: only a running run can be woken.
-			return prefixed(liveWorkflowIDs(cfgPath), toComplete)
+			return prefixed(liveWorkflowIDs(cfgPath, nil), toComplete)
 		}
 	}
 	switch typed[pos] {
@@ -270,7 +355,7 @@ func complete(words []string) []string {
 		// positional completes nothing.
 		rest := positionalWords(typed[pos+1:])
 		if len(rest) == 0 {
-			return prefixed(liveWorkflowIDs(cfgPath), toComplete)
+			return prefixed(liveWorkflowIDs(cfgPath, nil), toComplete)
 		}
 	case "continue", "mend", "log", "wipe", "melt":
 		// The workflow id from the recent set: all three address closed

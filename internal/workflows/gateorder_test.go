@@ -57,9 +57,9 @@ func (o *orderRecorder) record() {
 			}
 			return out, nil
 		})
-	o.env.OnActivity(activities.ResolveTestCommandActivity, mock.Anything, mock.Anything, mock.Anything).
+	o.env.OnActivity(activities.ResolveTestCommandActivity, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 		Run(func(args mock.Arguments) { o.events = append(o.events, "disc") }).
-		Return(func(ctx context.Context, path, agent string) (string, error) {
+		Return(func(ctx context.Context, path, agent, testCmd string) (string, error) {
 			return "go test ./...", nil
 		})
 	o.env.OnActivity(activities.RunTestSuiteActivity, mock.Anything, mock.Anything).
@@ -160,14 +160,14 @@ func TestFeatureDevCodeGateFollowsFirstGreenSuite(t *testing.T) {
 		t.Fatalf("workflow error: %v", err)
 	}
 	o.assertOrder(t, []string{
-		"disc", "suite", // preflight gate
-		"dev",           // implement
-		"test",          // tests opener
-		"disc", "suite", // red round
-		"triage",        // the entry classification — the red's one reviewer round
-		"test",          // the fix, carrying the classification's directives
-		"disc", "suite", // codePhaseSuiteLogs — suite runs before code review
-		"disc", "suite", // green pass
+		"disc", "suite", // preflight gate — the run's one resolution
+		"dev",         // implement
+		"test",        // tests opener
+		"suite",       // red round — the remembered command, no re-dispatch
+		"triage",      // the entry classification — the red's one reviewer round
+		"test",        // the fix, carrying the classification's directives
+		"suite",       // codePhaseSuiteLogs — suite runs before code review
+		"suite",       // green pass
 		"code",        // the code gate: the next reviewer, after the suite validated the tree
 		"test-review", // the suite review chain
 		"finalize",
@@ -194,16 +194,16 @@ func TestFeatureDevRebuildRunsSuiteBeforeCodeGate(t *testing.T) {
 		t.Fatalf("workflow error: %v", err)
 	}
 	o.assertOrder(t, []string{
-		"disc", "suite", // preflight gate
-		"dev",           // implement
-		"test",          // tests opener
-		"disc", "suite", // codePhaseSuiteLogs — suite runs before code review
-		"disc", "suite", // code gate inside green branch: suite re-validates before code gate dispatch
-		"code",          // the code gate: the next reviewer, after the suite validated the tree
-		"test-review",   // the suite review chain
-		"dev",           // rebuild round
-		"disc", "suite", // suite re-validates the rebuilt tree
-		"disc", "suite", // code gate re-enters on green
+		"disc", "suite", // preflight gate — the run's one resolution
+		"dev",         // implement
+		"test",        // tests opener
+		"suite",       // codePhaseSuiteLogs — suite runs before code review
+		"suite",       // code gate inside green branch: suite re-validates before code gate dispatch
+		"code",        // the code gate: the next reviewer, after the suite validated the tree
+		"test-review", // the suite review chain
+		"dev",         // rebuild round
+		"suite",       // suite re-validates the rebuilt tree
+		"suite",       // code gate re-enters on green
 		"code",        // implementation review after green validation
 		"test-review", // the resumed suite review
 		"finalize",
@@ -245,14 +245,14 @@ func TestFeatureDevGateFixRoundRevalidatesSuiteOnGreen(t *testing.T) {
 		t.Fatalf("workflow error: %v", err)
 	}
 	o.assertOrder(t, []string{
-		"disc", "suite", // preflight gate
-		"dev",           // implement
-		"test",          // tests opener
-		"disc", "suite", // green pass
-		"disc", "suite", // code gate inside green branch: suite re-validates before code gate dispatch
+		"disc", "suite", // preflight gate — the run's one resolution
+		"dev",        // implement
+		"test",       // tests opener
+		"suite",      // green pass
+		"suite",      // code gate inside green branch: suite re-validates before code gate dispatch
 		"code",       // the gate rejects
 		"dev", "dev", // the fix round: slot-busy attempt, then its re-queue
-		"disc", "suite", // the gate's ping-pong closes on the fixed tree
+		"suite",       // the gate's ping-pong closes on the fixed tree
 		"code",        // re-entered on green, the gate approves again
 		"test-review", // the suite reviewer, on a freshly validated tree
 		"finalize",
@@ -282,11 +282,11 @@ func TestFeatureDevHandoffZeroRebuildsSkipsCodeGate(t *testing.T) {
 		t.Fatalf("workflow error: %v", err)
 	}
 	o.assertOrder(t, []string{
-		"disc", "suite", // preflight gate
-		"dev",           // implement — declares test-only
-		"claim",         // the hand-off confirmation
-		"test",          // the tests opener
-		"disc", "suite", // green pass
+		"disc", "suite", // preflight gate — the run's one resolution
+		"dev",   // implement — declares test-only
+		"claim", // the hand-off confirmation
+		"test",  // the tests opener
+		"suite", // green pass — the remembered command, no re-dispatch
 		// no "code" event: an empty diff never opens the gate
 		"test-review", // the suite review
 		"finalize",
@@ -333,12 +333,12 @@ func TestFeatureDevContinuedRunClaimReviewThreadsAnchor(t *testing.T) {
 		t.Fatalf("workflow error: %v", err)
 	}
 	o.assertOrder(t, []string{
-		"disc", "suite", // preflight gate
-		"dev",           // implement — declares test-only
-		"claim",         // the hand-off confirmation
-		"test",          // the tests opener
-		"disc", "suite", // green pass
-		"test-review",   // the suite review
+		"disc", "suite", // preflight gate — the run's one resolution
+		"dev",         // implement — declares test-only
+		"claim",       // the hand-off confirmation
+		"test",        // the tests opener
+		"suite",       // green pass — the remembered command, no re-dispatch
+		"test-review", // the suite review
 		"finalize",
 	})
 	var claimSeen bool
@@ -384,15 +384,15 @@ func TestFeatureDevHandoffRebuildOpensCodeGateOnGreen(t *testing.T) {
 		t.Fatalf("workflow error: %v", err)
 	}
 	o.assertOrder(t, []string{
-		"disc", "suite", // preflight gate
-		"dev",           // implement — declares test-only
-		"claim",         // confirmed
-		"test",          // the tests opener
-		"disc", "suite", // first green pass — zero rebuilds, no gate
-		"test-review",   // REBUILD verdict
-		"dev",           // the rebuild round
-		"disc", "suite", // the suite re-validates the rebuilt tree
-		"disc", "suite", // the post-rebuild gate pass
+		"disc", "suite", // preflight gate — the run's one resolution
+		"dev",         // implement — declares test-only
+		"claim",       // confirmed
+		"test",        // the tests opener
+		"suite",       // first green pass — zero rebuilds, no gate
+		"test-review", // REBUILD verdict
+		"dev",         // the rebuild round
+		"suite",       // the suite re-validates the rebuilt tree
+		"suite",       // the post-rebuild gate pass
 		"code",        // the gate opens on the written code, after the suite
 		"test-review", // the suite review
 		"finalize",
@@ -426,13 +426,13 @@ func TestTestOnlyRebuildGatesOnGreenAfterSuite(t *testing.T) {
 		t.Fatalf("workflow error: %v", err)
 	}
 	o.assertOrder(t, []string{
-		"disc", "suite", // preflight gate
-		"test",          // the tests opener
-		"disc", "suite", // first green pass — zero rebuilds, no gate
-		"test-review",   // REBUILD verdict
-		"dev",           // the rebuild round — no review rides it
-		"disc", "suite", // the suite re-validates the rebuilt tree
-		"disc", "suite", // the implementation review, after the green validation
+		"disc", "suite", // preflight gate — the run's one resolution
+		"test",        // the tests opener
+		"suite",       // first green pass — zero rebuilds, no gate
+		"test-review", // REBUILD verdict
+		"dev",         // the rebuild round — no review rides it
+		"suite",       // the suite re-validates the rebuilt tree
+		"suite",       // the implementation review, after the green validation
 		"code",        // the code gate inside green branch, after suite validation
 		"test-review", // the resumed suite review
 		"finalize",

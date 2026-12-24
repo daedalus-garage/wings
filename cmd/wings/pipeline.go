@@ -732,6 +732,26 @@ func continuePipeline(cfg config.Config, workflowID, prompt string, detach bool,
 	if err := cfg.AgentWireConflict(effectiveAgent); err != nil {
 		return err
 	}
+	// The reviewer chain's gate applies here exactly as at start
+	// (runstart.Validate): provider.reviewer.agent retargets the review
+	// roles' CLI on the CURRENT config's reviewer-resolved wire, and a
+	// continue past this check would carry an unservable reviewer agent
+	// into the first reviewer round — the same die-at-the-round failure
+	// the gate above exists to prevent on continue (see
+	// Config.ReviewerWireConflict).
+	if err := cfg.ReviewerWireConflict(); err != nil {
+		return err
+	}
+
+	// The continued run keeps the aborted attempt's test command, frozen
+	// at start like the policy fields around it; a pre-field attempt
+	// (empty in its recorded history) resolves like a fresh run from the
+	// current config — the same first-set-wins shape the branch prefix
+	// and agent above apply.
+	testCmd := prev.TestCmd
+	if testCmd == "" {
+		testCmd = strings.TrimSpace(cfg.TestCmd)
+	}
 
 	base, err := activities.AbortedBranchNameFor(prev.IssueID, workflows.FlowScope(flow))
 	if err != nil {
@@ -784,6 +804,8 @@ func continuePipeline(cfg config.Config, workflowID, prompt string, detach bool,
 		// (2026-12-18). The same first-set-wins shape the branch prefix
 		// above applies.
 		Agent: continueAgent(agentCLI, prev.Agent, cfg.Agent),
+		// The run's test command, frozen at start (see above).
+		TestCmd: testCmd,
 		// The continued run keeps the aborted attempt's folder grants,
 		// frozen at start like its write-scope policy.
 		Folders: prev.Folders,

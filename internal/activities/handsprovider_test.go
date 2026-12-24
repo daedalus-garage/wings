@@ -1016,6 +1016,66 @@ func TestHandsRoundStagesProvider(t *testing.T) {
 	})
 }
 
+// TestHandsServeReviewerAgentRound pins the hands serve path under the
+// reviewer agent override: a reviewer role whose provider.reviewer.agent is
+// hands rides the per-worktree serve daemon exactly as a serving hands
+// round does — one daemon spawn, the round's start frame on the socket —
+// and the staged provider config resolves from the reviewer chain, so the
+// daemon's child rounds dial the reviewer's own endpoint, credential, and
+// model, never the serving provider's. The serving provider here stays a
+// keyed anthropic wire: the override must displace it wholesale on this
+// round, and the staged openai-family wiring is the proof.
+func TestHandsServeReviewerAgentRound(t *testing.T) {
+	scrubBugFilingEnv(t)
+	fakeHome(t)
+	t.Setenv(config.ProviderReviewerAgentEnv, "hands")
+	t.Setenv(config.ProviderReviewerURLEnv, "https://review.example/v1")
+	t.Setenv(config.ProviderReviewerKeyEnv, "sk-review")
+	t.Setenv(config.ProviderReviewerModelEnv, "qwen3-review")
+	t.Setenv("ANTHROPIC_BASE_URL", "https://primary.example")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-primary")
+	t.Setenv("ANTHROPIC_MODEL", "claude-opus-5")
+	wt := shortGitRepo(t)
+	t.Cleanup(func() { StopHandsServeDaemon(wt) })
+	log := newStubLog(t)
+	transport := stubHandsServeDaemon(t, handsServeScriptOf(round(
+		serveStarted(0, "sess-review-1").step(),
+		serveDelivered(1, "reviewed by hands").step(),
+	)))
+
+	res, err := runJailedRound(context.Background(), os.Environ(), RoleDevReview, "claude", wt, "review the diff")
+	if err != nil {
+		t.Fatalf("runJailedRound: %v", err)
+	}
+
+	calls := readCalls(t, log)
+	if len(calls) != 1 {
+		t.Fatalf("ai-jail called %d times, want 1 — the reviewer round rides the serve daemon, no per-round spawn", len(calls))
+	}
+	tail := calls[0].Args
+	if len(tail) < 3 || !slices.Equal(tail[len(tail)-3:], []string{"--", "hands", "serve"}) {
+		t.Errorf("daemon jail argv tail = %v, want it ending in -- hands serve (the serve face)", tail)
+	}
+
+	frames := readServeTransport(t, transport)
+	if len(frames) != 1 || frames[0].Request == nil {
+		t.Fatalf("transport holds %d frames (%v), want the one start frame", len(frames), frames)
+	}
+	if frames[0].Request.Prompt != "review the diff" {
+		t.Errorf("start prompt = %q, want the round's prompt", frames[0].Request.Prompt)
+	}
+
+	f, _ := readStagedHandsConfig(t, wt)
+	if f.Provider.Type != "openai" || f.Provider.URL != "https://review.example/v1" || f.Provider.Key != "sk-review" || f.Provider.Model != "qwen3-review" {
+		t.Errorf("staged provider = %+v, want the reviewer chain's openai wiring", f.Provider)
+	}
+	// The ride's stdout is the folded event stream; the terminal delivery
+	// carries the summary.
+	if !strings.Contains(res.Stdout, "reviewed by hands") {
+		t.Errorf("res.Stdout = %q, want the delivered summary folded", res.Stdout)
+	}
+}
+
 // TestHandsServeDropsTinySamplerKnobs pins ruling D8 on the serve path:
 // the tiny sampler knobs ride only `hands round`'s --sampler flag — never
 // the config file, never the serve wire — so serve rounds run the serving

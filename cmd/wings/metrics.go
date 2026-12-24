@@ -9,7 +9,7 @@
 // (an accepted posture: any LAN peer can read all run data and start
 // runs). The dashboard views (ui.go — htmx-ui pt2) serve the decided
 // route map (Q14) off that mux: /metrics is the daemon's own aggregates
-// view over the relay ledger, and the golens-metrics embed (golens.go)
+// view over the relay ledger, and the eyes embed (eyes.go)
 // mounts its dashboard at /full-metrics — its HTML's absolute /metrics/*
 // paths serve beside the daemon's exact routes — fed per append from the
 // ledger.
@@ -52,9 +52,9 @@ const (
 // metrics.storage_path when set, else ~/.config/wings/metrics.db — the
 // config home the config search order already ends at, holding the config
 // plus all durable metrics state (relay ledger rows, model prices, the
-// golens roll-ups and layout document) in one file. The default path's
+// eyes roll-ups and layout document) in one file. The default path's
 // parent directory is created here, the one resolution both the ledger
-// store and the golens registry route through; a custom storage_path's
+// store and the eyes registry route through; a custom storage_path's
 // parent stays the operator's.
 func metricsDBPath(cfg config.Config) (string, error) {
 	if p := cfg.Metrics.StoragePath; p != "" {
@@ -559,7 +559,7 @@ func metricsStatus() error {
 // zero-arg face (the tests' and the plain boot's) keeps today's ordering.
 func runMetricsDaemon(cfg config.Config, rotateKeys ...bool) error {
 	// The ledger's home: sqlite mode (the default) persists the rows to
-	// the shared metrics database — the same file the golens roll-ups and
+	// the shared metrics database — the same file the eyes roll-ups and
 	// the price table use; memory mode keeps them in-process, no file at
 	// all (storage_backend: memory is the decided no-disk posture).
 	ledger := &metricsrelay.Ledger{}
@@ -594,15 +594,15 @@ func runMetricsDaemon(cfg config.Config, rotateKeys ...bool) error {
 		}
 	}
 
-	// The golens-metrics embed: the /full-metrics dashboard and the sqlite
+	// The eyes embed: the /full-metrics dashboard and the sqlite
 	// retention behind it. Boot fails loudly when it cannot start — a
 	// daemon serving the dashboards but not the feed half would lie by
 	// omission (an unwritable db is the ordinary failure). Started before
 	// the relay so the observer below is installed before the first
 	// Append can land.
-	gl, err := startGolens(cfg)
+	gl, err := startEyes(cfg)
 	if err != nil {
-		return fmt.Errorf("start golens metrics: %w", err)
+		return fmt.Errorf("start eyes metrics: %w", err)
 	}
 	defer gl.Close()
 	// The dashboard server is built first: the feed below reads its price
@@ -624,11 +624,11 @@ func runMetricsDaemon(cfg config.Config, rotateKeys ...bool) error {
 	// The feed: every request lands in the registry as it lands in the
 	// ledger — same goroutine, non-blocking — so a mount without data
 	// cannot exist.
-	ledger.SetOnAppend(func(e metricsrelay.Entry) { uiSrv.feedGolensEntry(e) })
+	ledger.SetOnAppend(func(e metricsrelay.Entry) { uiSrv.feedEyesEntry(e) })
 	// The sectioned layout: slice metrics registered from the boot
 	// vocabulary and the persisted document synced to it — before the
 	// relay serves, so the first dashboard open meets the bands in place.
-	uiSrv.golensSyncLayout()
+	uiSrv.eyesSyncLayout()
 
 	relayOpts := []metricsrelay.Option{}
 	if pool != nil {

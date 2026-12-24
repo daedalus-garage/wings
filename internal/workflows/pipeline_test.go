@@ -68,8 +68,10 @@ func registerPipelineActivities(env *testsuite.TestWorkflowEnvironment) {
 
 // stubCheckDependency and stubNotifyDependents are the name placeholders
 // described at registerPipelineActivities; the dependency tests mock both
-// by name and never reach them.
-func stubCheckDependency(_ context.Context, _ string) (activities.DependencyProbe, error) {
+// by name and never reach them. The probe stand-in mirrors the worker's
+// registration shape — NewCheckDependencyActivity's input, the struct the
+// gate dispatches.
+func stubCheckDependency(_ context.Context, _ activities.DependencyProbeInput) (activities.DependencyProbe, error) {
 	return activities.DependencyProbe{}, errors.New("check dependency is not stubbed in this test")
 }
 
@@ -138,16 +140,17 @@ func (r *discoveryRecorder) record() {
 	// Maybe: discovery errors legitimately leave the suite (and, in the
 	// case tests, either activity) uncalled; round-count assertions in the
 	// tests pin how often each actually runs.
-	r.env.OnActivity(activities.ResolveTestCommandActivity, mock.Anything, mock.Anything, mock.Anything).Maybe().
+	r.env.OnActivity(activities.ResolveTestCommandActivity, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Maybe().
 		Run(func(args mock.Arguments) {
-			// argv shape: (ctx, worktreePath, agent) — the trailing string.
-			if n := len(args); n > 0 {
-				if agent, ok := args.Get(n - 1).(string); ok {
+			// argv shape: (ctx, worktreePath, agent, testCmd) — the agent
+			// is the second-to-last string, testCmd the trailing one.
+			if n := len(args); n > 1 {
+				if agent, ok := args.Get(n - 2).(string); ok {
 					r.agents = append(r.agents, agent)
 				}
 			}
 		}).
-		Return(func(ctx context.Context, path, agent string) (string, error) {
+		Return(func(ctx context.Context, path, agent, testCmd string) (string, error) {
 			if len(r.script) > 0 {
 				step := r.script[0]
 				r.script = r.script[1:]
@@ -824,11 +827,16 @@ func TestFeatureDevWorkflowAgentTravelsToEveryRound(t *testing.T) {
 			t.Errorf("review round %d Agent = %q, want claude", i, input.Agent)
 		}
 	}
-	if len(disc.agents) != 3 || disc.agents[0] != "claude" || disc.agents[1] != "claude" || disc.agents[2] != "claude" {
-		t.Errorf("discovery agent args = %v, want claude three times (preflight discovery, phase-2 discovery, the gate's re-validation discovery)", disc.agents)
+	if len(disc.agents) != 1 || disc.agents[0] != "claude" {
+		t.Errorf("discovery agent args = %v, want claude once — the first resolution is the run's suite command, and the later suite surfaces (phase 2, the gate's re-validation) reuse it without re-dispatching", disc.agents)
 	}
-	if len(suiteRec.runs) != 3 || suiteRec.runs[0].Command != "go test ./..." {
-		t.Errorf("suite runs = %+v, want the preflight baseline, phase 2, and the gate's re-validation executing the resolved command", suiteRec.runs)
+	if len(suiteRec.runs) != 3 {
+		t.Errorf("suite runs = %+v, want the preflight baseline, phase 2, and the gate's re-validation", suiteRec.runs)
+	}
+	for i, run := range suiteRec.runs {
+		if run.Command != "go test ./..." {
+			t.Errorf("suite run %d Command = %q, want the remembered first resolution (go test ./...) on every suite surface", i, run.Command)
+		}
 	}
 	env.AssertExpectations(t)
 }
@@ -1171,8 +1179,8 @@ func TestFeatureDevWorkflowContinuedPreflightGate(t *testing.T) {
 		if err := env.GetWorkflowError(); err != nil {
 			t.Fatalf("workflow error: %v", err)
 		}
-		if len(disc.agents) != 3 {
-			t.Errorf("discovery ran %d times, want 3 (the gate's, phase 2's, the gate's re-validation) — the skip keeps discovery", len(disc.agents))
+		if len(disc.agents) != 1 {
+			t.Errorf("discovery ran %d times, want 1 (the gate's) — the skip keeps discovery, and the first resolution is the run's command: phase 2 and the gate's re-validation reuse it without re-dispatching", len(disc.agents))
 		}
 		if len(suiteRec.runs) != 2 {
 			t.Errorf("suite ran %d times, want 2 (phase 2 plus the gate's re-validation — no baseline execution on a validated continue)", len(suiteRec.runs))
@@ -2331,6 +2339,12 @@ func TestFeatureDevWorkflowDiscoveryErrorFails(t *testing.T) {
 			{command: "go test ./..."},
 			{err: errStub},
 		}
+		// The scripted second dispatch is the pre-marker face: history
+		// recorded before the suite-command-memoization marker re-resolves
+		// per suite surface, so a failing phase-2 discovery exists only
+		// there — pin the marker off (GetVersion hands back the default)
+		// and the recorded re-dispatches stay.
+		env.OnGetVersion(suiteCommandMemoChangeID, workflow.DefaultVersion, 1).Return(workflow.DefaultVersion)
 
 		env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
 
@@ -2375,6 +2389,10 @@ func TestFeatureDevWorkflowDiscoveryStuckParks(t *testing.T) {
 		{command: "go test ./..."},
 		{err: errStuckStub},
 	}
+	// The stuck phase-2 dispatch is the pre-marker face (see
+	// TestFeatureDevWorkflowDiscoveryErrorFails): pin the memoization
+	// marker off so the recorded per-surface re-dispatch stays.
+	env.OnGetVersion(suiteCommandMemoChangeID, workflow.DefaultVersion, 1).Return(workflow.DefaultVersion)
 
 	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
 
@@ -2436,8 +2454,8 @@ func TestFeatureDevWorkflowNoSuitePreflightPassesVacuously(t *testing.T) {
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("workflow error: %v", err)
 	}
-	if len(disc.agents) != 3 {
-		t.Errorf("discovery ran %d times, want 3 (no-suite preflight, phase 2, the gate's re-validation)", len(disc.agents))
+	if len(disc.agents) != 2 {
+		t.Errorf("discovery ran %d times, want 2 (the no-suite preflight, phase 2) — a failed resolution is never remembered, so the no-suite surface re-dispatches, and the gate's re-validation reuses phase 2's command", len(disc.agents))
 	}
 	if len(suiteRec.runs) != 2 {
 		t.Errorf("suite ran %d times, want 2 (phase 2 plus the gate's re-validation — the vacuous gate pass runs no baseline suite)", len(suiteRec.runs))
@@ -2556,8 +2574,8 @@ func TestFeatureDevWorkflowTestActivityError(t *testing.T) {
 	if !strings.Contains(err.Error(), "run tests") {
 		t.Errorf("error %q should mention the test run", err)
 	}
-	if len(disc.agents) != 2 {
-		t.Errorf("discovery ran %d times, want 2 (preflight, phase 2)", len(disc.agents))
+	if len(disc.agents) != 1 {
+		t.Errorf("discovery ran %d times, want 1 (preflight) — the first resolution is remembered, and phase 2 reuses it without re-dispatching", len(disc.agents))
 	}
 	if len(rec.inputs) != 2 {
 		t.Errorf("agent ran %d times, want 2 (no fix round for system errors)", len(rec.inputs))
@@ -4384,8 +4402,8 @@ func TestFeatureDevWorkflowDiscoveryGenerationArtifactRetries(t *testing.T) {
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("workflow error: %v", err)
 	}
-	if len(disc.agents) != 4 {
-		t.Errorf("discovery ran %d times, want 4 (the artifacted gate discovery, its re-run, then phase 2)", len(disc.agents))
+	if len(disc.agents) != 2 {
+		t.Errorf("discovery ran %d times, want 2 (the artifacted gate discovery, its re-run) — the retry stays within the first resolution, and phase 2 plus the gate's re-validation reuse the remembered command", len(disc.agents))
 	}
 	if len(suiteRec.runs) != 3 {
 		t.Errorf("suite ran %d times, want 3 (the gate's baseline after the re-run, phase 2, the gate's re-validation)", len(suiteRec.runs))
@@ -4604,8 +4622,8 @@ func TestFeatureDevWorkflowTestsQuotaHeartbeatRecovers(t *testing.T) {
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("workflow error: %v", err)
 	}
-	if len(disc.agents) != 4 {
-		t.Fatalf("discovery ran %d times, want 4 (exhausted gate discovery, its retry, then phase 2)", len(disc.agents))
+	if len(disc.agents) != 2 {
+		t.Fatalf("discovery ran %d times, want 2 (the exhausted gate discovery, its heartbeat retry) — the retry stays within the first resolution, and phase 2 plus the gate's re-validation reuse the remembered command", len(disc.agents))
 	}
 	if len(suiteRec.runs) != 3 {
 		t.Fatalf("suite ran %d times, want 3 (the gate's baseline after the heartbeat retry, then phase 2)", len(suiteRec.runs))
@@ -4751,8 +4769,8 @@ func TestFeatureDevWorkflowTestsSlotWaitRetries(t *testing.T) {
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("workflow error: %v", err)
 	}
-	if len(disc.agents) != 4 {
-		t.Fatalf("discovery ran %d times, want 4 (slot-busy gate discovery, its re-queue, then phase 2)", len(disc.agents))
+	if len(disc.agents) != 2 {
+		t.Fatalf("discovery ran %d times, want 2 (the slot-busy gate discovery, its re-queue) — the retry stays within the first resolution, and phase 2 plus the gate's re-validation reuse the remembered command", len(disc.agents))
 	}
 	if len(suiteRec.runs) != 3 {
 		t.Fatalf("suite ran %d times, want 3 (the gate's baseline after the re-queue, phase 2, the gate's re-validation)", len(suiteRec.runs))
@@ -4802,6 +4820,11 @@ func TestFeatureDevWorkflowQuotaHeartbeatResetsOnRedSuite(t *testing.T) {
 		{command: "go test ./..."},
 		{err: errQuotaStub},
 	}
+	// The streak seeding rides the phase-2 discovery's own dispatch — a
+	// pre-marker face: under the memoization marker the first resolution
+	// is remembered and phase 2 never re-dispatches. Pin the marker off so
+	// the recorded per-surface re-dispatch seeds the streak as recorded.
+	env.OnGetVersion(suiteCommandMemoChangeID, workflow.DefaultVersion, 1).Return(workflow.DefaultVersion)
 	// The green first entry passes the preflight gate; the red round is
 	// the phase-2 suite run whose reset is under test.
 	suiteRec.script = []suiteStep{
@@ -6458,7 +6481,7 @@ func TestSuiteQueueRouting(t *testing.T) {
 			// routing is under test, and its stub reads the queue each
 			// execution was actually scheduled on — the queue rides the
 			// activity's scheduling options, not any input struct.
-			env.OnActivity(activities.ResolveTestCommandActivity, mock.Anything, mock.Anything, mock.Anything).
+			env.OnActivity(activities.ResolveTestCommandActivity, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 				Return("go test ./...", nil)
 			var queues []string
 			env.OnActivity(activities.RunTestSuiteActivity, mock.Anything, mock.Anything).
@@ -6996,6 +7019,10 @@ func TestFeatureDevWorkflowDiscoveryNoDeliveryParks(t *testing.T) {
 		{command: "go test ./..."},
 		{err: errNoDeliveryBareStub},
 	}
+	// The killed phase-2 dispatch is the pre-marker face (see
+	// TestFeatureDevWorkflowDiscoveryErrorFails): pin the memoization
+	// marker off so the recorded per-surface re-dispatch stays.
+	env.OnGetVersion(suiteCommandMemoChangeID, workflow.DefaultVersion, 1).Return(workflow.DefaultVersion)
 
 	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
 

@@ -696,6 +696,9 @@ func TestVersionHelpMatchesDispatch(t *testing.T) {
 // marker re-appended and every non-worker var untouched, stdout captured
 // into the daemon log, and the recorded pid matching the returned one.
 func TestSpawnDaemonScrubsWorkerEnv(t *testing.T) {
+	// The child re-execs as `worker foreground` (alive until its dump
+	// completes) — sweep-shape for the worker sweep's identification.
+	holdSweepProcLock(t)
 	// daemonDir is global; point it at a throwaway dir rather than the
 	// real task-log dir (spawnDaemon mkdirs it and prunes old logs there).
 	reset := daemonDir

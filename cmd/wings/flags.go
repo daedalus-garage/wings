@@ -144,18 +144,19 @@ type flags struct {
 // switch on it in set below, booleans map to their field directly) and
 // whether it takes a value. The optional candidates source is the
 // completion probe's candidates for the flag's value position
-// (completion.go) — it takes the config path typed so far, since the
-// candidates (workflow ids) depend on which config's queue is addressed;
-// nil means the probe answers nothing there and the shell's file
-// completion serves the value.
+// (completion.go) — it takes the config path typed so far (the candidates
+// depend on which config's queue is addressed) and the typed line (the
+// labyrinth slugs depend on the repo positional read off it); nil means
+// the probe answers nothing there and the shell's file completion serves
+// the value.
 type flagSpec struct {
 	name       string
 	value      bool
-	candidates func(configPath string) []string
+	candidates func(configPath string, typed []string) []string
 	scope      []string
 }
 
-func workflowCompletionCandidates(_ string) []string {
+func workflowCompletionCandidates(_ string, _ []string) []string {
 	names := make([]string, 0, len(workflowRegistry))
 	for name := range workflowRegistry {
 		names = append(names, name)
@@ -164,9 +165,9 @@ func workflowCompletionCandidates(_ string) []string {
 	return names
 }
 
-func agentCompletionCandidates(_ string) []string { return config.Agents() }
+func agentCompletionCandidates(_ string, _ []string) []string { return config.Agents() }
 
-func workerTypeCompletionCandidates(_ string) []string {
+func workerTypeCompletionCandidates(_ string, _ []string) []string {
 	return []string{workerTypeDev, workerTypeTest}
 }
 
@@ -181,8 +182,8 @@ var flagTable = map[string]flagSpec{
 	"--workflow":       {name: "workflow", value: true, candidates: workflowCompletionCandidates, scope: []string{"run", "fly"}},
 	"-f":               {name: "file", value: true},
 	"--file":           {name: "file", value: true},
-	"-l":               {name: "labyrinth", value: true},
-	"--labyrinth":      {name: "labyrinth", value: true},
+	"-l":               {name: "labyrinth", value: true, scope: []string{"run", "fly"}},
+	"--labyrinth":      {name: "labyrinth", value: true, scope: []string{"run", "fly"}},
 	"-a":               {name: "append", value: true, candidates: liveWorkflowIDs, scope: []string{"run", "fly"}},
 	"--append":         {name: "append", value: true, candidates: liveWorkflowIDs, scope: []string{"run", "fly"}},
 	"-p":               {name: "prefix", value: true},
@@ -211,6 +212,20 @@ var flagTable = map[string]flagSpec{
 	"--rotate-keys":    {name: "rotate-keys"},
 	"-v":               {name: "verbose"},
 	"--verbose":        {name: "verbose"},
+}
+
+// The -l/--labyrinth candidates source is registered here rather than in
+// the literal above: labyrinthCompletionCandidates reaches positionalWords,
+// which reads flagTable, so a binding in the literal makes flagTable
+// transitively depend on itself — a package initialization cycle the
+// compiler rejects. Assigning in init runs after the var is live, leaving
+// the wiring (and the tests' entry stubs) unchanged.
+func init() {
+	for _, spelling := range []string{"-l", "--labyrinth"} {
+		s := flagTable[spelling]
+		s.candidates = labyrinthCompletionCandidates
+		flagTable[spelling] = s
+	}
 }
 
 // parseFlags extracts -c/--config and -w/--workflow (which may appear

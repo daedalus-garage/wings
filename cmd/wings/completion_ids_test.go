@@ -23,13 +23,15 @@ import (
 
 // idSourceSpy stands in for a completion id source, handing out fixed ids
 // and recording the config path each call got — the offered ids must
-// answer the queue the typed line selects.
+// answer the queue the typed line selects. source carries the widened
+// candidates signature (config path plus the typed line, ignored here) so
+// one spy rides both the live positions and the flag-value candidates.
 type idSourceSpy struct {
 	ids   []string
 	calls []string
 }
 
-func (s *idSourceSpy) source(configPath string) []string {
+func (s *idSourceSpy) source(configPath string, _ []string) []string {
 	s.calls = append(s.calls, configPath)
 	return s.ids
 }
@@ -44,7 +46,10 @@ func stubIDSources(t *testing.T, live, recent *idSourceSpy) {
 		liveWorkflowIDs = live.source
 	}
 	if recent != nil {
-		recentWorkflowIDs = recent.source
+		// recentWorkflowIDs keeps the one-argument shape — only
+		// liveWorkflowIDs and the flag-value candidates gained the typed
+		// line — so the spy rides it through an adapter.
+		recentWorkflowIDs = func(configPath string) []string { return recent.source(configPath, nil) }
 	}
 }
 
