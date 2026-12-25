@@ -437,8 +437,16 @@ func decodeRunVisibility(sa *commonpb.SearchAttributes, dc converter.DataConvert
 	if p, ok := sa.GetIndexedFields()[workflows.WingsDependsOnAttr]; ok {
 		_ = dc.FromPayload(p, &vis.DependsOn)
 	}
+	// The labyrinth task id is stamped as a keyword string (the attribute's
+	// value form), so this reader parses the number back out of the string —
+	// the same duty internal/workflows' readVis carries for the dashboard.
 	if p, ok := sa.GetIndexedFields()[workflows.WingsLabyrinthTaskAttr]; ok {
-		_ = dc.FromPayload(p, &vis.LabyrinthTaskID)
+		var v string
+		if err := dc.FromPayload(p, &v); err == nil {
+			if n, convErr := strconv.Atoi(v); convErr == nil {
+				vis.LabyrinthTaskID = n
+			}
+		}
 	}
 	return vis
 }
