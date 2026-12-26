@@ -1324,6 +1324,20 @@ testPhase:
 									return "", run.park(fmt.Sprintf("test phase exceeded %d consecutive red rounds; last failure inventory: %s",
 										maxConsecutiveRedRounds, result.Logs))
 								}
+								// A tester reply ending with the escalation marker
+								// (tests_failed.md) routes the red through the dev session
+								// instead of back into the tester: the failure is
+								// implementation-caused, and the reply itself — diagnosis
+								// plus proposed fix — is the dev round's change content.
+								// Advisory only: the streak above keeps counting, the cap
+								// stays the bounded guarantee.
+								if template.IsTestEscalationHandoff(testerReply.Text) {
+									run.logger.Info("Tester reply ended with the escalation marker; routing the red round to a dev fix round")
+									if err := run.devFixRound(testerReply.Text, touchesJail); err != nil {
+										return "", err
+									}
+									continue
+								}
 								if err := testFixRound(result, activities.ReviewResult{}); err != nil {
 									return "", err
 								}
@@ -1402,6 +1416,17 @@ testPhase:
 		if run.consecutiveRedRounds >= maxConsecutiveRedRounds {
 			return "", run.park(fmt.Sprintf("test phase exceeded %d consecutive red rounds; last failure inventory: %s",
 				maxConsecutiveRedRounds, result.Logs))
+		}
+
+		// The main loop's escalation route, same mechanic as the
+		// skill-chain red above: a marker-ending tester reply rides
+		// the dev session, not another tester round.
+		if template.IsTestEscalationHandoff(testerReply.Text) {
+			run.logger.Info("Tester reply ended with the escalation marker; routing the red round to a dev fix round")
+			if err := run.devFixRound(testerReply.Text, touchesJail); err != nil {
+				return "", err
+			}
+			continue
 		}
 
 		if err := testFixRound(result, activities.ReviewResult{}); err != nil {
