@@ -33,6 +33,7 @@ var searchAttrTypes = []struct {
 	{"WingsStartedAtAttr", WingsStartedAtAttr, "Datetime"},
 	{"WingsTaskFileAttr", WingsTaskFileAttr, "Keyword"},
 	{"WingsRepoAttr", WingsRepoAttr, "Keyword"},
+	{"WingsLabyrinthTaskAttr", WingsLabyrinthTaskAttr, "Keyword"},
 }
 
 // repoRoot walks up from the package dir to the module root — the Makefile

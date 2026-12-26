@@ -24,9 +24,9 @@ test-coverage:
 # upserts (internal/workflows visibilityChangeID: WingsStatus keyword,
 # LastActivityAt datetime, WingsDependsOn keyword; dependencyWakeupChangeID:
 # WingsStartedAt datetime; startRun's run-identity stamp: WingsTaskFile
-# keyword, WingsRepo keyword) on the default namespace. The list-guard makes
-# the rule idempotent — an already-registered attribute is left alone rather
-# than erroring, so repeated calls are safe.
+# keyword, WingsRepo keyword, WingsLabyrinthTask keyword) on the default
+# namespace. The list-guard makes the rule idempotent — an already-registered
+# attribute is left alone rather than erroring, so repeated calls are safe.
 custom-columns:
 	@temporal operator search-attribute list --namespace default | grep -qw WingsStatus || temporal operator search-attribute create --namespace default --name WingsStatus --type Keyword
 	@temporal operator search-attribute list --namespace default | grep -qw LastActivityAt || temporal operator search-attribute create --namespace default --name LastActivityAt --type Datetime
@@ -34,3 +34,4 @@ custom-columns:
 	@temporal operator search-attribute list --namespace default | grep -qw WingsStartedAt || temporal operator search-attribute create --namespace default --name WingsStartedAt --type Datetime
 	@temporal operator search-attribute list --namespace default | grep -qw WingsTaskFile || temporal operator search-attribute create --namespace default --name WingsTaskFile --type Keyword
 	@temporal operator search-attribute list --namespace default | grep -qw WingsRepo || temporal operator search-attribute create --namespace default --name WingsRepo --type Keyword
+	@temporal operator search-attribute list --namespace default | grep -qw WingsLabyrinthTask || temporal operator search-attribute create --namespace default --name WingsLabyrinthTask --type Keyword

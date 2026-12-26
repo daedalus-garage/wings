@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -267,7 +268,7 @@ func issueIDGate(issueID string) error {
 // -cli/--cli, overrides the config's jailed agent for this run. Unless
 // detach is set, it then blocks until the pipeline finishes.
 func startPipeline(cfg config.Config, configPath, workflowName, repoPath, issueID, prompt string, detach bool, branchPrefix, agent string) error {
-	return startPipelineFolders(cfg, configPath, workflowName, repoPath, issueID, prompt, "", "", "", detach, false, false, branchPrefix, agent, nil, "")
+	return startPipelineFolders(cfg, configPath, workflowName, repoPath, issueID, prompt, "", "", "", 0, detach, false, false, branchPrefix, agent, nil, "")
 }
 
 // startPipelineFolders is startPipeline with the run's validated folder
@@ -277,8 +278,9 @@ func startPipeline(cfg config.Config, configPath, workflowName, repoPath, issueI
 // its WingsTaskFile visibility attribute (Request.TaskPath), the
 // -l/--labyrinth task reference the run's workflow stamps its status from
 // (Request.LabyrinthTask; the prompt it resolves was already folded into
-// prompt by the dispatch), and, when
-// set, the workflow id the run is
+// prompt by the dispatch) beside its numeric task id
+// (Request.LabyrinthTaskID; stamped for `wings list`'s TASK column), and,
+// when set, the workflow id the run is
 // chained behind (-dep/--depends). (Split so startPipeline's existing
 // signature — and the tests pinning it — stays untouched.) The dispatch
 // itself is internal/runstart.Start (htmx-ui pt2's Q4=C seam, shared with
@@ -288,25 +290,26 @@ func startPipeline(cfg config.Config, configPath, workflowName, repoPath, issueI
 // run instead of dead-ending on the seam's refusal — and the worker
 // daemon auto-start, in the same order the preflights always ran — repo
 // confirm before anything touches a daemon file.
-func startPipelineFolders(cfg config.Config, configPath, workflowName, repoPath, issueID, prompt, taskFile, taskPath, labyrinthTask string, detach, skipPreflight, depForce bool, branchPrefix, agent string, folders []string, depends string) error {
+func startPipelineFolders(cfg config.Config, configPath, workflowName, repoPath, issueID, prompt, taskFile, taskPath, labyrinthTask string, labyrinthTaskID int, detach, skipPreflight, depForce bool, branchPrefix, agent string, folders []string, depends string) error {
 	// The cheap submit gates first, exactly where they always ran: a bad
 	// issue id or wire conflict must not cost a repo prompt or spawn a
 	// worker daemon.
 	req := runstart.Request{
-		WorkflowName:  workflowName,
-		RepoPath:      repoPath,
-		IssueID:       issueID,
-		Prompt:        prompt,
-		TaskFile:      taskFile,
-		TaskPath:      taskPath,
-		LabyrinthTask: labyrinthTask,
-		BranchPrefix:  branchPrefix,
-		Agent:         agent,
-		Folders:       folders,
-		Depends:       depends,
-		Warn:          os.Stdout,
-		SkipPreflight: skipPreflight,
-		DepForce:      depForce,
+		WorkflowName:    workflowName,
+		RepoPath:        repoPath,
+		IssueID:         issueID,
+		Prompt:          prompt,
+		TaskFile:        taskFile,
+		TaskPath:        taskPath,
+		LabyrinthTask:   labyrinthTask,
+		LabyrinthTaskID: labyrinthTaskID,
+		BranchPrefix:    branchPrefix,
+		Agent:           agent,
+		Folders:         folders,
+		Depends:         depends,
+		Warn:            os.Stdout,
+		SkipPreflight:   skipPreflight,
+		DepForce:        depForce,
 	}
 	if err := runstart.Validate(cfg, req); err != nil {
 		return err
@@ -403,13 +406,14 @@ func writeExampleConfig(dir string) error {
 
 // runVisibility is the decoded run-visibility search attributes the
 // workflow upserts (workflows.WingsStatusAttr, LastActivityAttr,
-// WingsDependsOnAttr, WingsStartedAtAttr). Named fields, so no render
-// site indexes a payload map.
+// WingsDependsOnAttr, WingsStartedAtAttr, WingsLabyrinthTaskAttr). Named
+// fields, so no render site indexes a payload map.
 type runVisibility struct {
-	Status    string
-	LastAt    time.Time
-	StartedAt time.Time
-	DependsOn string
+	Status          string
+	LastAt          time.Time
+	StartedAt       time.Time
+	DependsOn       string
+	LabyrinthTaskID int
 }
 
 // decodeRunVisibility reads the attributes from a listed execution's search
@@ -432,6 +436,17 @@ func decodeRunVisibility(sa *commonpb.SearchAttributes, dc converter.DataConvert
 	}
 	if p, ok := sa.GetIndexedFields()[workflows.WingsDependsOnAttr]; ok {
 		_ = dc.FromPayload(p, &vis.DependsOn)
+	}
+	// The labyrinth task id is stamped as a keyword string (the attribute's
+	// value form), so this reader parses the number back out of the string —
+	// the same duty internal/workflows' readVis carries for the dashboard.
+	if p, ok := sa.GetIndexedFields()[workflows.WingsLabyrinthTaskAttr]; ok {
+		var v string
+		if err := dc.FromPayload(p, &v); err == nil {
+			if n, convErr := strconv.Atoi(v); convErr == nil {
+				vis.LabyrinthTaskID = n
+			}
+		}
 	}
 	return vis
 }
@@ -508,7 +523,9 @@ func runDisplayStatus(c client.Client, info *workflow.WorkflowExecutionInfo, vis
 
 // listPipelines prints the most recent sessions on this task queue, newest
 // first. STATUS is runDisplayStatus's derivation — the same one the
-// dashboard's Runs view renders. TIME is one merged
+// dashboard's Runs view renders. TASK is the run's numeric labyrinth task
+// id (WingsLabyrinthTask, stamped for runs submitted with -l/--labyrinth)
+// and `-` when the run carries none. TIME is one merged
 // cell, and both of its halves count runtime from WingsStartedAt — the
 // dependency gate's release, the run's first moment of real work — falling
 // back to the dispatch time a run without the attribute worked from (a
@@ -535,7 +552,8 @@ func listPipelines(cfg config.Config, max int) error {
 	}
 
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "SESSION ID\tSTATUS\tDEPENDS_ON\tTIME")
+	t := newFlexTable(5, 0) // SESSION ID is the flex column
+	t.row("SESSION ID", "STATUS", "DEPENDS_ON", "TASK", "TIME")
 	dc := converter.GetDefaultDataConverter()
 	now := time.Now()
 	for _, info := range resp.GetExecutions() {
@@ -546,28 +564,33 @@ func listPipelines(cfg config.Config, max int) error {
 		if dependsOn == "" {
 			dependsOn = "-"
 		}
+		task := "-"
+		if vis.LabyrinthTaskID != 0 {
+			task = strconv.Itoa(vis.LabyrinthTaskID)
+		}
 		submitted := info.GetStartTime().AsTime()
 		workedFrom := submitted
 		if !vis.StartedAt.IsZero() {
 			workedFrom = vis.StartedAt
 		}
 		if closed := info.GetCloseTime(); closed.IsValid() {
-			fmt.Fprintf(w, "%s\t%s\t%s\t[%s | ended %s ago]\n",
-				id, status, dependsOn, dur(closed.AsTime().Sub(workedFrom)), dur(now.Sub(closed.AsTime())))
+			t.row(id, status, dependsOn, task,
+				fmt.Sprintf("[%s | ended %s ago]", dur(closed.AsTime().Sub(workedFrom)), dur(now.Sub(closed.AsTime()))))
 			continue
 		}
 		if workflows.RunStatus(vis.Status) == workflows.StatusPending {
-			fmt.Fprintf(w, "%s\t%s\t%s\t[queued | submitted %s ago]\n",
-				id, status, dependsOn, dur(now.Sub(submitted)))
+			t.row(id, status, dependsOn, task,
+				fmt.Sprintf("[queued | submitted %s ago]", dur(now.Sub(submitted))))
 			continue
 		}
 		elapsed := "-"
 		if !vis.LastAt.IsZero() {
 			elapsed = dur(now.Sub(vis.LastAt))
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t[%s | started %s ago]\n",
-			id, status, dependsOn, elapsed, dur(now.Sub(workedFrom)))
+		t.row(id, status, dependsOn, task,
+			fmt.Sprintf("[%s | started %s ago]", elapsed, dur(now.Sub(workedFrom))))
 	}
+	t.flush(w)
 	return w.Flush()
 }
 
@@ -786,6 +809,11 @@ func continuePipeline(cfg config.Config, workflowID, prompt string, detach bool,
 		// labyrinth project.
 		LabyrinthTask:    prev.LabyrinthTask,
 		LabyrinthProject: prev.LabyrinthProject,
+		// The numeric task id rides beside the inherited ref: the
+		// continued run's WingsLabyrinthTask attribute keeps naming the
+		// original run's labyrinth task in `wings list`'s TASK column,
+		// frozen at start like the fields around it.
+		LabyrinthTaskID: prev.LabyrinthTaskID,
 		// The continued run keeps the policy the aborted attempt started
 		// with — its contract, frozen at start.
 		AllowedPaths: prev.AllowedPaths,

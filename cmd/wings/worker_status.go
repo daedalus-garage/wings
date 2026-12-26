@@ -39,7 +39,8 @@ func workerStatusAll() error {
 	}
 	sort.Strings(names)
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "WORKER\tSTATE\tVERSION\tSTARTED\tAPI\tCONFIG\tCODE PATH\tLOG")
+	t := newFlexTable(8, 6, 7) // CODE PATH and LOG are the flex columns
+	t.row("WORKER", "STATE", "VERSION", "STARTED", "API", "CONFIG", "CODE PATH", "LOG")
 	for _, name := range names {
 		pidFile, logFile, _ := daemonPaths(name)
 		state := "not running"
@@ -64,10 +65,11 @@ func workerStatusAll() error {
 		if conf == "" {
 			shown = "(no config record)"
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", name, state,
+		t.row(name, state,
 			workerVersion(name, versionPid, versionLive), workerStarted(name, versionPid, versionLive),
 			providerStatus(conf), shown, workerCodePath(conf), logFile)
 	}
+	t.flush(w)
 	if err := w.Flush(); err != nil {
 		return err
 	}

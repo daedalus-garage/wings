@@ -25,12 +25,13 @@ import (
 // upsert carries one dependency workflow id, the shape production use
 // settled.
 var searchAttributes = map[string]enums.IndexedValueType{
-	WingsStatusAttr:    enums.INDEXED_VALUE_TYPE_KEYWORD,
-	LastActivityAttr:   enums.INDEXED_VALUE_TYPE_DATETIME,
-	WingsDependsOnAttr: enums.INDEXED_VALUE_TYPE_KEYWORD,
-	WingsStartedAtAttr: enums.INDEXED_VALUE_TYPE_DATETIME,
-	WingsTaskFileAttr:  enums.INDEXED_VALUE_TYPE_KEYWORD,
-	WingsRepoAttr:      enums.INDEXED_VALUE_TYPE_KEYWORD,
+	WingsStatusAttr:        enums.INDEXED_VALUE_TYPE_KEYWORD,
+	LastActivityAttr:       enums.INDEXED_VALUE_TYPE_DATETIME,
+	WingsDependsOnAttr:     enums.INDEXED_VALUE_TYPE_KEYWORD,
+	WingsStartedAtAttr:     enums.INDEXED_VALUE_TYPE_DATETIME,
+	WingsTaskFileAttr:      enums.INDEXED_VALUE_TYPE_KEYWORD,
+	WingsRepoAttr:          enums.INDEXED_VALUE_TYPE_KEYWORD,
+	WingsLabyrinthTaskAttr: enums.INDEXED_VALUE_TYPE_KEYWORD,
 }
 
 // searchAttributeNamespace is the namespace every registration targets:

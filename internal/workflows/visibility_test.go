@@ -2,6 +2,7 @@ package workflows
 
 import (
 	"context"
+	"strconv"
 	"testing"
 	"time"
 
@@ -26,6 +27,8 @@ type visSnapshot struct {
 	HasTask   bool
 	Repo      string
 	HasRepo   bool
+	TaskID    int
+	HasTaskID bool
 }
 
 // readVis reads the attributes from the executing workflow's info — the
@@ -62,6 +65,18 @@ func readVis(ctx workflow.Context) visSnapshot {
 		var v string
 		if err := dc.FromPayload(p, &v); err == nil {
 			s.Repo, s.HasRepo = v, true
+		}
+	}
+	// The labyrinth task id is stamped as a keyword string (the attribute's
+	// value form), so this reader parses the number back out of the string —
+	// cmd/wings' decodeRunVisibility carries the same duty for the list
+	// table.
+	if p, ok := fields[WingsLabyrinthTaskAttr]; ok {
+		var v string
+		if err := dc.FromPayload(p, &v); err == nil {
+			if n, convErr := strconv.Atoi(v); convErr == nil {
+				s.TaskID, s.HasTaskID = n, true
+			}
 		}
 	}
 	return s

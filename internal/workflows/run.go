@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -626,6 +627,13 @@ func startRun(ctx workflow.Context, input PipelineInput) (*pipelineRun, func(), 
 		workflow.UpsertSearchAttributes(ctx, map[string]interface{}{WingsRepoAttr: input.RepoPath})
 		if input.TaskFile != "" {
 			workflow.UpsertSearchAttributes(ctx, map[string]interface{}{WingsTaskFileAttr: input.TaskFile})
+		}
+		// The -l run's numeric labyrinth task id (`wings list`'s TASK
+		// column), stamped only when set — never an empty keyword —
+		// input-conditioned like the stamps above, so replay re-derives
+		// the same value with no fresh marker.
+		if input.LabyrinthTaskID != 0 {
+			workflow.UpsertSearchAttributes(ctx, map[string]interface{}{WingsLabyrinthTaskAttr: strconv.Itoa(input.LabyrinthTaskID)})
 		}
 	}
 	if input.DependsOn != "" {
