@@ -1754,6 +1754,288 @@ func TestFeatureDevWorkflowRedStreakCapParks(t *testing.T) {
 	env.AssertExpectations(t)
 }
 
+// TestFeatureDevWorkflowEscalationMarkerRoutesDevRound pins the
+// test-phase escalation hand-off: a post-entry red whose tester reply
+// ends with the TEST-ESCALATION HANDOFF marker (tests_failed.md's
+// implementation-caused contract) routes the red through the run's dev
+// session — the reply itself, diagnosis plus proposed fix, rides the dev
+// fix prompt — instead of looping back into another tester round. The
+// entry red ahead of it keeps the ordinary route (the classification's
+// changes-requested verdict rides the tester's fix round); that fix
+// round's marker is what the next red's check reads.
+func TestFeatureDevWorkflowEscalationMarkerRoutesDevRound(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	// The tester's fix-round reply: the diagnosis and the one-site fix,
+	// ending with the bolded marker exactly as tests_failed.md instructs.
+	escalation := "The failure is implementation-caused: decodeRunVisibility decodes a JSON-string payload into an int field, and no test change can fix that. The one-site fix belongs to the implementing session.\n\n**TEST-ESCALATION HANDOFF**"
+
+	rec := &agentRecorder{env: env, script: []agentStep{
+		{result: activities.AgentRunResult{Text: "stub agent output", SessionID: "dev-sess"}},        // implement
+		{result: activities.AgentRunResult{Text: "wrote the suite", SessionID: "test-sess"}},         // tests
+		{result: activities.AgentRunResult{Text: escalation, SessionID: "test-sess"}},                // tests-fix: the entry red's fix, escalating
+		{result: activities.AgentRunResult{Text: "applied the one-site fix", SessionID: "dev-sess"}}, // the escalation's dev round
+	}}
+	rec.record()
+
+	rev := &reviewerRecorder{env: env, script: []reviewStep{
+		// The entry classification routes changes-requested: the entry red
+		// still reaches the tester with its directives.
+		{result: activities.ReviewResult{Comments: "TestBoom is intended-new: update it to the renamed handler."}},
+		{result: activities.ReviewResult{Approved: true}}, // the post-escalation code gate
+		{result: activities.ReviewResult{Approved: true}}, // the green test review
+	}}
+	rev.record()
+
+	_, suiteRec := stubTestPhase(env)
+	suiteRec.script = []suiteStep{
+		{result: activities.TestResult{Passed: true, Logs: "ok"}},                                 // preflight baseline
+		{result: activities.TestResult{Passed: false, Logs: "--- FAIL: TestBoom\nboom"}},          // the entry red: classified, routed to the tester
+		{result: activities.TestResult{Passed: false, Logs: "--- FAIL: TestDecode\nbad payload"}}, // the post-entry red: the escalation route
+		{result: activities.TestResult{Passed: true, Logs: "ok"}},                                 // green after the dev round
+		{result: activities.TestResult{Passed: true, Logs: "ok"}},                                 // the code gate's own suite evidence
+	}
+
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("wings/issue-42-3", nil).Once()
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	// Agent rounds: implement, tests, tests-fix (the classified entry red),
+	// and the escalation's dev round — the second red never reached the
+	// tester again.
+	if len(rec.inputs) != 4 {
+		t.Fatalf("agent ran %d times, want 4 (implement, tests, tests-fix, dev-fix)", len(rec.inputs))
+	}
+	if rec.inputs[2].Role != activities.RoleTest {
+		t.Errorf("entry red's fix round Role = %q, want %q (the classified entry red routes to the tester as before)", rec.inputs[2].Role, activities.RoleTest)
+	}
+	dev := rec.inputs[3]
+	if dev.Role != activities.RoleDev {
+		t.Errorf("escalation round Role = %q, want %q — the marker-ending reply routes the red to the dev session, not another tester round", dev.Role, activities.RoleDev)
+	}
+	if dev.SessionID != "dev-sess" {
+		t.Errorf("escalation round SessionID = %q, want the run's dev session resumed", dev.SessionID)
+	}
+	if !strings.Contains(dev.Prompt, "Code review feedback on your implementation:") ||
+		!strings.Contains(dev.Prompt, "decodeRunVisibility decodes a JSON-string payload") {
+		t.Errorf("dev round prompt %q should carry the tester's escalation reply (diagnosis plus proposed fix)", dev.Prompt)
+	}
+	if strings.Contains(dev.Prompt, "Tests failed with output:") {
+		t.Errorf("dev round prompt %q should not be the tester's fix prompt", dev.Prompt)
+	}
+	// Reviewer rounds: the entry classification, the post-escalation code
+	// gate, the green test review — no reviewer rode the escalation red.
+	if len(rev.inputs) != 3 {
+		t.Fatalf("reviewer ran %d times, want 3 (triage, code gate, test review)", len(rev.inputs))
+	}
+	if got := rev.inputs[0].Role; got != activities.RoleTriage {
+		t.Errorf("first reviewer round Role = %q, want %q", got, activities.RoleTriage)
+	}
+	if got := rev.inputs[1].Role; got != activities.RoleDevReview {
+		t.Errorf("post-escalation code gate Role = %q, want %q (the dev round's fix is reviewed after the suite validated it)", got, activities.RoleDevReview)
+	}
+	if got := rev.inputs[2].Role; got != activities.RoleTestReview {
+		t.Errorf("final review Role = %q, want %q", got, activities.RoleTestReview)
+	}
+	// Suite: baseline, the two reds, the post-dev-round green, the code
+	// gate's own evidence.
+	if len(suiteRec.runs) != 5 {
+		t.Errorf("suite ran %d times, want 5 (baseline, entry red, escalation red, green, code-gate evidence)", len(suiteRec.runs))
+	}
+	env.AssertExpectations(t)
+}
+
+// TestFeatureDevWorkflowMarkerlessRedKeepsTesterRound pins the escalation
+// route's negative face at the same site: a post-entry red whose tester
+// reply does not end with the marker keeps today's routing — the tester's
+// logs-only fix round — and no dev round is spent on it. Only the marker
+// tail gates the route; a reply that merely discusses implementation
+// causes routes to the tester exactly as before.
+func TestFeatureDevWorkflowMarkerlessRedKeepsTesterRound(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	rec := &agentRecorder{env: env, script: []agentStep{
+		{result: activities.AgentRunResult{Text: "stub agent output", SessionID: "dev-sess"}},                                // implement
+		{result: activities.AgentRunResult{Text: "wrote the suite", SessionID: "test-sess"}},                                 // tests
+		{result: activities.AgentRunResult{Text: "updated the failing test", SessionID: "test-sess"}},                        // tests-fix: the entry red's fix, no marker
+		{result: activities.AgentRunResult{Text: "adjusted the assertion to the intended behavior", SessionID: "test-sess"}}, // the second red's fix: tester again
+	}}
+	rec.record()
+
+	rev := &reviewerRecorder{env: env, script: []reviewStep{
+		{result: activities.ReviewResult{Comments: "TestBoom is intended-new: update it to the renamed handler."}}, // the entry classification: changes-requested
+		{result: activities.ReviewResult{Approved: true}},                                                          // the code gate on the green round
+		{result: activities.ReviewResult{Approved: true}},                                                          // the green test review
+	}}
+	rev.record()
+
+	_, suiteRec := stubTestPhase(env)
+	suiteRec.script = []suiteStep{
+		{result: activities.TestResult{Passed: true, Logs: "ok"}},                          // preflight baseline
+		{result: activities.TestResult{Passed: false, Logs: "--- FAIL: TestBoom\nboom"}},   // the entry red: classified, routed to the tester
+		{result: activities.TestResult{Passed: false, Logs: "--- FAIL: TestFlaky\nflaky"}}, // the post-entry red: the tester's fix round
+		{result: activities.TestResult{Passed: true, Logs: "ok"}},                          // green after the fix
+		{result: activities.TestResult{Passed: true, Logs: "ok"}},                          // the code gate's own suite evidence
+	}
+
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("wings/issue-42-3", nil).Once()
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	// Agent rounds: implement, tests, and two tester fix rounds — the
+	// marker-less red went back to the tester, no dev round spent.
+	if len(rec.inputs) != 4 {
+		t.Fatalf("agent ran %d times, want 4 (implement, tests, tests-fix, tests-fix)", len(rec.inputs))
+	}
+	devRounds := 0
+	for i, in := range rec.inputs {
+		if in.Role == activities.RoleDev {
+			devRounds++
+		}
+		if i > 0 && in.Role != activities.RoleTest {
+			t.Errorf("agent round %d Role = %q, want %q (every round after the implement round is the tester's)", i, in.Role, activities.RoleTest)
+		}
+	}
+	if devRounds != 1 {
+		t.Errorf("dev rounds = %d, want 1 (the implement round only — a marker-less red must not reach the dev session)", devRounds)
+	}
+	fixPrompt := rec.inputs[3].Prompt
+	if !strings.Contains(fixPrompt, "Tests failed with output:") || !strings.Contains(fixPrompt, "--- FAIL: TestFlaky") {
+		t.Errorf("second fix prompt %q should carry the failing round's output to the tester", fixPrompt)
+	}
+	// Reviewer rounds: the entry classification, the code gate, the green
+	// test review — the post-entry red engaged no reviewer, as before.
+	if len(rev.inputs) != 3 {
+		t.Fatalf("reviewer ran %d times, want 3 (triage, code gate, test review)", len(rev.inputs))
+	}
+	if len(suiteRec.runs) != 5 {
+		t.Errorf("suite ran %d times, want 5 (baseline, entry red, post-entry red, green, code-gate evidence)", len(suiteRec.runs))
+	}
+	env.AssertExpectations(t)
+}
+
+// TestFeatureDevWorkflowEscalationRedsStillParkAtCap pins the bound the
+// escalation route may not buy a way around: the route is advisory, the
+// red streak keeps counting across escalating rounds, and the eighth
+// consecutive red parks the run with the failure inventory even when
+// every round escalated to the dev session. The park precedes the ninth
+// red's fix; the attempt's work is preserved (cleanup, no finalize).
+func TestFeatureDevWorkflowEscalationRedsStillParkAtCap(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	// The tester escalates from its opener on — every reply it owns ends
+	// with the marker, and the dev rounds' answers never reset the
+	// tester-reply tracking, so every post-entry red re-reads the marker.
+	escalation := "The failure is implementation-caused: the handler drops the error path, and no test change can fix that. The fix belongs to the implementing session.\n\n**TEST-ESCALATION HANDOFF**"
+
+	rec := &agentRecorder{env: env, script: []agentStep{
+		{result: activities.AgentRunResult{Text: "stub agent output", SessionID: "dev-sess"}}, // implement
+		{result: activities.AgentRunResult{Text: escalation, SessionID: "test-sess"}},         // tests: escalating from the opener
+		{result: activities.AgentRunResult{Text: escalation, SessionID: "test-sess"}},         // tests-fix: the entry red's fix, escalating
+	}}
+	for i := 0; i < 7; i++ {
+		rec.script = append(rec.script, agentStep{
+			result: activities.AgentRunResult{Text: "applied a dev-side fix", SessionID: "dev-sess"}, // one dev round per post-entry red before the park
+		})
+	}
+	rec.record()
+
+	// The entry classification engages the reviewer once (changes-requested,
+	// the zero verdict — the directives ride the first fix round); every
+	// escalating red rides the dev session with no reviewer in between.
+	rev := &reviewerRecorder{env: env, maybe: true, script: []reviewStep{
+		{result: activities.ReviewResult{}},
+	}}
+	rev.record()
+
+	_, suiteRec := stubTestPhase(env)
+	// Green preflight baseline, the classified entry red, then eight
+	// post-entry red rounds — the eighth parks before its fix.
+	script := []suiteStep{{result: activities.TestResult{Passed: true, Logs: "ok"}}}
+	for i := 1; i <= 9; i++ {
+		script = append(script, suiteStep{result: activities.TestResult{
+			Passed: false,
+			Logs:   fmt.Sprintf("--- FAIL: TestEscalated (round %d)", i),
+		}})
+	}
+	suiteRec.script = script
+
+	var cleanupCount int
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) { cleanupCount++ }).
+		Return(nil).Once()
+
+	// If the cap regressed, the repeating escalation route would feed this
+	// loop forever — bound the test so the regression fails fast instead of
+	// hanging until the go-test timeout.
+	env.SetTestTimeout(30 * time.Second)
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+
+	err := env.GetWorkflowError()
+	if err == nil {
+		t.Fatal("want workflow error from the red-streak cap parking the run")
+	}
+	for _, want := range []string{
+		ErrAwaitingMaintainer.Error(),
+		"test phase exceeded 8 consecutive red rounds",
+		"last failure inventory:",
+		"--- FAIL: TestEscalated (round 9)",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("park error %q should contain %q", err, want)
+		}
+	}
+	// Agent rounds: implement, tests, the classified entry red's tests-fix,
+	// and one dev round per post-entry red except the last — the park
+	// precedes the ninth red's fix.
+	if len(rec.inputs) != 10 {
+		t.Errorf("agent ran %d times, want 10 (implement + tests + tests-fix + 7 dev escalation rounds; none after the park)", len(rec.inputs))
+	}
+	for i, in := range rec.inputs[3:] {
+		if in.Role != activities.RoleDev {
+			t.Errorf("escalation round %d Role = %q, want %q", i+3, in.Role, activities.RoleDev)
+		}
+		if in.SessionID != "dev-sess" {
+			t.Errorf("escalation round %d SessionID = %q, want the run's dev session resumed", i+3, in.SessionID)
+		}
+		if !strings.Contains(in.Prompt, "the handler drops the error path") {
+			t.Errorf("escalation round %d prompt %q should carry the tester's escalation reply", i+3, in.Prompt)
+		}
+	}
+	// The classification is the only reviewer round: the escalating loop is
+	// ungated, every red going straight to the dev session.
+	if len(rev.inputs) != 1 {
+		t.Errorf("reviewer ran %d times, want 1 (the entry classification only)", len(rev.inputs))
+	}
+	if len(rev.inputs) == 1 && rev.inputs[0].Role != activities.RoleTriage {
+		t.Errorf("the one reviewer round Role = %q, want %q", rev.inputs[0].Role, activities.RoleTriage)
+	}
+	if len(suiteRec.runs) != 10 {
+		t.Errorf("suite ran %d times, want 10 (baseline + 9 red rounds)", len(suiteRec.runs))
+	}
+	if cleanupCount != 1 {
+		t.Errorf("cleanup ran %d times, want 1 (the attempt's work is preserved for continue)", cleanupCount)
+	}
+	env.AssertExpectations(t)
+}
+
 // TestFeatureDevWorkflowTriageInconclusiveParks pins the classification's
 // no-route verdicts: an unrouted red may not proceed, so every non-routing
 // outcome parks for the maintainer — an APPROVED verdict (a classification
