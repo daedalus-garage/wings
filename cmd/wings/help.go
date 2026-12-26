@@ -258,17 +258,17 @@ FLAGS
                           approved, then starts its worktree from the
                           dependency's preserved branch (the opening prompt
                           stays a fresh task, not a continuation). A dependency
-                          that stops without approval (failed, parked,
-                          canceled, timed out, wiped) fails the run before
-                          anything was started — unless the config's
-                          dependency section releases it: a fallback_branch
-                          (default: the branch you submitted from; an
-                          explicitly named branch is verified to exist at
-                          submit) plus the
-                          skip flags (each off by default) turn that
-                          refusal into a release onto the fallback branch; a
-                          paused dependency is never skipped — the gate waits
-                          ("temporal workflow unpause" resumes it). Chains
+                          that stops without approval — failed, parked,
+                          canceled, timed out, wiped — releases the run by
+                          default: it starts its worktree from the
+                          dependency's fallback branch (the branch you
+                          submitted from, or the config's explicit
+                          fallback_branch, verified to exist at submit).
+                          skip_<state>: false in the dependency config
+                          refuses that state; --dep-skip=false refuses them
+                          all; a paused dependency is never skipped — the
+                          gate waits ("temporal workflow unpause" resumes
+                          it). Chains
                           compose (run-c depends
                           on run-b, which depends on run-a); a dependency that
                           is already approved at submit skips the wait
@@ -288,12 +288,13 @@ FLAGS
                           only — unlike -f/--file it never replaces the
                           "<prompt>" argument and carries no folder grants.
                           Fresh runs only — rejected in append mode.
-  -dep-force, --dep-force Release this one chain past a dependency that
-                          already stopped without approval — parked, failed,
-                          timed out, canceled, terminated — whatever the
-                          config's skip flags say (the fallback branch is
-                          resolved even with the dependency section disabled,
-                          since a forced release needs somewhere to land). A
+  -dep-skip, --dep-skip   The chain's per-run release knob: bare or =true
+                          releases past a stopped dependency — the default
+                          the config's skip flags carry too — while =false
+                          refuses every stopped state (parked, failed,
+                          timed out, canceled, terminated), overriding the
+                          config's per-state skip keys while present, and
+                          the run stops canceled at its gate instead. A
                           vanished dependency id still refuses — that is a
                           broken submit, not a state to move past. Requires
                           -dep/--depends; fresh runs only — rejected in
@@ -305,8 +306,9 @@ FLAGS
                           run's stated premise, and the flow's own suite
                           gating is the expected route for the fix it calls
                           for. Landing the run still requires a green suite:
-                          finalize is unchanged. Default runs (no flag) park on
-                          a red baseline, as before. Fresh runs only —
+                          finalize is unchanged. Default runs (no flag) stop
+                          canceled on a red baseline — the suite must be
+                          green before a session starts. Fresh runs only —
                           rejected in append mode.
   -f, --file <path>       Read the task description from a file. A glob pattern
                           (e.g. notes/*.md) expands to every matching file,

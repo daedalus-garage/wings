@@ -598,6 +598,9 @@ func TestStartDispatch(t *testing.T) {
 			t.Fatalf("Start(dep): %v", err)
 		}
 		in := dispatchInput(t, fake.starts[0])
+		if in.DepSkip != nil {
+			t.Errorf("input DepSkip = %v, want nil — an absent --dep-skip leaves the knob unset, the gate reading the config's own posture", in.DepSkip)
+		}
 		if in.Dependency.FallbackBranch != "main" {
 			t.Errorf("input fallback branch = %q, want the invocation branch main", in.Dependency.FallbackBranch)
 		}
@@ -634,11 +637,11 @@ func TestStartDispatch(t *testing.T) {
 		}
 	})
 
-	t.Run("a forced chain resolves the fallback even with the section disabled", func(t *testing.T) {
-		// `run -dep-force` must release past a stop with somewhere to land,
-		// so the submit resolves the invocation branch whatever the section
-		// says — and the force flag itself travels in the workflow input,
-		// where the gate applies it.
+	t.Run("the dep-skip knob travels and the fallback resolves even with the section disabled", func(t *testing.T) {
+		// The fallback branch is resolved for every chained run — the
+		// release default is on, a disabled section included — and the
+		// submit's --dep-skip travels in the workflow input, where the gate
+		// applies it.
 		repo := gitRepo(t, "main")
 		fake := &fakeFrontend{describes: map[string]*workflowservice.DescribeWorkflowExecutionResponse{
 			"startq-dep": describeRunning("startq-dep", "startq"),
@@ -649,16 +652,17 @@ func TestStartDispatch(t *testing.T) {
 
 		req := valid(repo)
 		req.Depends = "startq-dep"
-		req.DepForce = true
+		on := true
+		req.DepSkip = &on
 		if _, err := Start(cfg, req); err != nil {
-			t.Fatalf("Start(forced dep): %v", err)
+			t.Fatalf("Start(dep): %v", err)
 		}
 		in := dispatchInput(t, fake.starts[0])
-		if !in.DepForce {
-			t.Error("input DepForce = false, want the submit's force carried into the workflow")
+		if in.DepSkip == nil || !*in.DepSkip {
+			t.Error("input DepSkip = nil/false, want the submit's skip knob carried into the workflow")
 		}
 		if in.Dependency.FallbackBranch != "main" {
-			t.Errorf("input fallback branch = %q, want the invocation branch main — a forced release needs somewhere to land", in.Dependency.FallbackBranch)
+			t.Errorf("input fallback branch = %q, want the invocation branch main — the release needs somewhere to land", in.Dependency.FallbackBranch)
 		}
 	})
 
@@ -1031,16 +1035,18 @@ func describeRunning(id, queue string) *workflowservice.DescribeWorkflowExecutio
 // table: a self-reference and a genuinely absent id are usage errors (the
 // latter — and only that — as ErrDependencyNotFound); a foreign-queue id is
 // refused; anything in flight (running, continued, paused) passes; an
-// approved completion passes; a terminal stop without approval is the
-// broken-chain refusal unless the config is in release posture or the
-// submit carries `run -dep-force` (which waives the already-broken
-// refusals but is not a license for a broken submit — an absent id and a
-// foreign queue refuse under force too); a parked completion is broken in
-// gate posture even though Temporal calls it Completed; and a server
-// failure that is not absence comes back plainly, never dressed as the
-// usage error.
+// approved completion passes; a terminal stop without approval releases
+// under the default knob — every stopped state, a zero section included,
+// since the knob's default is on — and refuses only when the knob says so:
+// an explicit --dep-skip=false globally, a skip_<state>: false per state,
+// or a section left disabled with the arg absent. A vanished id and
+// a foreign queue refuse under every knob — the arg is not a license for a
+// broken submit — and a server failure that is not absence comes back
+// plainly, never dressed as the usage error.
 func TestPreflightDependency(t *testing.T) {
 	parkedResult := workflows.ParkedResult("reviewer halted the run")
+	on := true
+	off := false
 
 	// greenCloseEvent builds the close event of a workflow completing with
 	// out as its result — the outcome read resolves through it.
@@ -1076,28 +1082,34 @@ func TestPreflightDependency(t *testing.T) {
 		depQueue  string
 		status    enums.WorkflowExecutionStatus
 		result    string
-		release   bool // cfg.Dependency.FallbackBranch preset → release posture
-		force     bool // the submit's -dep-force
+		skip      *bool                          // the submit's --dep-skip
+		mutate    func(*config.DependencyConfig) // config posture beyond the default
 		wantErr   string
 		wantUsage bool // ErrDependencyNotFound expected
 	}{
-		{"a running dependency passes", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, "", false, false, "", false},
-		{"a continued dependency passes", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW, "", false, false, "", false},
-		{"a paused dependency passes", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_PAUSED, "", false, false, "", false},
-		{"an approved completion passes", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_COMPLETED, "main", false, false, "", false},
-		{"a parked completion is a broken chain in gate posture", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_COMPLETED, parkedResult, false, false, "completed parked", false},
-		{"a parked completion releases in release posture", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_COMPLETED, parkedResult, true, false, "", false},
-		{"a failed dependency is a broken chain in gate posture", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_FAILED, "", false, false, "Failed", false},
-		{"a failed dependency releases in release posture", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_FAILED, "", true, false, "", false},
-		{"a canceled dependency is a broken chain in gate posture", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_CANCELED, "", false, false, "Canceled", false},
-		{"a foreign-queue dependency is refused", "startq-dep", "otherq", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, "", true, false, "task queue", false},
-		{"an absent dependency is the usage error", "startq-dep", "", 0, "", false, false, "not found", true},
-		{"force releases a parked completion in gate posture", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_COMPLETED, parkedResult, false, true, "", false},
-		{"force releases a failed dependency in gate posture", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_FAILED, "", false, true, "", false},
-		{"force releases a canceled dependency in gate posture", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_CANCELED, "", false, true, "", false},
-		{"force releases a timed-out dependency in gate posture", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_TIMED_OUT, "", false, true, "", false},
-		{"force does not license an absent id", "startq-dep", "", 0, "", false, true, "not found", true},
-		{"force does not license a foreign queue", "startq-dep", "otherq", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, "", false, true, "task queue", false},
+		{"a running dependency passes", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, "", nil, nil, "", false},
+		{"a continued dependency passes", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW, "", nil, nil, "", false},
+		{"a paused dependency passes", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_PAUSED, "", nil, nil, "", false},
+		{"an approved completion passes", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_COMPLETED, "main", nil, nil, "", false},
+		{"a parked completion releases under the default knob", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_COMPLETED, parkedResult, nil, nil, "", false},
+		{"a failed dependency releases under the default knob", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_FAILED, "", nil, nil, "", false},
+		{"a canceled dependency releases under the default knob", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_CANCELED, "", nil, nil, "", false},
+		{"a timed-out dependency releases under the default knob", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_TIMED_OUT, "", nil, nil, "", false},
+		{"a terminated dependency releases under the default knob", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_TERMINATED, "", nil, nil, "", false},
+		{"an explicit dep-skip=true releases a failed dependency", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_FAILED, "", &on, nil, "", false},
+		{"an explicit dep-skip=true releases past a disabled section", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_FAILED, "", &on, func(d *config.DependencyConfig) { d.Enabled = &off }, "", false},
+		{"--dep-skip=false refuses a failed dependency", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_FAILED, "", &off, nil, "Failed", false},
+		{"--dep-skip=false refuses a canceled dependency", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_CANCELED, "", &off, nil, "Canceled", false},
+		{"--dep-skip=false refuses a timed-out dependency", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_TIMED_OUT, "", &off, nil, "already broken", false},
+		{"--dep-skip=false refuses a parked completion", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_COMPLETED, parkedResult, &off, nil, "completed parked", false},
+		{"skip_failed: false refuses a failed dependency", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_FAILED, "", nil, func(d *config.DependencyConfig) { d.SkipFailed = &off }, "Failed", false},
+		{"skip_parked: false refuses a parked completion", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_COMPLETED, parkedResult, nil, func(d *config.DependencyConfig) { d.SkipParked = &off }, "completed parked", false},
+		{"a disabled section refuses a failed dependency", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_FAILED, "", nil, func(d *config.DependencyConfig) { d.Enabled = &off }, "Failed", false},
+		{"a disabled section refuses a parked completion", "startq-dep", "startq", enums.WORKFLOW_EXECUTION_STATUS_COMPLETED, parkedResult, nil, func(d *config.DependencyConfig) { d.Enabled = &off }, "completed parked", false},
+		{"a foreign-queue dependency is refused", "startq-dep", "otherq", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, "", nil, nil, "task queue", false},
+		{"the knob does not license a foreign queue", "startq-dep", "otherq", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, "", &on, nil, "task queue", false},
+		{"an absent dependency is the usage error", "startq-dep", "", 0, "", nil, nil, "not found", true},
+		{"the knob does not license an absent id", "startq-dep", "", 0, "", &on, nil, "not found", true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -1111,11 +1123,11 @@ func TestPreflightDependency(t *testing.T) {
 				}
 			}
 			cfg := startFake(t, fake)
-			if c.release {
-				cfg.Dependency.FallbackBranch = "main"
+			if c.mutate != nil {
+				c.mutate(&cfg.Dependency)
 			}
 
-			err := PreflightDependency(mustClient(t, cfg), cfg, "startq-new", "startq-dep", c.force)
+			err := PreflightDependency(mustClient(t, cfg), cfg, "startq-new", "startq-dep", c.skip)
 			if c.wantErr == "" {
 				if err != nil {
 					t.Fatalf("PreflightDependency() = %v, want nil", err)
@@ -1134,7 +1146,7 @@ func TestPreflightDependency(t *testing.T) {
 	t.Run("a run cannot depend on itself", func(t *testing.T) {
 		fake := &fakeFrontend{}
 		cfg := startFake(t, fake)
-		err := PreflightDependency(mustClient(t, cfg), cfg, "startq-self", "startq-self", false)
+		err := PreflightDependency(mustClient(t, cfg), cfg, "startq-self", "startq-self", nil)
 		if err == nil || !strings.Contains(err.Error(), "own id") {
 			t.Fatalf("PreflightDependency(self) = %v, want the self-reference refusal", err)
 		}
@@ -1150,7 +1162,7 @@ func TestPreflightDependency(t *testing.T) {
 		// that just failed.
 		fake := &fakeFrontend{describeFailure: status.Error(codes.Unavailable, "frontend down")}
 		cfg := startFake(t, fake)
-		err := PreflightDependency(mustClient(t, cfg), cfg, "startq-new", "startq-dep", false)
+		err := PreflightDependency(mustClient(t, cfg), cfg, "startq-new", "startq-dep", nil)
 		if err == nil {
 			t.Fatal("PreflightDependency(failing server) = nil, want an error")
 		}

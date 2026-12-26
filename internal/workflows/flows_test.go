@@ -960,15 +960,19 @@ func TestFlowsParkOnNeedsMaintainer(t *testing.T) {
 	}
 }
 
-// TestFlowsPreflightGateParksOnRedBaseline pins the gate itself: a suite
-// that is red on the untouched worktree parks the run before any session
-// starts — no agent or reviewer round runs, the baseline ran once in the
-// run's own worktree, and the park names the command whose baseline failed.
+// TestFlowsPreflightGateStopsCanceledOnRedBaseline pins the gate itself: a
+// suite that is red on the untouched worktree stops the run canceled before
+// any session starts — no agent or reviewer round runs, the baseline ran
+// once in the run's own worktree, and the stop's reason names the command
+// whose baseline failed. The stop is Temporal Canceled (the
+// canceled-category application error surfacing as a cancellation close,
+// not the raw failure shape the error text of a park would leave) — no
+// park waits for a maintainer that is not coming; the work is a re-submit.
 // (Investigate's exemption is pinned by its own tests: they complete with
 // no test-phase mocks at all, which a gate there would fail on. Test-only's
 // identity exemption — the gate opens for it by construction — is pinned by
 // TestTestOnlyWorkflowOpensOnRedBaseline below.)
-func TestFlowsPreflightGateParksOnRedBaseline(t *testing.T) {
+func TestFlowsPreflightGateStopsCanceledOnRedBaseline(t *testing.T) {
 	flows := []struct {
 		name string
 		fn   func(workflowContext, PipelineInput) (string, error)
@@ -1008,13 +1012,15 @@ func TestFlowsPreflightGateParksOnRedBaseline(t *testing.T) {
 				t.Fatal("want workflow error from a red preflight baseline")
 			}
 			for _, want := range []string{
-				ErrAwaitingMaintainer.Error(),
 				"preflight gate failed — the suite must be green before a session starts:",
 				"go test ./...",
 			} {
 				if !strings.Contains(err.Error(), want) {
-					t.Errorf("park error %q should contain %q", err, want)
+					t.Errorf("stop error %q should contain %q", err, want)
 				}
+			}
+			if strings.Contains(err.Error(), ErrAwaitingMaintainer.Error()) {
+				t.Errorf("stop error %q should not carry the park marker — a red baseline stops the run canceled, nothing waits for a maintainer", err)
 			}
 			if agentCalls != 0 || reviewCalls != 0 {
 				t.Errorf("agent ran %d times, reviewer %d — want 0 and 0 (no session may start on a red baseline)",
@@ -1024,11 +1030,103 @@ func TestFlowsPreflightGateParksOnRedBaseline(t *testing.T) {
 				t.Errorf("suite runs = %+v, want one baseline run in the run's own worktree", suiteRec.runs)
 			}
 			if cleanupCount != 1 {
-				t.Errorf("cleanup ran %d times, want 1 (the untouched worktree is preserved for continue)", cleanupCount)
+				t.Errorf("cleanup ran %d times, want 1 (the gate's worktree bookkeeping still runs on the stop)", cleanupCount)
 			}
 			env.AssertExpectations(t)
 		})
 	}
+
+	// The worker registers every flow through CompleteGreen, and the
+	// canceled stop is one of the wrapper's own terminal stamps: the red
+	// baseline ends with WingsStatus canceled — the same stamp a canceled
+	// dependency chain closes with — rather than the failed stamp every
+	// other non-park error gets.
+	t.Run("the terminal stamp reads canceled behind CompleteGreen", func(t *testing.T) {
+		env := newTestEnv(t)
+		env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+			Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+		var agentCalls, reviewCalls int
+		env.OnActivity(activities.RunJailedAgentActivity, mock.Anything, mock.Anything).
+			Run(func(args mock.Arguments) { agentCalls++ }).
+			Return(activities.AgentRunResult{}, nil).Maybe()
+		env.OnActivity(activities.RunJailedReviewerActivity, mock.Anything, mock.Anything).
+			Run(func(args mock.Arguments) { reviewCalls++ }).
+			Return(activities.ReviewResult{}, nil).Maybe()
+		_, suiteRec := stubTestPhase(env)
+		suiteRec.script = []suiteStep{
+			{result: activities.TestResult{Passed: false, Logs: "--- FAIL: TestBase"}},
+		}
+
+		final := runVisProbe(t, env, baseInput(), CompleteGreen(FeatureDevWorkflow))
+
+		err := env.GetWorkflowError()
+		if err == nil {
+			t.Fatal("want the red baseline to close the workflow — CompleteGreen greens only a park, never the stop")
+		}
+		if final.Status != string(StatusCanceled) {
+			t.Errorf("final WingsStatus = %q, want %q — the canceled stop's own terminal stamp", final.Status, StatusCanceled)
+		}
+		if agentCalls != 0 || reviewCalls != 0 {
+			t.Errorf("agent ran %d times, reviewer %d — want 0 and 0", agentCalls, reviewCalls)
+		}
+		env.AssertExpectations(t)
+	})
+
+	// The replay pin: the stop replaces the red baseline's recorded park
+	// path (a green completion carrying the park marker) with commands a
+	// pre-marker history does not hold, so the stop rides its own version
+	// marker — a recorded preflight park replaying against the marker's
+	// absence parks again, byte-identically, instead of replaying into a
+	// nondeterministic cancellation close.
+	t.Run("a pre-marker replay parks again", func(t *testing.T) {
+		env := newTestEnv(t)
+		env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+			Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+		var agentCalls, reviewCalls int
+		env.OnActivity(activities.RunJailedAgentActivity, mock.Anything, mock.Anything).
+			Run(func(args mock.Arguments) { agentCalls++ }).
+			Return(activities.AgentRunResult{}, nil).Maybe()
+		env.OnActivity(activities.RunJailedReviewerActivity, mock.Anything, mock.Anything).
+			Run(func(args mock.Arguments) { reviewCalls++ }).
+			Return(activities.ReviewResult{}, nil).Maybe()
+		_, suiteRec := stubTestPhase(env)
+		suiteRec.script = []suiteStep{
+			{result: activities.TestResult{Passed: false, Logs: "--- FAIL: TestBase"}},
+		}
+		var cleanupCount int
+		env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).
+			Run(func(args mock.Arguments) { cleanupCount++ }).
+			Return(nil).Once()
+		env.OnGetVersion(preflightStopChangeID, workflow.DefaultVersion, 1).Return(workflow.DefaultVersion)
+
+		in := baseInput()
+		env.ExecuteWorkflow(FeatureDevWorkflow, in)
+
+		err := env.GetWorkflowError()
+		if err == nil {
+			t.Fatal("want workflow error from a red preflight baseline")
+		}
+		for _, want := range []string{
+			ErrAwaitingMaintainer.Error(),
+			"preflight gate failed — the suite must be green before a session starts:",
+			"go test ./...",
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("park error %q should contain %q", err, want)
+			}
+		}
+		if agentCalls != 0 || reviewCalls != 0 {
+			t.Errorf("agent ran %d times, reviewer %d — want 0 and 0 (the replayed park precedes any session)",
+				agentCalls, reviewCalls)
+		}
+		if len(suiteRec.runs) != 1 || suiteRec.runs[0].WorktreePath != "/wt/issue-42" {
+			t.Errorf("suite runs = %+v, want one baseline run in the run's own worktree", suiteRec.runs)
+		}
+		if cleanupCount != 1 {
+			t.Errorf("cleanup ran %d times, want 1 (the untouched worktree is preserved for continue)", cleanupCount)
+		}
+		env.AssertExpectations(t)
+	})
 }
 
 // TestFlowsPreflightSkipOpensOnRedBaseline pins the gate's opt-out: a run

@@ -230,8 +230,8 @@ type agentRecorder struct {
 	result  activities.AgentRunResult
 	script  []agentStep
 	stubErr error
-	// maybe marks the registration optional: scenarios that park or fail
-	// ahead of the first agent round — preflight-gate parks — never
+	// maybe marks the registration optional: scenarios that park, stop, or
+	// fail ahead of the first agent round — preflight-gate stops — never
 	// dispatch one; those tests record inputs to prove zero without
 	// requiring a call.
 	maybe bool
@@ -1153,9 +1153,9 @@ func TestFeatureDevWorkflowContinued(t *testing.T) {
 // suite discovery (the no-suite park and the resolved command stay
 // per-round) and drops only the baseline suite execution, which would
 // otherwise measure the preserved worktree's mid-flight work; a never-
-// validated continue — a gate-parked attempt, one that died at or before
-// the gate — re-runs the gate on that preserved worktree and still parks
-// red, before any session starts.
+// validated continue — a gate-stopped attempt, one that died at or before
+// the gate — re-runs the gate on that preserved worktree and still stops
+// canceled red, before any session starts.
 func TestFeatureDevWorkflowContinuedPreflightGate(t *testing.T) {
 	t.Run("a validated continue skips the gate suite but keeps discovery", func(t *testing.T) {
 		env := newTestEnv(t)
@@ -1191,7 +1191,7 @@ func TestFeatureDevWorkflowContinuedPreflightGate(t *testing.T) {
 		env.AssertExpectations(t)
 	})
 
-	t.Run("a never-validated continue re-runs the gate and parks on red", func(t *testing.T) {
+	t.Run("a never-validated continue re-runs the gate and stops canceled on red", func(t *testing.T) {
 		env := newTestEnv(t)
 		env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
 			Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
@@ -1218,16 +1218,18 @@ func TestFeatureDevWorkflowContinuedPreflightGate(t *testing.T) {
 			t.Fatal("want workflow error from a red gate on a never-validated continue")
 		}
 		for _, want := range []string{
-			ErrAwaitingMaintainer.Error(),
 			"preflight gate failed — the suite must be green before a session starts:",
 			"go test ./...",
 		} {
 			if !strings.Contains(err.Error(), want) {
-				t.Errorf("park error %q should contain %q", err, want)
+				t.Errorf("stop error %q should contain %q", err, want)
 			}
 		}
+		if strings.Contains(err.Error(), ErrAwaitingMaintainer.Error()) {
+			t.Errorf("stop error %q should not carry the park marker — a red gate stops the run canceled, nothing waits for a maintainer", err)
+		}
 		if agentCalls != 0 || reviewCalls != 0 {
-			t.Errorf("agent ran %d times, reviewer %d — want 0 and 0 (a re-run gate parks before any session)", agentCalls, reviewCalls)
+			t.Errorf("agent ran %d times, reviewer %d — want 0 and 0 (a re-run gate stops before any session)", agentCalls, reviewCalls)
 		}
 		if len(suiteRec.runs) != 1 || suiteRec.runs[0].WorktreePath != "/wt/issue-42" {
 			t.Errorf("suite runs = %+v, want one gate execution in the preserved worktree", suiteRec.runs)

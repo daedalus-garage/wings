@@ -84,10 +84,10 @@ func TestAliasFlagGuards(t *testing.T) {
 			{[]string{"fly", "-task", "/t.md", "/repo", "42", "do it"}, []string{"fly", "/repo", "42", "do it"}},
 			{[]string{"fly", "-f", "notes.md", "/repo", "42", "do it"}, []string{"fly", "/repo", "42", "do it"}},
 			{[]string{"fly", "--skip-preflight", "/repo", "42", "do it"}, []string{"fly", "/repo", "42", "do it"}},
-			// --dep-force means nothing without the chain (the shared
-			// --dep-force-requires--dep rule), so it rides with -dep here
+			// --dep-skip means nothing without the chain (the shared
+			// --dep-skip-requires--dep rule), so it rides with -dep here
 			// exactly as the run-shaped case in flags_test.go does.
-			{[]string{"fly", "--dep-force", "/repo", "42", "-dep", "wf-1", "do it"}, []string{"fly", "/repo", "42", "do it"}},
+			{[]string{"fly", "--dep-skip", "/repo", "42", "-dep", "wf-1", "do it"}, []string{"fly", "/repo", "42", "do it"}},
 			{[]string{"fly", "-a", "wf-1", "carry on"}, []string{"fly", "carry on"}},
 		} {
 			if _, rest, err := parseFlags(c.args); err != nil {

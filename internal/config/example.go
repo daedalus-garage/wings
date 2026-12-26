@@ -759,39 +759,40 @@ ai_memory:
   state_dir: ""
 
 # What a run chained behind another (-dep/--depends) does when its
-# dependency stops without approval. The default — every skip flag false,
-# no fallback branch — is the historical refusal: the waiting run fails
-# before any worktree, branch, or round existed, and re-submitting the
-# chain is your decision. Setting fallback_branch turns the gate into a
-# switch: a dependency that stops in a skip-listed state releases the
-# waiting run, which starts its worktree from that branch instead of
-# failing. fallback_branch empty (the default) means the branch you
+# dependency stops without approval. The release default is on (the skip
+# verb, uniform across these keys and the CLI's --dep-skip): a stopped
+# dependency — failed, parked, canceled, timed out, wiped — releases the
+# waiting run, which starts its worktree from the fallback branch instead
+# of stopping. fallback_branch empty (the default) means the branch you
 # submitted the run from, resolved once at submit (a detached HEAD refuses
 # and names this key as the fix); an explicitly set branch is verified to
 # exist at submit, so a typo fails the run before the dependency gate
 # instead of after it; the resolved name is frozen into the run,
-# so a config edit cannot retarget an in-flight chain. Every skip flag —
-# skip_parked included — defaults false: a dependency that stopped without
-# approval refuses the chain by default, even a parked one whose work
-# survives on its aborted branch (resumable with "wings continue") —
-# a dependent released past a park starts from a fallback branch no
-# approved dependency delivered. Moving past one anyway is an explicit
-# choice: the flags here, or the per-run "-dep-force", which releases a
-# single chain past any stopped state whatever this section says.
-# skip_failed, skip_stuck (the dependency ran past its timeouts and was
-# killed), and skip_canceled (canceled or terminated) default false for
-# the same reason — a dependency that died those ways produced nothing to
-# build on. A paused dependency is outside every skip set: it has not
-# stopped, so the gate waits and logs the unpause line
-# ("temporal workflow unpause"). enabled: false restores the unconditional
-# refusal whatever the other fields say.
+# so a config edit cannot retarget an in-flight chain. A release whose
+# fallback branch has nowhere to land refuses at the gate with the same
+# loud error. Setting a skip flag false refuses that state, breaking the
+# chain into the canceled stop (Temporal Canceled, WingsStatus canceled):
+# skip_parked: false refuses a parked dependency even one whose work
+# survives on its aborted branch (resumable with "wings continue") — a
+# dependent released past a park starts from a fallback branch no approved
+# dependency delivered; skip_failed: false refuses a failed dependency
+# (it produced nothing to build on); skip_stuck: false refuses one that
+# ran past its timeouts and was killed; skip_canceled: false refuses one
+# that was canceled or terminated. Explicit true is identical to the
+# default. The per-run "--dep-skip=false" overrides every key here at
+# once (refusing all stopped states for that one chain); "--dep-skip"
+# bare is the default. A paused dependency is outside every skip state:
+# it has not stopped, so the gate waits and logs the unpause line
+# ("temporal workflow unpause"), and a vanished dependency id is a broken
+# submit no setting releases past. enabled: false restores the
+# unconditional refusal whatever the other fields say.
 dependency:
   enabled: true
   fallback_branch: ""
-  skip_parked: false
-  skip_failed: false
-  skip_stuck: false
-  skip_canceled: false
+  skip_parked: true
+  skip_failed: true
+  skip_stuck: true
+  skip_canceled: true
 
 # The labyrinth task-manager integration. Off by default (the section
 # absent, or enabled: false): "wings run -l/--labyrinth <task-ref>" is

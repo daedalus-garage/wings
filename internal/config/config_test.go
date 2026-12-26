@@ -2235,14 +2235,16 @@ prompt: overrides/
 		t.Errorf("RenderYAML round-trip =\n%s\nwant\n%s", roundTrip, out)
 	}
 	// The explicit non-defaults survive un-defaulted: the tri-state flags
-	// keep their explicit false (and the plain flags and branch name
-	// arrive verbatim) — the pointer decode is what the round-trip pins,
-	// not the effective default.
+	// keep their explicit false (and the plain flags, the branch name, and
+	// the explicit trues arrive verbatim) — the pointer decode is what the
+	// round-trip pins, not the effective default.
 	if back.Dependency.EnabledOrDefault() || back.Dependency.SkipParkedOrDefault() {
 		t.Errorf("RenderYAML round-trip defaulted the explicit tri-state dependency flags: %+v", back.Dependency)
 	}
-	if back.Dependency.FallbackBranch != "dep-fallback" || !back.Dependency.SkipFailed ||
-		!back.Dependency.SkipStuck || !back.Dependency.SkipCanceled {
+	if back.Dependency.FallbackBranch != "dep-fallback" ||
+		back.Dependency.SkipFailed == nil || !*back.Dependency.SkipFailed ||
+		back.Dependency.SkipStuck == nil || !*back.Dependency.SkipStuck ||
+		back.Dependency.SkipCanceled == nil || !*back.Dependency.SkipCanceled {
 		t.Errorf("RenderYAML round-trip lost the explicit dependency values: %+v", back.Dependency)
 	}
 }
@@ -3090,13 +3092,13 @@ func TestLoadSharedTestQueue(t *testing.T) {
 }
 
 // TestLoadDependency pins the dependency section's decode and tri-state
-// defaults: an absent section is the historical refusal posture (enabled,
-// but with no fallback branch there is nowhere to release to), only an
-// explicit false disables, and every skip flag — skip_parked included —
-// defaults off: moving past any stopped state, even a park whose work
-// survives, is an explicit choice.
+// defaults: an absent section is enabled with every skip flag — skip_parked
+// included — defaulting on, the release posture the gate reads (only the
+// missing fallback branch still refuses, and only at the gate's
+// nowhere-to-land face), only an explicit false disables or refuses, and
+// the explicit true is the identical-on decode.
 func TestLoadDependency(t *testing.T) {
-	t.Run("absent section is enabled with no fallback", func(t *testing.T) {
+	t.Run("absent section is enabled with every skip on and no fallback", func(t *testing.T) {
 		cfg, err := Load(writeConfig(t, ""))
 		if err != nil {
 			t.Fatalf("Load: %v", err)
@@ -3104,8 +3106,8 @@ func TestLoadDependency(t *testing.T) {
 		if !cfg.Dependency.EnabledOrDefault() {
 			t.Error("EnabledOrDefault() = false on an absent section, want true")
 		}
-		if cfg.Dependency.SkipParkedOrDefault() {
-			t.Error("SkipParkedOrDefault() = true on an absent section, want false — the skip-parked default rides with every other skip flag now")
+		if !cfg.Dependency.SkipParkedOrDefault() {
+			t.Error("SkipParkedOrDefault() = false on an absent section, want true — the release default rides with every other skip flag now")
 		}
 		if cfg.Dependency.ReleasePosture() {
 			t.Error("ReleasePosture() = true with no fallback_branch, want false — a release with nowhere to land is the refusal")
@@ -3128,25 +3130,48 @@ func TestLoadDependency(t *testing.T) {
 			t.Errorf("FallbackBranch = %q, want release-base", cfg.Dependency.FallbackBranch)
 		}
 		if cfg.Dependency.Enabled == nil || !*cfg.Dependency.Enabled {
-			t.Errorf("Enabled = %v, want the explicit true decoded into the pointer", cfg.Dependency.Enabled)
+			t.Error("Enabled is nil or false, want the explicit true decoded into the pointer")
 		}
 		if cfg.Dependency.SkipParked == nil || *cfg.Dependency.SkipParked {
-			t.Errorf("SkipParked = %v, want the explicit false decoded into the pointer", cfg.Dependency.SkipParked)
+			t.Error("SkipParked is nil or true, want the explicit false decoded into the pointer")
 		}
 		if cfg.Dependency.SkipParkedOrDefault() {
 			t.Error("SkipParkedOrDefault() = true, want the explicit false")
 		}
-		if !cfg.Dependency.SkipFailed || !cfg.Dependency.SkipStuck || !cfg.Dependency.SkipCanceled {
-			t.Errorf("skip flags = %v/%v/%v, want all true", cfg.Dependency.SkipFailed, cfg.Dependency.SkipStuck, cfg.Dependency.SkipCanceled)
+		if cfg.Dependency.SkipFailed == nil || !*cfg.Dependency.SkipFailed ||
+			cfg.Dependency.SkipStuck == nil || !*cfg.Dependency.SkipStuck ||
+			cfg.Dependency.SkipCanceled == nil || !*cfg.Dependency.SkipCanceled {
+			t.Error("skip flags are nil or false, want the explicit true decoded into every pointer")
 		}
 		if !cfg.Dependency.ReleasePosture() {
 			t.Error("ReleasePosture() = false, want true (enabled with a fallback branch)")
 		}
 	})
 
-	t.Run("an explicit skip_parked true is the one on position", func(t *testing.T) {
-		// The default flipped off, so an explicit true is the only way the
-		// parked skip can fire — the tri-state must still decode it.
+	t.Run("an explicit skip_parked false is the off position", func(t *testing.T) {
+		// The default flipped on, so an explicit false is the only way the
+		// parked release can be refused — the tri-state must still decode
+		// it, per state, without touching the other skip flags.
+		cfg, err := Load(writeConfig(t, ""+
+			"dependency:\n"+
+			"  enabled: true\n"+
+			"  fallback_branch: release-base\n"+
+			"  skip_parked: false\n"))
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if cfg.Dependency.SkipParked == nil || *cfg.Dependency.SkipParked {
+			t.Error("SkipParked is nil or true, want the explicit false decoded into the pointer")
+		}
+		if cfg.Dependency.SkipParkedOrDefault() {
+			t.Error("SkipParkedOrDefault() = true on an explicit false, want false")
+		}
+		if !cfg.Dependency.SkipFailedOrDefault() || !cfg.Dependency.SkipStuckOrDefault() || !cfg.Dependency.SkipCanceledOrDefault() {
+			t.Error("the other skip flags default on — skip_parked: false refuses only the park")
+		}
+	})
+
+	t.Run("an explicit skip_parked true decodes identically on", func(t *testing.T) {
 		cfg, err := Load(writeConfig(t, ""+
 			"dependency:\n"+
 			"  enabled: true\n"+
@@ -3156,7 +3181,7 @@ func TestLoadDependency(t *testing.T) {
 			t.Fatalf("Load: %v", err)
 		}
 		if cfg.Dependency.SkipParked == nil || !*cfg.Dependency.SkipParked {
-			t.Errorf("SkipParked = %v, want the explicit true decoded into the pointer", cfg.Dependency.SkipParked)
+			t.Error("SkipParked is nil or false, want the explicit true decoded into the pointer")
 		}
 		if !cfg.Dependency.SkipParkedOrDefault() {
 			t.Error("SkipParkedOrDefault() = false on an explicit true, want true")
@@ -4509,13 +4534,13 @@ func TestRenderYAMLDefaultedPointerKeys(t *testing.T) {
 			t.Fatalf("Load(render): %v\n%s", err, out)
 		}
 		if back.SharedTestQueue == nil || *back.SharedTestQueue {
-			t.Errorf("round-trip SharedTestQueue = %v, want an explicit false", back.SharedTestQueue)
+			t.Error("round-trip SharedTestQueue is nil or true, want an explicit false")
 		}
 		if back.Dependency.Enabled == nil || *back.Dependency.Enabled {
-			t.Errorf("round-trip Dependency.Enabled = %v, want an explicit false", back.Dependency.Enabled)
+			t.Error("round-trip Dependency.Enabled is nil or true, want an explicit false")
 		}
 		if back.Dependency.SkipParked == nil || *back.Dependency.SkipParked {
-			t.Errorf("round-trip Dependency.SkipParked = %v, want an explicit false", back.Dependency.SkipParked)
+			t.Error("round-trip Dependency.SkipParked is nil or true, want an explicit false")
 		}
 		if back.Provider == nil || *back.Provider != *raw.Provider {
 			t.Errorf("round-trip Provider = %+v, want %+v", back.Provider, raw.Provider)

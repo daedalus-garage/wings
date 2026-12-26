@@ -150,7 +150,11 @@ func redClose(message string) *historypb.HistoryEvent {
 // Only an approved run earns completed; parked and aborted (the wipe cancel,
 // Canceled here — a live waiting attribute mid-heartbeat included) render as
 // paused, because neither is an end, and a failed stamp keeps its raw
-// attribute. A run without a terminal stamp classifies from the close enum:
+// attribute. The canceled stamp names the stop faces only on their own
+// Canceled close — the pair, not the stamp alone: a wiped run closes
+// Canceled over a stale live-state stamp, and a canceled stamp riding any
+// other close renders the raw enum without an outcome probe. A run without
+// a terminal stamp classifies from the close enum:
 // Canceled is an abort; TimedOut and Terminated keep the raw enum; and a
 // green (Completed) or red (FAILED) close can hide a park not carrying the
 // stamp — the marker result the current registration completes parks with,
@@ -168,8 +172,10 @@ func TestListPipelinesClosedRunTaxonomy(t *testing.T) {
 			closedRow(t, "wf-approved", "run-approved", enums.WORKFLOW_EXECUTION_STATUS_COMPLETED, workflows.StatusApproved),
 			closedRow(t, "wf-parked", "run-parked", enums.WORKFLOW_EXECUTION_STATUS_COMPLETED, workflows.StatusParked),
 			closedRow(t, "wf-failed", "run-failed", enums.WORKFLOW_EXECUTION_STATUS_FAILED, workflows.StatusFailed),
+			closedRow(t, "wf-stopped", "run-stopped", enums.WORKFLOW_EXECUTION_STATUS_CANCELED, workflows.StatusCanceled),
 			closedRow(t, "wf-wipe-cancel", "run-wipe-cancel", enums.WORKFLOW_EXECUTION_STATUS_CANCELED, workflows.StatusWaiting),
 			closedRow(t, "wf-aborted", "run-aborted", enums.WORKFLOW_EXECUTION_STATUS_CANCELED, ""),
+			closedRow(t, "wf-stop-mismatch", "run-stop-mismatch", enums.WORKFLOW_EXECUTION_STATUS_COMPLETED, workflows.StatusCanceled),
 			closedRow(t, "wf-park-green", "run-park-green", enums.WORKFLOW_EXECUTION_STATUS_COMPLETED, ""),
 			closedRow(t, "wf-green", "run-green", enums.WORKFLOW_EXECUTION_STATUS_COMPLETED, ""),
 			closedRow(t, "wf-park-old", "run-park-old", enums.WORKFLOW_EXECUTION_STATUS_FAILED, ""),
@@ -207,8 +213,10 @@ func TestListPipelinesClosedRunTaxonomy(t *testing.T) {
 		"wf-approved":         "completed",
 		"wf-parked":           "paused",
 		"wf-failed":           "failed",
+		"wf-stopped":          "canceled",
 		"wf-wipe-cancel":      "paused",
 		"wf-aborted":          "paused",
+		"wf-stop-mismatch":    "Completed",
 		"wf-park-green":       "paused",
 		"wf-green":            "Completed",
 		"wf-park-old":         "paused",

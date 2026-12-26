@@ -244,6 +244,10 @@ func TestRunStatusPlainFace(t *testing.T) {
 			statusRunningRow(t, "wings-gated", workflows.StatusPending),
 			statusRunningRow(t, "wings-starved", workflows.StatusStarved),
 			statusRunningRow(t, "wings-waiting", workflows.StatusWaiting),
+			// The stop faces' stamp rides the close — a listed execution
+			// wearing it is already ending: not active, not queued, not
+			// sleeping, invisible to the count entirely.
+			statusRunningRow(t, "wings-stopped", workflows.StatusCanceled),
 		}}
 		cfg, _ := startStatusServer(t, fake)
 

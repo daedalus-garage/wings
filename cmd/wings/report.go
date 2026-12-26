@@ -229,6 +229,10 @@ func runRowFor(info *workflowv1.WorkflowExecutionInfo, now time.Time) (row runRo
 		row.State = "waiting (slot backoff)"
 	case workflows.RunStatus(vis.Status) == workflows.StatusPending:
 		row.State = "pending (dependency gate)"
+	case workflows.RunStatus(vis.Status) == workflows.StatusCanceled:
+		// The stop faces' stamp rides the close — a live row wearing it
+		// is the stop in flight; the raw status is the whole verdict.
+		row.State = "canceled"
 	case workflows.RunStatus(vis.Status) == workflows.StatusRunning:
 		runningVerdict()
 	case vis.Status == "":
