@@ -876,12 +876,14 @@ type uiRunDetail struct {
 	Status     string
 	Badge      string
 	// ParkCause carries a parked run's own reason (the PARKED: result's
-	// text, or the awaiting-maintainer hold on older workers) and
-	// FailCause the last failed activity's failure message — the two
-	// closed faces whose cause the badge alone drops; both empty when the
-	// walk found none.
+	// text, or the awaiting-maintainer hold on older workers), FailCause
+	// the last failed activity's failure message, and StopCause a canceled
+	// stop's reason (the cancellation close's details payload,
+	// stopCanceled) — the three closed faces whose cause the badge alone
+	// drops; all empty when the walk found none.
 	ParkCause   string
 	FailCause   string
+	StopCause   string
 	Issue       string
 	Repo        string
 	Flow        string
@@ -1171,6 +1173,17 @@ func (s *uiServer) detail(workflowID, runID string) (uiRunDetail, error) {
 				addRound("review", sc.agent, sc.actID, "failed", "b-fail", span, uiUsage{NA: true})
 			case "RunTestSuiteActivity", "RunNativeTestsActivity":
 				d.Nodes = append(d.Nodes, uiNode{Kind: "test", Role: "suite", Outcome: "failed", Badge: "b-fail", Duration: dur(span)})
+			}
+		case ev.GetWorkflowExecutionCanceledEventAttributes() != nil:
+			// The canceled stop's reason rides the close as the
+			// cancellation details (stopCanceled's CanceledError); a
+			// wipe's cancel close carries none, so the line stays off
+			// for it.
+			if ps := ev.GetWorkflowExecutionCanceledEventAttributes().GetDetails(); len(ps.GetPayloads()) > 0 {
+				var reason string
+				if dc.FromPayloads(ps, &reason) == nil && reason != "" {
+					d.StopCause = reason
+				}
 			}
 		}
 	}

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/mock"
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/workflow"
 
@@ -964,10 +965,12 @@ func TestFlowsParkOnNeedsMaintainer(t *testing.T) {
 // suite that is red on the untouched worktree stops the run canceled before
 // any session starts — no agent or reviewer round runs, the baseline ran
 // once in the run's own worktree, and the stop's reason names the command
-// whose baseline failed. The stop is Temporal Canceled (the
-// canceled-category application error surfacing as a cancellation close,
-// not the raw failure shape the error text of a park would leave) — no
-// park waits for a maintainer that is not coming; the work is a re-submit.
+// whose baseline failed. The stop is Temporal Canceled (the flow returns
+// stopCanceled's *temporal.CanceledError — the reason as its Error() here,
+// wrapper intact in the raw registration, and as its details payload —
+// which the SDK surfaces as a cancellation close, not the raw failure
+// shape the error text of a park would leave) — no park waits for a
+// maintainer that is not coming; the work is a re-submit.
 // (Investigate's exemption is pinned by its own tests: they complete with
 // no test-phase mocks at all, which a gate there would fail on. Test-only's
 // identity exemption — the gate opens for it by construction — is pinned by
@@ -1065,6 +1068,30 @@ func TestFlowsPreflightGateStopsCanceledOnRedBaseline(t *testing.T) {
 		}
 		if final.Status != string(StatusCanceled) {
 			t.Errorf("final WingsStatus = %q, want %q — the canceled stop's own terminal stamp", final.Status, StatusCanceled)
+		}
+		// The reason survives the unwrap: the surfaced error is the bare
+		// *temporal.CanceledError the close switch sees, and the stop's
+		// reason rides it as the details payload — the only text a client
+		// (awaitPipeline, the run-detail page) can pull off the closed run,
+		// the bare error's own Error() being the SDK's fixed close message.
+		var stop *temporal.CanceledError
+		if !errors.As(err, &stop) {
+			t.Fatalf("GetWorkflowError = %v, want the *temporal.CanceledError the unwrap hands the SDK", err)
+		}
+		if !stop.HasDetails() {
+			t.Fatal("the surfaced cancellation carries no details — the stop's reason must ride them across the close")
+		}
+		var reason string
+		if derr := stop.Details(&reason); derr != nil {
+			t.Fatalf("decode the cancellation details: %v", derr)
+		}
+		for _, want := range []string{
+			"preflight gate failed — the suite must be green before a session starts:",
+			"go test ./...",
+		} {
+			if !strings.Contains(reason, want) {
+				t.Errorf("details reason %q should contain %q", reason, want)
+			}
 		}
 		if agentCalls != 0 || reviewCalls != 0 {
 			t.Errorf("agent ran %d times, reviewer %d — want 0 and 0", agentCalls, reviewCalls)

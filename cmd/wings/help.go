@@ -302,14 +302,15 @@ FLAGS
   --skip-preflight        Open the run even when the preflight gate's baseline
                           suite is red: the suite still runs and the red result
                           stays on record (task log + history), but the run
-                          proceeds instead of parking — a red baseline is the
-                          run's stated premise, and the flow's own suite
-                          gating is the expected route for the fix it calls
-                          for. Landing the run still requires a green suite:
-                          finalize is unchanged. Default runs (no flag) stop
-                          canceled on a red baseline — the suite must be
-                          green before a session starts. Fresh runs only —
-                          rejected in append mode.
+                          proceeds instead of stopping canceled — a red
+                          baseline is the run's stated premise, and the
+                          flow's own suite gating is the expected route for
+                          the fix it calls for. Landing the run still
+                          requires a green suite: finalize is unchanged.
+                          Default runs (no flag) stop canceled on a red
+                          baseline — the suite must be green before a
+                          session starts. Fresh runs only — rejected in
+                          append mode.
   -f, --file <path>       Read the task description from a file. A glob pattern
                           (e.g. notes/*.md) expands to every matching file,
                           concatenated in lexical order. The file's containing

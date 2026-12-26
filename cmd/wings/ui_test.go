@@ -625,6 +625,29 @@ func uiFailedEvent(scheduledID int64, when time.Time, message string) *historypb
 	}
 }
 
+// uiCanceledClose builds the canceled close event, carrying reason as the
+// cancellation details payload — the canceled stop's reason (stopCanceled's
+// CanceledError details) the detail page extracts into the stop-cause line.
+// An empty reason stages the details-less close a wipe leaves, which the
+// page must not turn into a stop reason.
+func uiCanceledClose(t *testing.T, id int64, when time.Time, reason string) *historypb.HistoryEvent {
+	t.Helper()
+	attrs := &historypb.WorkflowExecutionCanceledEventAttributes{}
+	if reason != "" {
+		payload, err := converter.GetDefaultDataConverter().ToPayload(reason)
+		if err != nil {
+			t.Fatalf("encode cancellation details: %v", err)
+		}
+		attrs.Details = &commonpb.Payloads{Payloads: []*commonpb.Payload{payload}}
+	}
+	return &historypb.HistoryEvent{
+		EventId:    id,
+		EventTime:  timestamppb.New(when),
+		EventType:  enums.EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED,
+		Attributes: &historypb.HistoryEvent_WorkflowExecutionCanceledEventAttributes{WorkflowExecutionCanceledEventAttributes: attrs},
+	}
+}
+
 // warmProbes drives the roster's async probe cache to quiescence: the
 // first GET spawns the config's background probe, later polls pick its
 // result up, and the loop re-renders until no cold "probing…" face
@@ -1355,10 +1378,11 @@ func TestUIRunDetailUnknownRun(t *testing.T) {
 // TestUIRunDetailCauseCard pins the closed-run cause card: a parked run's
 // page quotes the park's own reason (the probe's trimmed PARKED result), a
 // failed run's quotes the last activity failure's message (the walk is
-// chronological, so the proximate failure wins), an aborted run carries
-// the resumable hint without a park reason (the reason is what tells park
-// and abort apart), and a running run renders no card at all — nothing is
-// closed to resume.
+// chronological, so the proximate failure wins), a canceled stop's quotes
+// the stop's own reason off the close's details payload, an aborted run
+// carries the resumable hint without a park reason (the reason is what
+// tells park and abort apart), and a running run renders no card at all —
+// nothing is closed to resume.
 func TestUIRunDetailCauseCard(t *testing.T) {
 	h := newUIHarness(t)
 	started := time.Now().Add(-time.Hour)
@@ -1448,6 +1472,47 @@ func TestUIRunDetailCauseCard(t *testing.T) {
 		}
 		if strings.Contains(out, "park reason: ") {
 			t.Errorf("an aborted run must not borrow a park reason (the probe cannot read one):\n%s", out)
+		}
+	})
+
+	t.Run("a canceled stop quotes the stop's own reason", func(t *testing.T) {
+		build(t, "listq-stopped", "run-stopped", enums.WORKFLOW_EXECUTION_STATUS_CANCELED, workflows.StatusCanceled, true,
+			[]*historypb.HistoryEvent{
+				uiStartedEvent(t, labels),
+				uiCanceledClose(t, 9, started.Add(time.Minute), "preflight gate failed — the suite must be green before a session starts: go test ./..."),
+			})
+
+		out := h.get(t, "/runs/listq-stopped/run-stopped")
+		for _, want := range []string{
+			"stop reason: preflight gate failed — the suite must be green before a session starts: go test ./...",
+			"wings continue listq-stopped",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("canceled-stop detail lacks %q:\n%s", want, out)
+			}
+		}
+		if strings.Contains(out, "park reason: ") || strings.Contains(out, "failure: ") {
+			t.Errorf("canceled-stop detail fabricates a sibling cause:\n%s", out)
+		}
+	})
+
+	t.Run("a details-less cancel close renders no stop reason", func(t *testing.T) {
+		// The wipe face: a Canceled close whose canceled event carries no
+		// details (a live-state stamp beside it, like any wiped run) must
+		// not fabricate a stop reason — the details gate is what keeps the
+		// line off.
+		build(t, "listq-wiped", "run-wiped", enums.WORKFLOW_EXECUTION_STATUS_CANCELED, "", true,
+			[]*historypb.HistoryEvent{
+				uiStartedEvent(t, labels),
+				uiCanceledClose(t, 9, started.Add(time.Minute), ""),
+			})
+
+		out := h.get(t, "/runs/listq-wiped/run-wiped")
+		if !strings.Contains(out, "wings continue listq-wiped") {
+			t.Errorf("wiped detail lacks the resumable hint:\n%s", out)
+		}
+		if strings.Contains(out, "stop reason: ") {
+			t.Errorf("a details-less cancel close must not fabricate a stop reason:\n%s", out)
 		}
 	})
 
