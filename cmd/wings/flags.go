@@ -95,13 +95,14 @@ type flags struct {
 	// proceeds — a red baseline is the submitter's stated premise, and
 	// the flow's own suite gating is the expected route for the fix.
 	skipPreflight bool
-	// depForce, set via -dep-force/--dep-force on `run` alongside
-	// -dep/--depends, releases this single chain past a dependency that
-	// already stopped without approval — parked, failed, timed out,
-	// canceled, terminated — whatever the config's skip flags say. A vanished
-	// dependency id still refuses: that is a broken submit, not a state
-	// to move past.
-	depForce bool
+	// depSkip, set via -dep-skip/--dep-skip on `run` alongside
+	// -dep/--depends, is the per-run release knob: bare or =true releases
+	// this single chain past a dependency that already stopped without
+	// approval — the default the config's skip flags carry too — while
+	// =false refuses every stopped state, overriding the config's
+	// per-state keys while present. A vanished dependency id still refuses:
+	// that is a broken submit, not a state to move past.
+	depSkip *bool
 	// status, set via --status on `log`, prints the task's status brief
 	// instead of the raw log.
 	status bool
@@ -154,6 +155,12 @@ type flagSpec struct {
 	value      bool
 	candidates func(configPath string, typed []string) []string
 	scope      []string
+	// triState marks a boolean flag that also accepts the "--name=true"
+	// and "--name=false" forms: bare means true (the plain boolean face),
+	// the explicit form sets false — the "--name=" value form of a tri-state
+	// flag never consumes a separate word, so the bare spelling keeps its
+	// boolean posture.
+	triState bool
 }
 
 func workflowCompletionCandidates(_ string, _ []string) []string {
@@ -201,8 +208,8 @@ var flagTable = map[string]flagSpec{
 	"-d":               {name: "detach"},
 	"--detach":         {name: "detach"},
 	"--skip-preflight": {name: "skip-preflight"},
-	"-dep-force":       {name: "dep-force"},
-	"--dep-force":      {name: "dep-force"},
+	"-dep-skip":        {name: "dep-skip", triState: true},
+	"--dep-skip":       {name: "dep-skip", triState: true},
 	"--yes":            {name: "yes"},
 	"--status":         {name: "status"},
 	"-cot":             {name: "cot"},
@@ -317,7 +324,7 @@ parse:
 		hasEq, eqValue := false, ""
 		if !known && strings.HasPrefix(a, "--") {
 			if eq := strings.IndexByte(a, '='); eq > 0 {
-				if s, ok := flagTable[a[:eq]]; ok && s.value {
+				if s, ok := flagTable[a[:eq]]; ok && (s.value || s.triState) {
 					spec, known = s, true
 					hasEq, eqValue = true, a[eq+1:]
 				}
@@ -346,8 +353,22 @@ parse:
 			f.detach = true
 		case "skip-preflight":
 			f.skipPreflight = true
-		case "dep-force":
-			f.depForce = true
+		case "dep-skip":
+			// Bare — or the =true form — releases past every stopped
+			// dependency state (the default); =false refuses them all.
+			// Anything else in the = form is a typo, refused here rather
+			// than re-deciding the chain at the gate.
+			v := true
+			if hasEq {
+				switch eqValue {
+				case "true":
+				case "false":
+					v = false
+				default:
+					return f, nil, fmt.Errorf("--dep-skip wants true or false, got %q", eqValue)
+				}
+			}
+			f.depSkip = &v
 		case "yes":
 			f.yes = true
 		case "force":
@@ -440,16 +461,16 @@ parse:
 	if f.skipPreflight && len(rest) > 0 && (rest[0] != "run" && rest[0] != "fly" || f.appendID != "") {
 		return f, nil, errors.New("--skip-preflight only applies to a fresh run")
 	}
-	// Likewise --dep-force: the forced release rides the workflow input,
+	// Likewise --dep-skip: the release knob rides the workflow input,
 	// decided once at the fresh run's start, so only a fresh `run` can
 	// carry it — append mode steers a pipeline whose dependency was
 	// already resolved or never existed.
-	if f.depForce && len(rest) > 0 && (rest[0] != "run" && rest[0] != "fly" || f.appendID != "") {
-		return f, nil, errors.New("--dep-force only applies to a fresh run")
+	if f.depSkip != nil && len(rest) > 0 && (rest[0] != "run" && rest[0] != "fly" || f.appendID != "") {
+		return f, nil, errors.New("--dep-skip only applies to a fresh run")
 	}
-	// And it means nothing without the chain it forces past.
-	if f.depForce && f.depends == "" {
-		return f, nil, errors.New("--dep-force only applies alongside -dep/--depends")
+	// And it means nothing without the chain it releases or refuses past.
+	if f.depSkip != nil && f.depends == "" {
+		return f, nil, errors.New("--dep-skip only applies alongside -dep/--depends")
 	}
 	// The record-driven worker commands (`worker restart all`, `worker
 	// restart <name>`, `worker status`) work from the recorded configs

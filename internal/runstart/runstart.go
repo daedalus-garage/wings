@@ -131,15 +131,19 @@ type Request struct {
 	// unset — opting a form submit into an unvalidated baseline is a
 	// deliberate act that belongs on the command line.
 	SkipPreflight bool
-	// DepForce carries `run -dep-force`: the run releases past a
-	// dependency that already stopped without approval — parked, failed,
-	// timed out, canceled, terminated — whatever the config's skip flags say (the
-	// fallback branch is resolved even with the section disabled, since a
-	// forced release needs somewhere to land). A vanished dependency id
-	// still refuses. The dashboard leaves it unset — moving a chain past
-	// a stopped dependency is a deliberate act that belongs on the
-	// command line.
-	DepForce bool
+	// DepSkip carries the CLI's --dep-skip (renamed from -dep-force): the
+	// per-run release knob. Nil — the default — releases past a dependency
+	// that already stopped without approval (parked, failed, timed out,
+	// canceled, terminated) onto the resolved fallback branch, the same
+	// default the config's skip flags now carry; an explicit true is
+	// identical to the default; an explicit false refuses every stopped
+	// state, overriding the config's per-state keys while present. A
+	// vanished dependency id still refuses: that is a broken submit, not a
+	// state to move past. The fallback branch is resolved for every
+	// chained run either way (a release needs somewhere to land). The
+	// dashboard leaves it unset — steering a chain past a refusal is a
+	// deliberate act that belongs on the command line.
+	DepSkip *bool
 }
 
 // Run names the execution a Start started.
@@ -404,29 +408,26 @@ func Start(cfg config.Config, req Request) (Run, error) {
 		workflowID = fmt.Sprintf("%s-%s-%s", cfg.Temporal.TaskQueue, req.WorkflowName, req.IssueID)
 	}
 	if req.Depends != "" {
-		// The section is resolved — fallback branch defaulted or
-		// verified — whenever it is enabled (the release-with-fallback
-		// default, resolved once at submit: the resolved name travels in
-		// the workflow input, so a config edit mid-run cannot retarget an
-		// in-flight chain, and replay re-executes the gate against the
-		// exact branch the live run saw; cfg is a value copy, so the
-		// mutation here never writes back to the caller's config) or the
-		// submit forces the release: a forced past-a-stop release needs
-		// somewhere to land even with the section disabled. An explicitly
-		// set branch is verified to exist here — bad input failing at
-		// submit, not after the dependency has been waited out.
-		if cfg.Dependency.EnabledOrDefault() || req.DepForce {
-			if cfg.Dependency.FallbackBranch == "" {
-				b, err := InvocationBranch(repoPath)
-				if err != nil {
-					return Run{}, err
-				}
-				cfg.Dependency.FallbackBranch = b
-			} else if err := VerifyBranchExists(repoPath, cfg.Dependency.FallbackBranch); err != nil {
+		// The fallback branch is resolved for every chained run — defaulted
+		// to the invocation branch or verified to exist — because the
+		// release default is on: a stopped dependency releases the wait
+		// onto this branch (the resolved name travels in the workflow
+		// input, so a config edit mid-run cannot retarget an in-flight
+		// chain, and replay re-executes the gate against the exact branch
+		// the live run saw; cfg is a value copy, so the mutation here
+		// never writes back to the caller's config). A detached HEAD
+		// refuses here with the error naming fallback_branch as the fix —
+		// the release would have nowhere to land at the gate.
+		if cfg.Dependency.FallbackBranch == "" {
+			b, err := InvocationBranch(repoPath)
+			if err != nil {
 				return Run{}, err
 			}
+			cfg.Dependency.FallbackBranch = b
+		} else if err := VerifyBranchExists(repoPath, cfg.Dependency.FallbackBranch); err != nil {
+			return Run{}, err
 		}
-		if err := PreflightDependency(c, cfg, workflowID, req.Depends, req.DepForce); err != nil {
+		if err := PreflightDependency(c, cfg, workflowID, req.Depends, req.DepSkip); err != nil {
 			return Run{}, err
 		}
 	}
@@ -482,7 +483,7 @@ func Start(cfg config.Config, req Request) (Run, error) {
 		Dependency:       cfg.Dependency,
 		ReviewSkillList:  cfg.ReviewSkillList,
 		SkipPreflight:    req.SkipPreflight,
-		DepForce:         req.DepForce,
+		DepSkip:          req.DepSkip,
 		// The -task task-file record, verbatim; empty (unset) stamps no
 		// WingsTaskFile attribute at start.
 		TaskFile: req.TaskPath,
@@ -582,22 +583,21 @@ var ErrDependencyNotFound = errors.New("not found")
 // continue/attach/wipe) and must exist on this config's task queue, so a
 // typo or a foreign-queue id fails before dispatch instead of pending
 // forever. A dependency already terminal without approval (failed,
-// canceled, wiped — or completed with a park marker) means the chain is
-// already broken: the run would fail at its first probe anyway, so the
-// refusal happens here — unless the config's dependency section is in
-// release posture (cfg.Dependency, with the fallback branch already
-// resolved by Start), in which case the dispatch goes ahead
-// and the workflow gate applies the skip flags with the same resolved
-// section, or the submit carries `run -dep-force` (force), which waives
-// both already-broken refusals the same way — the workflow gate applies
-// the force. A paused dependency passes through unconditionally: it is
-// resumable (`temporal workflow unpause`), not broken, and the gate waits
-// for it. Terminal-approved passes straight through — the workflow's first
-// probe sees the approved completion and skips the wait (idempotent
+// canceled, wiped — or completed with a park marker) releases the dispatch
+// by default — the run would start from the fallback branch at its first
+// probe anyway, so the refusal happens here only when the release knob
+// refuses that state (workflows.DependencyReleases, the same predicate the
+// workflow gate applies: skip_<state>: false per state, --dep-skip=false
+// globally, enabled: false for the whole section) — and the dispatch goes
+// ahead when the knob releases, the workflow gate applying the same
+// resolved section. A paused dependency passes through unconditionally: it
+// is resumable (`temporal workflow unpause`), not broken, and the gate
+// waits for it. Terminal-approved passes straight through — the workflow's
+// first probe sees the approved completion and skips the wait (idempotent
 // re-submits). Anything still in flight dispatches and lets the workflow
 // gate block. A vanished id refuses under every posture: it is a broken
 // submit, not a state to move past.
-func PreflightDependency(c client.Client, cfg config.Config, workflowID, depID string, force bool) error {
+func PreflightDependency(c client.Client, cfg config.Config, workflowID, depID string, skip *bool) error {
 	if depID == workflowID {
 		return fmt.Errorf("dependency %s is this run's own id — a run cannot depend on itself", depID)
 	}
@@ -629,18 +629,39 @@ func PreflightDependency(c client.Client, cfg config.Config, workflowID, depID s
 		if err := c.GetWorkflow(context.Background(), depID, "").Get(context.Background(), &result); err != nil {
 			return fmt.Errorf("read result of dependency %s: %w", depID, err)
 		}
-		if workflows.IsParkedResult(result) && !cfg.Dependency.ReleasePosture() && !force {
+		if workflows.IsParkedResult(result) && !workflows.DependencyReleases(cfg.Dependency, "parked", skip) {
 			return fmt.Errorf("dependency %s completed parked — the chain is already broken; resume it with `wings continue %s \"<prompt>\"` first",
 				depID, depID)
 		}
 		return nil
 	default:
-		if cfg.Dependency.ReleasePosture() || force {
+		state := dependencyStoppedState(s)
+		if workflows.DependencyReleases(cfg.Dependency, state, skip) {
 			return nil
 		}
 		return fmt.Errorf("dependency %s is %s — the chain is already broken; resolve it first (closed sessions resume with: wings continue %s \"<prompt>\")",
 			depID, s, depID)
 	}
+}
+
+// dependencyStoppedState names a terminal execution status in the gate's
+// probe vocabulary — the strings workflows.DependencyReleases and the
+// workflow gate's break face key on, the same states the dependency probe
+// (internal/activities) reports. Anything outside the stopped set (a
+// weird or future enum value) passes through as the raw enum string, which
+// the release predicate refuses structurally.
+func dependencyStoppedState(s enums.WorkflowExecutionStatus) string {
+	switch s {
+	case enums.WORKFLOW_EXECUTION_STATUS_FAILED:
+		return "failed"
+	case enums.WORKFLOW_EXECUTION_STATUS_CANCELED:
+		return "canceled"
+	case enums.WORKFLOW_EXECUTION_STATUS_TERMINATED:
+		return "terminated"
+	case enums.WORKFLOW_EXECUTION_STATUS_TIMED_OUT:
+		return "timed out"
+	}
+	return s.String()
 }
 
 // InvocationBranch names the branch the run is submitted from — the

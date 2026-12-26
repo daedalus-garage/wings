@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -39,6 +40,23 @@ import (
 	"github.com/daedalus-garage/wings/internal/workflows"
 )
 
+// TestRunStatuses pins the dashboard filter's option set: the shared status
+// vocabulary every run can end in — the canceled stop (the red preflight
+// baseline, the broken chain) included — so a stop face is filterable
+// wherever the badge it renders is, and the badge mapping (TestBadgeClass)
+// covers every option the set offers.
+func TestRunStatuses(t *testing.T) {
+	want := []string{"running", "waiting", "pending", "approved", "parked", "failed", "canceled", "completed", "paused"}
+	if got := runStatuses; !slices.Equal(got, want) {
+		t.Errorf("runStatuses = %v, want %v — the filter's option set is the shared status vocabulary", got, want)
+	}
+	for _, s := range want {
+		if class := badgeClass(s); class == "b-idle" && s != "approved" && s != "completed" {
+			t.Errorf("badgeClass(%q) = %q, want the muted fallback only for the idle ends", s, class)
+		}
+	}
+}
+
 // TestBadgeClass pins the status → badge mapping: the component kit's four
 // colors, with everything unrecognized falling back to the muted one.
 func TestBadgeClass(t *testing.T) {
@@ -52,8 +70,12 @@ func TestBadgeClass(t *testing.T) {
 		// Paused is a resumable parked state, not a failure: it renders
 		// with the waiting family (the park-cause banner keeps its red
 		// text — diagnostic content, not a status chip).
-		"paused":   "b-wait",
-		"failed":   "b-fail",
+		"paused": "b-wait",
+		"failed": "b-fail",
+		// The canceled stop (the red preflight baseline, the broken chain)
+		// renders with the failure family — it is an end the operator must
+		// act on, like a park or a failure.
+		"canceled": "b-fail",
 		"TimedOut": "b-idle", // a raw enum the mapping does not know
 	}
 	for status, want := range cases {

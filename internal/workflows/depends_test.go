@@ -280,22 +280,29 @@ func stubDormantWorktree(env *testsuite.TestWorkflowEnvironment) (created, clean
 	return created, cleaned
 }
 
-// TestDependentRunFailsOnBrokenDependency pins the broken-chain table: a
+// TestDependentRunBreaksOnRefusedStop pins the broken-chain table: a
 // dependency that stops without approval — failed, canceled, terminated,
-// timed out, or completed parked — fails the run before anything was
-// started: no worktree is created, no cleanup ever runs, and the error
-// names both the dependency and the state that broke the chain.
-func TestDependentRunFailsOnBrokenDependency(t *testing.T) {
+// timed out, or completed parked — releases the run by default, so a break
+// needs an explicit refusal: the config's skip_<state>: false per state
+// (--dep-skip=false rides the input as DepSkip, pinned end to end by the
+// knob's own test below). The refusal breaks the chain into the canceled
+// stop before anything was started: no worktree is created, no cleanup ever
+// runs, the error names both the dependency and the state that broke the
+// chain — and it is the cancellation close ("this run was canceled"), not
+// the raw workflow failure the break used to be.
+func TestDependentRunBreaksOnRefusedStop(t *testing.T) {
+	off := false
 	for _, c := range []struct {
-		name  string
-		step  depProbeStep
-		state string
+		name   string
+		step   depProbeStep
+		state  string
+		noSkip func(*config.DependencyConfig)
 	}{
-		{"failed", depProbeStep{probe: activities.DependencyProbe{Terminal: true, Status: "failed"}}, "failed"},
-		{"canceled", depProbeStep{probe: activities.DependencyProbe{Terminal: true, Status: "canceled"}}, "canceled"},
-		{"terminated", depProbeStep{probe: activities.DependencyProbe{Terminal: true, Status: "terminated"}}, "terminated"},
-		{"timed out", depProbeStep{probe: activities.DependencyProbe{Terminal: true, Status: "timed out"}}, "timed out"},
-		{"parked", depProbeStep{probe: activities.DependencyProbe{Terminal: true, Completed: true, Result: ParkedResult("needs the maintainer"), Status: "completed"}}, "parked"},
+		{"failed", depProbeStep{probe: activities.DependencyProbe{Terminal: true, Status: "failed"}}, "failed", func(d *config.DependencyConfig) { d.SkipFailed = &off }},
+		{"canceled", depProbeStep{probe: activities.DependencyProbe{Terminal: true, Status: "canceled"}}, "canceled", func(d *config.DependencyConfig) { d.SkipCanceled = &off }},
+		{"terminated", depProbeStep{probe: activities.DependencyProbe{Terminal: true, Status: "terminated"}}, "terminated", func(d *config.DependencyConfig) { d.SkipCanceled = &off }},
+		{"timed out", depProbeStep{probe: activities.DependencyProbe{Terminal: true, Status: "timed out"}}, "timed out", func(d *config.DependencyConfig) { d.SkipStuck = &off }},
+		{"parked", depProbeStep{probe: activities.DependencyProbe{Terminal: true, Completed: true, Result: ParkedResult("needs the maintainer"), Status: "completed"}}, "parked", func(d *config.DependencyConfig) { d.SkipParked = &off }},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			env := newTestEnv(t)
@@ -305,20 +312,67 @@ func TestDependentRunFailsOnBrokenDependency(t *testing.T) {
 
 			in := baseInput()
 			in.DependsOn = "tf-issue-41"
+			in.Dependency = config.DependencyConfig{FallbackBranch: "release-base"}
+			c.noSkip(&in.Dependency)
 			env.ExecuteWorkflow(FeatureDevWorkflow, in)
 
 			err := env.GetWorkflowError()
 			if err == nil {
-				t.Fatal("want the workflow to fail on the broken dependency")
+				t.Fatal("want the workflow to stop on the refused dependency")
 			}
-			if !strings.Contains(err.Error(), "chain is broken") || !strings.Contains(err.Error(), c.state) {
-				t.Errorf("error = %v, want the broken-chain diagnostic naming %q", err, c.state)
+			for _, want := range []string{"chain is broken", "this run was canceled", c.state} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("stop error = %v, want the canceled break diagnostic naming %q", err, c.state)
+				}
+			}
+			if strings.Contains(err.Error(), "this run failed") || strings.Contains(err.Error(), ErrAwaitingMaintainer.Error()) {
+				t.Errorf("stop error = %v — the break is the canceled stop, not the raw failure and not a park", err)
 			}
 			if *created != 0 || *cleaned != 0 {
-				t.Errorf("worktree created %d times, cleaned %d times — a broken chain must fail before anything was started", *created, *cleaned)
+				t.Errorf("worktree created %d times, cleaned %d times — a broken chain must stop before anything was started", *created, *cleaned)
 			}
 		})
 	}
+
+	// The replay pin: the break replaces the recorded raw workflow failure
+	// — a Failed close carrying the "chain is broken" error — with a
+	// cancellation close, so it rides its own version marker. A recorded
+	// break replaying against the marker's absence fails again,
+	// byte-identically, instead of replaying into a nondeterministic
+	// cancellation.
+	t.Run("a pre-marker replay fails again, raw", func(t *testing.T) {
+		env := newTestEnv(t)
+		probe := &depProbeRecorder{env: env, script: []depProbeStep{
+			{probe: activities.DependencyProbe{Terminal: true, Status: "failed"}},
+		}}
+		probe.record()
+		created, cleaned := stubDormantWorktree(env)
+		env.OnGetVersion(chainBreakCanceledChangeID, workflow.DefaultVersion, 1).Return(workflow.DefaultVersion)
+
+		in := baseInput()
+		in.DependsOn = "tf-issue-41"
+		// The refusing knob is what reaches the break path at all — the
+		// default releases — so the replay carries the same refusal.
+		off := false
+		in.Dependency = config.DependencyConfig{FallbackBranch: "release-base", SkipFailed: &off}
+		env.ExecuteWorkflow(FeatureDevWorkflow, in)
+
+		err := env.GetWorkflowError()
+		if err == nil {
+			t.Fatal("want the workflow to fail on the replayed break")
+		}
+		for _, want := range []string{"chain is broken", "this run failed", "failed"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("break error = %v, want the raw failure diagnostic naming the state", err)
+			}
+		}
+		if strings.Contains(err.Error(), "this run was canceled") || strings.Contains(err.Error(), ErrAwaitingMaintainer.Error()) {
+			t.Errorf("break error = %v — the pre-marker replay is the raw failure, not the canceled stop and not a park", err)
+		}
+		if *created != 0 || *cleaned != 0 {
+			t.Errorf("worktree created %d times, cleaned %d times — a broken chain must fail before anything was started", *created, *cleaned)
+		}
+	})
 }
 
 // TestDependentRunCapsFailingProbes pins the transient-error ceiling: a
@@ -353,31 +407,52 @@ func TestDependentRunCapsFailingProbes(t *testing.T) {
 	}
 }
 
-// TestDependentRunStampsPending pins the visibility contract of the wait:
-// the gate upserts WingsDependsOn (what `wings list` renders) and
-// stamps WingsStatus pending while it waits — the value that says a run
-// is live but owns no work. The probe here observes only the gate's own
-// upserts, so pending is the last value it sees even on a broken chain:
-// production registers every flow through CompleteGreen, which stamps the
-// terminal status failed over this pending once the gate's error
-// propagates.
-func TestDependentRunStampsPending(t *testing.T) {
+// TestDependentRunStampsCanceledOnBreak pins the visibility contract of the
+// wait and the break: the gate upserts WingsDependsOn (what `wings list`
+// renders) and stamps WingsStatus pending while it waits — the value that
+// says a run is live but owns no work — and when the chain breaks the stop
+// stamps WingsStatus canceled over it, the gate's own stamp (stopCanceled
+// stamps before the error propagates), so even a run replaying without the
+// CompleteGreen registration reads broken, not pending. CompleteGreen
+// re-stamps the same canceled at the choke point.
+func TestDependentRunStampsCanceledOnBreak(t *testing.T) {
+	off := false
 	env := newTestEnv(t)
 	probe := &depProbeRecorder{env: env, script: []depProbeStep{
+		{probe: activities.DependencyProbe{Status: "running"}},
 		{probe: activities.DependencyProbe{Terminal: true, Status: "failed"}},
 	}}
 	probe.record()
 	stubDormantWorktree(env)
 
+	// Mid-wait, deep inside the fallback wait and before the breaking
+	// re-probe, the run reads pending.
+	var mid depVisSnapshot
+	env.RegisterDelayedCallback(func() {
+		val, err := env.QueryWorkflow("vis")
+		if err != nil {
+			t.Errorf("mid-wait vis query: %v", err)
+		} else if err := val.Get(&mid); err != nil {
+			t.Errorf("decode mid-wait vis snapshot: %v", err)
+		}
+	}, time.Minute)
+
 	in := baseInput()
 	in.DependsOn = "tf-issue-41"
+	in.Dependency = config.DependencyConfig{FallbackBranch: "release-base", SkipFailed: &off}
 	final := runDepVisProbe(t, env, FeatureDevWorkflow, in)
 
 	if err := env.GetWorkflowError(); err == nil || !strings.Contains(err.Error(), "chain is broken") {
-		t.Fatalf("workflow error = %v, want the broken-chain failure", err)
+		t.Fatalf("workflow error = %v, want the canceled break", err)
 	}
-	if final.Status != string(StatusPending) {
-		t.Errorf("final WingsStatus = %q, want %q — the gate's during-wait stamp, which CompleteGreen's failed overrides once the error lands", final.Status, StatusPending)
+	if mid.Status != string(StatusPending) {
+		t.Errorf("mid-wait WingsStatus = %q, want %q — the during-wait stamp that says the run owns no work", mid.Status, StatusPending)
+	}
+	if mid.DependsOn != in.DependsOn {
+		t.Errorf("mid-wait WingsDependsOn = %q, want %q", mid.DependsOn, in.DependsOn)
+	}
+	if final.Status != string(StatusCanceled) {
+		t.Errorf("final WingsStatus = %q, want %q — the canceled stop's stamp over the during-wait pending", final.Status, StatusCanceled)
 	}
 	if final.DependsOn != in.DependsOn {
 		t.Errorf("WingsDependsOn = %q, want %q", final.DependsOn, in.DependsOn)
@@ -409,136 +484,130 @@ func TestNonDependentRunNeverProbes(t *testing.T) {
 	env.AssertExpectations(t)
 }
 
-// TestDependencyReleases pins the release table the gate reads: without
-// force, only a section in release posture (enabled, a fallback branch
-// resolved at start) can release, and only past a stopped state its skip
-// flags select. Under force (`run -dep-force`, riding the input as
-// DepForce) every stopped state releases whatever the section says — a
-// disabled section included. Paused is outside every set — it has not
-// stopped — and a vanished id ("not found") is a broken submit, never a
-// state to release past, force included.
+// TestDependencyReleases pins the release table the gate reads: the knob
+// (skip) is the whole decision while it is present — unset (the arg absent)
+// and explicitly true are the same release-past-everything default, an
+// explicit false refuses every stopped state. With the arg absent the
+// config's own posture applies: a section explicitly disabled refuses every
+// stopped state, otherwise each stopped state releases past its
+// skip_<state> key — defaulted on, so a plain section with a fallback
+// branch releases past all of them. Paused (has not stopped) and a vanished
+// id ("not found" — a broken submit, never a state to release past) refuse
+// structurally, whatever the knob says, and a release's nowhere-to-land is
+// the gate's face, not this predicate's.
 func TestDependencyReleases(t *testing.T) {
-	allSkips := config.DependencyConfig{
+	on := true
+	off := false
+	full := config.DependencyConfig{FallbackBranch: "release-base"}
+	zero := config.DependencyConfig{}
+	disabled := config.DependencyConfig{FallbackBranch: "release-base", Enabled: &off}
+	noParked := config.DependencyConfig{FallbackBranch: "release-base", SkipParked: &off}
+	noFailed := config.DependencyConfig{FallbackBranch: "release-base", SkipFailed: &off}
+	noCanceled := config.DependencyConfig{FallbackBranch: "release-base", SkipCanceled: &off}
+	allOff := config.DependencyConfig{
 		FallbackBranch: "release-base",
-		SkipFailed:     true,
-		SkipStuck:      true,
-		SkipCanceled:   true,
+		SkipParked:     &off,
+		SkipFailed:     &off,
+		SkipStuck:      &off,
+		SkipCanceled:   &off,
 	}
-	disabled := false
-	disabledWithBranch := allSkips
-	disabledWithBranch.Enabled = &disabled
-	noParked := config.DependencyConfig{FallbackBranch: "release-base", SkipFailed: true, SkipStuck: true, SkipCanceled: true}
-	noParked.SkipParked = &disabled
 
 	for _, c := range []struct {
 		name  string
 		cfg   config.DependencyConfig
 		state string
-		force bool
+		skip  *bool
 		want  bool
 	}{
-		{"zero value refuses every state", config.DependencyConfig{}, "parked", false, false},
-		{"zero value refuses failed", config.DependencyConfig{}, "failed", false, false},
-		{"fallback only refuses parked (the default skip is off)", config.DependencyConfig{FallbackBranch: "b"}, "parked", false, false},
-		{"fallback only refuses failed", config.DependencyConfig{FallbackBranch: "b"}, "failed", false, false},
-		{"fallback only refuses timed out", config.DependencyConfig{FallbackBranch: "b"}, "timed out", false, false},
-		{"fallback only refuses canceled", config.DependencyConfig{FallbackBranch: "b"}, "canceled", false, false},
-		{"fallback only refuses terminated", config.DependencyConfig{FallbackBranch: "b"}, "terminated", false, false},
-		{"explicit skip_parked true releases parked", func() config.DependencyConfig {
-			on := true
-			return config.DependencyConfig{FallbackBranch: "b", SkipParked: &on}
-		}(), "parked", false, true},
-		{"explicit skip_parked false refuses parked", noParked, "parked", false, false},
-		{"all skips release failed", allSkips, "failed", false, true},
-		{"all skips release timed out", allSkips, "timed out", false, true},
-		{"all skips release canceled", allSkips, "canceled", false, true},
-		{"all skips release terminated", allSkips, "terminated", false, true},
-		{"paused is outside every skip set", allSkips, "paused", false, false},
-		{"a vanished id is outside every skip set", allSkips, "not found", false, false},
-		{"an unknown status refuses", allSkips, "completed", false, false},
-		{"a disabled section refuses parked", disabledWithBranch, "parked", false, false},
-		{"a disabled section refuses failed", disabledWithBranch, "failed", false, false},
-		{"force releases past a disabled section's park", disabledWithBranch, "parked", true, true},
-		{"force releases past a disabled section's failure", disabledWithBranch, "failed", true, true},
-		{"force releases past a zero section's park", config.DependencyConfig{}, "parked", true, true},
-		{"force releases past a zero section's failure", config.DependencyConfig{}, "failed", true, true},
-		{"force releases past a zero section's timeout", config.DependencyConfig{}, "timed out", true, true},
-		{"force releases past a zero section's cancelation", config.DependencyConfig{}, "canceled", true, true},
-		{"force releases past a zero section's termination", config.DependencyConfig{}, "terminated", true, true},
-		{"force does not release a paused dependency", disabledWithBranch, "paused", true, false},
-		{"force does not release a vanished id", disabledWithBranch, "not found", true, false},
-		{"force does not release an unknown status", disabledWithBranch, "completed", true, false},
+		{"the default releases parked", full, "parked", nil, true},
+		{"the default releases failed", full, "failed", nil, true},
+		{"the default releases timed out", full, "timed out", nil, true},
+		{"the default releases canceled", full, "canceled", nil, true},
+		{"the default releases terminated", full, "terminated", nil, true},
+		{"the default releases past a zero section's park", zero, "parked", nil, true},
+		{"the default releases past a zero section's failure", zero, "failed", nil, true},
+		{"the default releases past a zero section's timeout", zero, "timed out", nil, true},
+		{"the default releases past a zero section's cancelation", zero, "canceled", nil, true},
+		{"the default releases past a zero section's termination", zero, "terminated", nil, true},
+		{"an explicit true releases parked", zero, "parked", &on, true},
+		{"an explicit true releases failed", zero, "failed", &on, true},
+		{"an explicit true releases timed out", zero, "timed out", &on, true},
+		{"an explicit true releases canceled", zero, "canceled", &on, true},
+		{"an explicit true releases terminated", zero, "terminated", &on, true},
+		{"an explicit true releases past a disabled section's park", disabled, "parked", &on, true},
+		{"an explicit true releases past a disabled section's failure", disabled, "failed", &on, true},
+		{"an explicit false refuses parked", full, "parked", &off, false},
+		{"an explicit false refuses failed", full, "failed", &off, false},
+		{"an explicit false refuses timed out", full, "timed out", &off, false},
+		{"an explicit false refuses canceled", full, "canceled", &off, false},
+		{"an explicit false refuses terminated", full, "terminated", &off, false},
+		{"an explicit false refuses past a zero section", zero, "failed", &off, false},
+		{"an explicit false overrides skip_failed true", func() config.DependencyConfig {
+			f := full
+			f.SkipFailed = &on
+			return f
+		}(), "failed", &off, false},
+		{"skip_parked false refuses only parked", noParked, "parked", nil, false},
+		{"skip_parked false releases failed", noParked, "failed", nil, true},
+		{"skip_failed false refuses failed", noFailed, "failed", nil, false},
+		{"skip_failed false releases parked", noFailed, "parked", nil, true},
+		{"skip_canceled false refuses canceled", noCanceled, "canceled", nil, false},
+		{"skip_canceled false refuses terminated too", noCanceled, "terminated", nil, false},
+		{"skip_canceled false releases timed out", noCanceled, "timed out", nil, true},
+		{"every skip flag false refuses everything", allOff, "parked", nil, false},
+		{"every skip flag false refuses everything too", allOff, "canceled", nil, false},
+		{"a disabled section refuses parked", disabled, "parked", nil, false},
+		{"a disabled section refuses failed", disabled, "failed", nil, false},
+		{"a disabled section refuses timed out", disabled, "timed out", nil, false},
+		{"a disabled section refuses canceled", disabled, "canceled", nil, false},
+		{"a disabled section refuses terminated", disabled, "terminated", nil, false},
+		{"an explicit true overrides a disabled section's refusal — the knob is the whole decision", disabled, "failed", &on, true},
+		{"an explicit false overrides a releasing section", full, "parked", &off, false},
+		{"paused is outside every skip set", full, "paused", nil, false},
+		{"paused refuses even with an explicit true", full, "paused", &on, false},
+		{"a vanished id is outside every skip set", full, "not found", nil, false},
+		{"a vanished id refuses even with an explicit true", full, "not found", &on, false},
+		{"a vanished id refuses even past a zero section", zero, "not found", &on, false},
+		{"an unknown status refuses", full, "completed", nil, false},
+		{"an unknown status refuses even with an explicit true", full, "completed", &on, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			if got := dependencyReleases(c.cfg, c.state, c.force); got != c.want {
-				t.Errorf("dependencyReleases(%+v, %q, force=%v) = %v, want %v", c.cfg, c.state, c.force, got, c.want)
+			if got := DependencyReleases(c.cfg, c.state, c.skip); got != c.want {
+				t.Errorf("DependencyReleases(%+v, %q, skip=%v) = %v, want %v", c.cfg, c.state, c.skip, got, c.want)
 			}
 		})
 	}
 }
 
 // TestDependentRunReleasesPastParkedDependency pins the release path end to
-// end: a dependency that stopped in a skip-listed state does not fail the
+// end: a dependency that stopped in a skip-listed state does not stop the
 // run — the gate starts it anyway from the resolved fallback branch
 // (injected as the worktree's BaseBranch, exactly like an approving
 // dependency's preserved branch), and the dependent starts its work rather
-// than failing. The park rides an explicit skip_parked: the default is off
-// now, so the flag is the only way the release fires.
+// than breaking. The default knob releases the parked completion now, so
+// the plain section needs no flag at all; the explicit true is the
+// identical release the CLI's `--dep-skip=true` spells.
 func TestDependentRunReleasesPastParkedDependency(t *testing.T) {
-	env := newTestEnv(t)
-	probe := &depProbeRecorder{env: env, script: []depProbeStep{
-		{probe: activities.DependencyProbe{Terminal: true, Completed: true, Result: ParkedResult("needs the maintainer"), Status: "completed"}},
-	}}
-	probe.record()
-	created, rec := stubDependentHappyPath(t, env)
-
-	in := baseInput()
-	in.DependsOn = "tf-issue-41"
-	on := true
-	in.Dependency = config.DependencyConfig{FallbackBranch: "release-base", SkipParked: &on}
-	env.ExecuteWorkflow(FeatureDevWorkflow, in)
-
-	if err := env.GetWorkflowError(); err != nil {
-		t.Fatalf("workflow error: %v — a skip-listed park must release, not fail", err)
-	}
-	if len(probe.ids) != 1 {
-		t.Errorf("probe calls = %v, want exactly one", probe.ids)
-	}
-	if created.BaseBranch != "release-base" {
-		t.Errorf("worktree BaseBranch = %q, want the resolved fallback branch", created.BaseBranch)
-	}
-	if len(rec.inputs) == 0 {
-		t.Fatal("no agent round ran — a released run starts its work")
-	}
-	env.AssertExpectations(t)
-}
-
-// TestDependentRunForcedPastStoppedDependency pins the `run -dep-force`
-// release end to end: a dependency that stopped without approval releases
-// a forced run whatever the section says — a disabled section included,
-// the section's own skip flags never consulted — and the run starts from
-// the fallback branch like any released run. Force is not a license
-// against a vanished id: a "not found" probe fails the run even forced.
-func TestDependentRunForcedPastStoppedDependency(t *testing.T) {
-	t.Run("force releases past a failed dependency with the section disabled", func(t *testing.T) {
+	t.Run("the default knob releases the parked completion", func(t *testing.T) {
 		env := newTestEnv(t)
 		probe := &depProbeRecorder{env: env, script: []depProbeStep{
-			{probe: activities.DependencyProbe{Terminal: true, Status: "failed"}},
+			{probe: activities.DependencyProbe{Terminal: true, Completed: true, Result: ParkedResult("needs the maintainer"), Status: "completed"}},
 		}}
 		probe.record()
 		created, rec := stubDependentHappyPath(t, env)
 
 		in := baseInput()
 		in.DependsOn = "tf-issue-41"
-		disabled := false
-		in.Dependency = config.DependencyConfig{Enabled: &disabled, FallbackBranch: "force-base"}
-		in.DepForce = true
+		in.Dependency = config.DependencyConfig{FallbackBranch: "release-base"}
 		env.ExecuteWorkflow(FeatureDevWorkflow, in)
 
 		if err := env.GetWorkflowError(); err != nil {
-			t.Fatalf("workflow error: %v — the forced release must fire whatever the section says", err)
+			t.Fatalf("workflow error: %v — the default release must fire, not break", err)
 		}
-		if created.BaseBranch != "force-base" {
+		if len(probe.ids) != 1 {
+			t.Errorf("probe calls = %v, want exactly one", probe.ids)
+		}
+		if created.BaseBranch != "release-base" {
 			t.Errorf("worktree BaseBranch = %q, want the resolved fallback branch", created.BaseBranch)
 		}
 		if len(rec.inputs) == 0 {
@@ -547,7 +616,132 @@ func TestDependentRunForcedPastStoppedDependency(t *testing.T) {
 		env.AssertExpectations(t)
 	})
 
-	t.Run("force releases past a parked completion with the section disabled", func(t *testing.T) {
+	t.Run("an explicit dep-skip=true releases the parked completion identically", func(t *testing.T) {
+		env := newTestEnv(t)
+		probe := &depProbeRecorder{env: env, script: []depProbeStep{
+			{probe: activities.DependencyProbe{Terminal: true, Completed: true, Result: ParkedResult("needs the maintainer"), Status: "completed"}},
+		}}
+		probe.record()
+		created, _ := stubDependentHappyPath(t, env)
+
+		in := baseInput()
+		in.DependsOn = "tf-issue-41"
+		on := true
+		in.Dependency = config.DependencyConfig{FallbackBranch: "release-base"}
+		in.DepSkip = &on
+		env.ExecuteWorkflow(FeatureDevWorkflow, in)
+
+		if err := env.GetWorkflowError(); err != nil {
+			t.Fatalf("workflow error: %v — the explicit release must fire", err)
+		}
+		if created.BaseBranch != "release-base" {
+			t.Errorf("worktree BaseBranch = %q, want the resolved fallback branch", created.BaseBranch)
+		}
+		env.AssertExpectations(t)
+	})
+}
+
+// TestDependentRunReleaseStampsStartedAt pins the released child's clock:
+// a release past a stopped dependency stamps WingsStartedAt exactly like an
+// approving dependency does — TIME bills from the gate's release, not the
+// wait — and the stamp is the chain-break marker's second face: a
+// pre-marker release (the recorded chain breaks having no stamp to replay)
+// releases without it, so replay neither wedges on the new command nor
+// rewrites an old run's clock.
+func TestDependentRunReleaseStampsStartedAt(t *testing.T) {
+	steps := []depProbeStep{
+		{probe: activities.DependencyProbe{Terminal: true, Completed: true, Result: ParkedResult("needs the maintainer"), Status: "completed"}},
+	}
+
+	t.Run("the released run stamps WingsStartedAt", func(t *testing.T) {
+		env := newTestEnv(t)
+		probe := &depProbeRecorder{env: env, script: steps}
+		probe.record()
+		stubDependentHappyPath(t, env)
+
+		in := baseInput()
+		in.DependsOn = "tf-issue-41"
+		in.Dependency = config.DependencyConfig{FallbackBranch: "release-base"}
+		final := runDepVisProbe(t, env, FeatureDevWorkflow, in)
+
+		if err := env.GetWorkflowError(); err != nil {
+			t.Fatalf("workflow error: %v — the default release must fire", err)
+		}
+		if final.StartedAt.IsZero() {
+			t.Error("WingsStartedAt absent, want the release stamp — the released child bills TIME from the gate's release, not the wait")
+		}
+		env.AssertExpectations(t)
+	})
+
+	t.Run("a pre-marker replay releases without the stamp", func(t *testing.T) {
+		env := newTestEnv(t)
+		// The version mock arms before the run: the recorded history
+		// carrying no chain-break marker, GetVersion hands back the
+		// default, and the release path must not issue the stamp command.
+		env.OnGetVersion(chainBreakCanceledChangeID, workflow.DefaultVersion, 1).Return(workflow.DefaultVersion)
+		probe := &depProbeRecorder{env: env, script: steps}
+		probe.record()
+		stubDependentHappyPath(t, env)
+
+		in := baseInput()
+		in.DependsOn = "tf-issue-41"
+		in.Dependency = config.DependencyConfig{FallbackBranch: "release-base"}
+		final := runDepVisProbe(t, env, FeatureDevWorkflow, in)
+
+		if err := env.GetWorkflowError(); err != nil {
+			t.Fatalf("workflow error: %v — a release replays even pre-marker", err)
+		}
+		if !final.StartedAt.IsZero() {
+			t.Errorf("WingsStartedAt = %v, want absent — a pre-marker release records no stamp", final.StartedAt)
+		}
+		env.AssertExpectations(t)
+	})
+}
+
+// TestDependentRunSkipKnobPastStoppedDependency pins the --dep-skip knob
+// end to end (riding the input as DepSkip): the default — the arg absent —
+// releases past every stopped state whatever the section's per-state skip
+// flags say, so the run starts from the fallback branch like any released
+// run. An explicit false is the global refusal: every stopped state breaks
+// the chain into the canceled stop. With the arg absent the section's own
+// posture still applies beneath the defaults — enabled: false is the
+// whole-section refusal, end to end the same canceled break. The knob is
+// not a license against a vanished id — a "not found" probe breaks the
+// chain under every knob — and a release with nowhere to land (an empty
+// fallback branch) stops canceled too.
+func TestDependentRunSkipKnobPastStoppedDependency(t *testing.T) {
+	on := true
+	off := false
+
+	t.Run("a section left disabled refuses into the canceled stop", func(t *testing.T) {
+		// The knob absent, the config's own posture applies: enabled: false
+		// is the whole-section refusal — the same canceled break an explicit
+		// skip=false rides (the knob's table pins the row; this is the gate
+		// face end to end).
+		env := newTestEnv(t)
+		probe := &depProbeRecorder{env: env, script: []depProbeStep{
+			{probe: activities.DependencyProbe{Terminal: true, Status: "failed"}},
+		}}
+		probe.record()
+		created, cleaned := stubDormantWorktree(env)
+
+		in := baseInput()
+		in.DependsOn = "tf-issue-41"
+		disabled := false
+		in.Dependency = config.DependencyConfig{Enabled: &disabled, FallbackBranch: "skip-base"}
+		env.ExecuteWorkflow(FeatureDevWorkflow, in)
+
+		err := env.GetWorkflowError()
+		if err == nil || !strings.Contains(err.Error(), "chain is broken") || !strings.Contains(err.Error(), "this run was canceled") {
+			t.Fatalf("workflow error = %v, want the canceled break — a section left disabled refuses with the arg absent", err)
+		}
+		if *created != 0 || *cleaned != 0 {
+			t.Errorf("worktree created %d times, cleaned %d times — the refusal fires before anything started", *created, *cleaned)
+		}
+		env.AssertExpectations(t)
+	})
+
+	t.Run("an explicit dep-skip=true releases past a disabled section's parked completion", func(t *testing.T) {
 		env := newTestEnv(t)
 		probe := &depProbeRecorder{env: env, script: []depProbeStep{
 			{probe: activities.DependencyProbe{Terminal: true, Completed: true, Result: ParkedResult("needs the maintainer"), Status: "completed"}},
@@ -558,24 +752,50 @@ func TestDependentRunForcedPastStoppedDependency(t *testing.T) {
 		in := baseInput()
 		in.DependsOn = "tf-issue-41"
 		disabled := false
-		in.Dependency = config.DependencyConfig{Enabled: &disabled, FallbackBranch: "force-base"}
-		in.DepForce = true
+		in.Dependency = config.DependencyConfig{Enabled: &disabled, FallbackBranch: "skip-base"}
+		in.DepSkip = &on
 		env.ExecuteWorkflow(FeatureDevWorkflow, in)
 
 		if err := env.GetWorkflowError(); err != nil {
-			t.Fatalf("workflow error: %v — the forced release covers the park the default no longer skips", err)
+			t.Fatalf("workflow error: %v — the explicit release covers the park whatever the section says", err)
 		}
-		if created.BaseBranch != "force-base" {
+		if created.BaseBranch != "skip-base" {
 			t.Errorf("worktree BaseBranch = %q, want the resolved fallback branch", created.BaseBranch)
 		}
 		env.AssertExpectations(t)
 	})
 
-	t.Run("a forced release with no fallback branch fails the run", func(t *testing.T) {
-		// The submit resolves the branch whenever it forces (runstart), so
-		// an empty branch here is hand-crafted or legacy input — the loud
-		// refusal is the replay-safe direction: nowhere to land is a
-		// failure before any worktree, branch, or round existed.
+	t.Run("an explicit dep-skip=false refuses a failed dependency into the canceled stop", func(t *testing.T) {
+		env := newTestEnv(t)
+		probe := &depProbeRecorder{env: env, script: []depProbeStep{
+			{probe: activities.DependencyProbe{Terminal: true, Status: "failed"}},
+		}}
+		probe.record()
+		created, cleaned := stubDormantWorktree(env)
+
+		in := baseInput()
+		in.DependsOn = "tf-issue-41"
+		in.Dependency = config.DependencyConfig{FallbackBranch: "skip-base"}
+		in.DepSkip = &off
+		env.ExecuteWorkflow(FeatureDevWorkflow, in)
+
+		err := env.GetWorkflowError()
+		if err == nil || !strings.Contains(err.Error(), "chain is broken") || !strings.Contains(err.Error(), "this run was canceled") {
+			t.Fatalf("workflow error = %v, want the canceled break — an explicit false refuses the release", err)
+		}
+		if strings.Contains(err.Error(), ErrAwaitingMaintainer.Error()) {
+			t.Errorf("break error = %v — the break is the canceled stop, not a park", err)
+		}
+		if *created != 0 || *cleaned != 0 {
+			t.Errorf("worktree created %d times, cleaned %d times — the refusal fires before anything started", *created, *cleaned)
+		}
+	})
+
+	t.Run("a release with no fallback branch stops canceled — nowhere to land", func(t *testing.T) {
+		// The submit resolves the branch for every chained run (runstart),
+		// so an empty branch here is hand-crafted or legacy input — the
+		// loud refusal is the replay-safe direction: nowhere to land is a
+		// canceled stop before any worktree, branch, or round existed.
 		env := newTestEnv(t)
 		probe := &depProbeRecorder{env: env, script: []depProbeStep{
 			{probe: activities.DependencyProbe{Terminal: true, Status: "failed"}},
@@ -586,19 +806,21 @@ func TestDependentRunForcedPastStoppedDependency(t *testing.T) {
 		in := baseInput()
 		in.DependsOn = "tf-issue-41"
 		in.Dependency = config.DependencyConfig{}
-		in.DepForce = true
 		env.ExecuteWorkflow(FeatureDevWorkflow, in)
 
 		err := env.GetWorkflowError()
-		if err == nil || !strings.Contains(err.Error(), "nowhere to land") {
+		if err == nil || !strings.Contains(err.Error(), "the release has nowhere to land") {
 			t.Fatalf("workflow error = %v, want the nowhere-to-land refusal", err)
+		}
+		if strings.Contains(err.Error(), "forced release") || strings.Contains(err.Error(), ErrAwaitingMaintainer.Error()) {
+			t.Errorf("stop error = %v — the release knob is gone; the refusal is the canceled stop, not the forced-release failure or a park", err)
 		}
 		if *created != 0 || *cleaned != 0 {
 			t.Errorf("worktree created %d times, cleaned %d times — the refusal fires before anything started", *created, *cleaned)
 		}
 	})
 
-	t.Run("force does not release past a vanished id", func(t *testing.T) {
+	t.Run("the knob does not release past a vanished id", func(t *testing.T) {
 		env := newTestEnv(t)
 		probe := &depProbeRecorder{env: env, script: []depProbeStep{
 			{probe: activities.DependencyProbe{Terminal: true, Status: "not found"}},
@@ -608,24 +830,25 @@ func TestDependentRunForcedPastStoppedDependency(t *testing.T) {
 
 		in := baseInput()
 		in.DependsOn = "tf-issue-41"
-		in.Dependency = config.DependencyConfig{FallbackBranch: "force-base"}
-		in.DepForce = true
+		in.Dependency = config.DependencyConfig{FallbackBranch: "skip-base"}
+		in.DepSkip = &on
 		env.ExecuteWorkflow(FeatureDevWorkflow, in)
 
 		err := env.GetWorkflowError()
-		if err == nil || !strings.Contains(err.Error(), "chain is broken") {
-			t.Fatalf("workflow error = %v, want the broken-chain refusal — a vanished id is a broken submit, never a state to release past", err)
+		if err == nil || !strings.Contains(err.Error(), "chain is broken") || !strings.Contains(err.Error(), "this run was canceled") {
+			t.Fatalf("workflow error = %v, want the canceled break — a vanished id is a broken submit, never a state to release past", err)
 		}
 		if *created != 0 || *cleaned != 0 {
-			t.Errorf("worktree created %d times, cleaned %d times — a broken chain must fail before anything was started", *created, *cleaned)
+			t.Errorf("worktree created %d times, cleaned %d times — a broken chain must stop before anything was started", *created, *cleaned)
 		}
 	})
 }
 
 // TestDependentRunWaitsOutPausedDependency pins that paused is not a stop:
 // the gate keeps polling a paused dependency — even with every skip flag
-// set, since paused is outside every skip set — until it resumes and
-// approves, and the run then starts from the dependency's preserved branch.
+// explicitly refused, since paused is outside every skip set — until it
+// resumes and approves, and the run then starts from the dependency's
+// preserved branch.
 func TestDependentRunWaitsOutPausedDependency(t *testing.T) {
 	env := newTestEnv(t)
 	probe := &depProbeRecorder{env: env, script: []depProbeStep{
@@ -639,11 +862,13 @@ func TestDependentRunWaitsOutPausedDependency(t *testing.T) {
 
 	in := baseInput()
 	in.DependsOn = "tf-issue-41"
+	off := false
 	in.Dependency = config.DependencyConfig{
 		FallbackBranch: "release-base",
-		SkipFailed:     true,
-		SkipStuck:      true,
-		SkipCanceled:   true,
+		SkipParked:     &off,
+		SkipFailed:     &off,
+		SkipStuck:      &off,
+		SkipCanceled:   &off,
 	}
 	env.ExecuteWorkflow(FeatureDevWorkflow, in)
 

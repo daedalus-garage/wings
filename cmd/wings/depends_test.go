@@ -69,13 +69,12 @@ func preflightDescribe(status enums.WorkflowExecutionStatus, taskQueue string) *
 // gate: a self-dependency is refused before any server call, an in-flight
 // dependency on this config's queue dispatches, an already-approved one
 // passes straight through (idempotent re-submit), and a paused one
-// dispatches (resumable, not broken). In the default refusal posture an
-// already-broken shape — a foreign queue, a failed run, or a completion
-// carrying the park marker — is refused here instead of pending forever;
-// in release posture (the section enabled with a fallback branch) the
-// failed and parked shapes dispatch, so the workflow gate applies the skip
-// flags with the same resolved section instead of the submit gate
-// pre-empting it.
+// dispatches (resumable, not broken). The knob here is the nil the CLI
+// seam rides — the release default, so an already-broken shape the config
+// does not refuse (a failed run, or a completion carrying the park marker)
+// dispatches and the workflow gate applies the same resolved posture
+// instead of the submit gate pre-empting it — while the structural
+// refusals (a foreign queue, an absent id) stop here under every knob.
 func TestPreflightDependency(t *testing.T) {
 	cfg := config.Config{Temporal: config.TemporalConfig{TaskQueue: "wings"}}
 
@@ -112,22 +111,23 @@ func TestPreflightDependency(t *testing.T) {
 		}
 	})
 
-	t.Run("an already-failed dependency is refused", func(t *testing.T) {
+	t.Run("an already-failed dependency dispatches under the default knob", func(t *testing.T) {
+		// The nil knob reads the config's own posture — defaulted on, so
+		// the failed stop releases and the workflow gate applies the same
+		// resolved section instead of the submit gate pre-empting it.
 		c := &fakeDepClient{resp: preflightDescribe(enums.WORKFLOW_EXECUTION_STATUS_FAILED, "wings")}
-		err := preflightDependency(c, cfg, "wf-2", "wf-1")
-		if err == nil || !strings.Contains(err.Error(), "already broken") {
-			t.Errorf("preflightDependency(failed) = %v, want the already-broken refusal", err)
+		if err := preflightDependency(c, cfg, "wf-2", "wf-1"); err != nil {
+			t.Errorf("preflightDependency(failed) = %v, want dispatch under the default release", err)
 		}
 	})
 
-	t.Run("an already-parked completion is refused", func(t *testing.T) {
+	t.Run("an already-parked completion dispatches under the default knob", func(t *testing.T) {
 		c := &fakeDepClient{
 			resp:   preflightDescribe(enums.WORKFLOW_EXECUTION_STATUS_COMPLETED, "wings"),
 			result: workflows.ParkedResult("needs the maintainer"),
 		}
-		err := preflightDependency(c, cfg, "wf-2", "wf-1")
-		if err == nil || !strings.Contains(err.Error(), "completed parked") {
-			t.Errorf("preflightDependency(parked) = %v, want the parked-chain refusal", err)
+		if err := preflightDependency(c, cfg, "wf-2", "wf-1"); err != nil {
+			t.Errorf("preflightDependency(parked) = %v, want dispatch under the default release", err)
 		}
 	})
 
@@ -138,30 +138,6 @@ func TestPreflightDependency(t *testing.T) {
 		c := &fakeDepClient{resp: preflightDescribe(enums.WORKFLOW_EXECUTION_STATUS_PAUSED, "wings")}
 		if err := preflightDependency(c, cfg, "wf-2", "wf-1"); err != nil {
 			t.Errorf("preflightDependency(paused) = %v, want dispatch — the gate waits on a held dependency", err)
-		}
-	})
-
-	t.Run("in release posture an already-failed dependency dispatches", func(t *testing.T) {
-		// The submit-time half of the release: a broken chain the section
-		// would release past is not refused here — dispatching lets the
-		// workflow gate apply the skip flags with the same resolved section.
-		release := cfg
-		release.Dependency = config.DependencyConfig{FallbackBranch: "release-base"}
-		c := &fakeDepClient{resp: preflightDescribe(enums.WORKFLOW_EXECUTION_STATUS_FAILED, "wings")}
-		if err := preflightDependency(c, release, "wf-2", "wf-1"); err != nil {
-			t.Errorf("preflightDependency(failed, release posture) = %v, want dispatch", err)
-		}
-	})
-
-	t.Run("in release posture an already-parked completion dispatches", func(t *testing.T) {
-		release := cfg
-		release.Dependency = config.DependencyConfig{FallbackBranch: "release-base"}
-		c := &fakeDepClient{
-			resp:   preflightDescribe(enums.WORKFLOW_EXECUTION_STATUS_COMPLETED, "wings"),
-			result: workflows.ParkedResult("needs the maintainer"),
-		}
-		if err := preflightDependency(c, release, "wf-2", "wf-1"); err != nil {
-			t.Errorf("preflightDependency(parked, release posture) = %v, want dispatch", err)
 		}
 	})
 

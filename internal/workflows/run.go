@@ -720,6 +720,21 @@ func (r *pipelineRun) parkRaw(reason string) error {
 	return fmt.Errorf("%w: %s", ErrAwaitingMaintainer, reason)
 }
 
+// stopCanceled stamps the run's WingsStatus canceled and returns the
+// cancel error that ends the workflow in Temporal ExecutionStatus
+// Canceled (canceledStopError): the stop faces — the red preflight
+// baseline, the broken dependency chain — close stopped, not parked, not
+// failed. The reason text rides the error's message; CompleteGreen
+// recognizes the face (canceledStopFace) and stamps the same terminal
+// status at the choke point, so the closed run carries the pair (Canceled,
+// WingsStatus canceled) — distinct from a wipe's Canceled close over a
+// stale live-state stamp.
+func (r *pipelineRun) stopCanceled(reason string) error {
+	r.setStatus(StatusCanceled)
+	r.logger.Info("Run stopped canceled", "Reason", reason)
+	return canceledStopError(reason)
+}
+
 // labyrinthStatusChangeID gates the labyrinth task-status stamps behind
 // workflow.GetVersion, for the same replay reason as every marker here:
 // the stamps schedule an activity command a pre-marker history does not
@@ -2154,37 +2169,46 @@ func (r *pipelineRun) finalize() (string, error) {
 	return preservedBranch, nil
 }
 
-// dependencyReleases reports whether a dependency that stopped in state —
+// DependencyReleases reports whether a dependency that stopped in state —
 // the gate's probe status, "parked" for a completed workflow carrying the
 // park marker — releases the waiting run onto the fallback branch instead
-// of failing it. Without force, the section must be in release posture
-// (enabled, a fallback branch resolved at start — the zero value keeps the
-// historical refusal, replay-safe) and the state in the skip set the
-// section's flags select. Under force (`run -dep-force`, the per-run
-// override) every stopped state releases whatever the section says; a
-// paused dependency and a vanished id ("not found") stay outside even the
-// force set — paused has not stopped, and a vanished id is a broken
-// submit, never a state to release past.
-func dependencyReleases(d config.DependencyConfig, state string, force bool) bool {
-	if force {
-		switch state {
-		case "parked", "failed", "timed out", "canceled", "terminated":
-			return true
-		}
+// of stopping it. The knob is skip, uniform across the config's skip
+// flags and the CLI's --dep-skip, and the default is on: unset (the arg
+// absent) or explicitly true releases past every stopped state — parked,
+// failed, timed out, canceled, terminated. An explicit false refuses:
+// per state in the config's skip_<state> keys, globally across every
+// stopped state when the CLI arg carries false — the arg, while present,
+// overrides the whole section's posture (the renamed --dep-force-overrides-
+// everything face: it releases past enabled: false too). With the arg
+// absent, a section explicitly disabled (enabled: false) refuses every
+// stopped state. Paused (has not stopped) and a vanished id ("not found"
+// — a broken submit, never a state to release past) refuse structurally
+// whatever the knob says. A release with an empty fallback branch refuses
+// at the gate (the branch travels in the input, resolved at submit — the
+// gate owns the nowhere-to-land face, not this predicate).
+func DependencyReleases(d config.DependencyConfig, state string, skip *bool) bool {
+	switch state {
+	case "parked", "failed", "timed out", "canceled", "terminated":
+	default:
 		return false
 	}
-	if !d.ReleasePosture() {
+	if skip != nil {
+		// The CLI arg is the whole decision while it is present: true is
+		// identical to the default, false refuses every stopped state.
+		return *skip
+	}
+	if !d.EnabledOrDefault() {
 		return false
 	}
 	switch state {
 	case "parked":
 		return d.SkipParkedOrDefault()
 	case "failed":
-		return d.SkipFailed
+		return d.SkipFailedOrDefault()
 	case "timed out":
-		return d.SkipStuck
+		return d.SkipStuckOrDefault()
 	case "canceled", "terminated":
-		return d.SkipCanceled
+		return d.SkipCanceledOrDefault()
 	}
 	return false
 }
@@ -2202,23 +2226,48 @@ func dependencyReleases(d config.DependencyConfig, state string, force bool) boo
 // byte-identically — while post-gate executions record the struct.
 const dependencyProbeRepoPathChangeID = "dependency-probe-repo-path"
 
+// chainBreakCanceledChangeID gates the dependency gate's break paths (the
+// chain-broken stop, the nowhere-to-land stop) and the released child's
+// WingsStartedAt stamp behind workflow.GetVersion: the stops replace a
+// recorded raw workflow failure — a Failed close carrying the "chain is
+// broken" error — with a cancellation close plus a canceled-status upsert,
+// and the stamp adds a command the release path never issued, all commands
+// a pre-marker history does not hold. A recorded chain break replaying
+// against this marker's absence gets DefaultVersion and fails again,
+// byte-identically, and a recorded release replays without the stamp;
+// marker-carrying executions stop canceled and stamp. The release decision
+// itself rides no marker: it is a pure function of the recorded input, and
+// the release's other commands (the status stamps, the worktree base) are
+// the ones every release already issued.
+const chainBreakCanceledChangeID = "dependency-chain-break-canceled"
+
+func chainBreakCanceled(ctx workflow.Context) bool {
+	return workflow.GetVersion(ctx, chainBreakCanceledChangeID, workflow.DefaultVersion, 1) == 1
+}
+
 // awaitDependency is the dependency gate every flow inherits through
 // startRun: the run — nothing scheduled yet, no worktree, no branch, no
 // round — polls its dependency until the probe reports an approving
 // terminal state, then injects the dependency's preserved branch as the
 // worktree base (WorktreeInput.BaseBranch only — the input's own BaseBranch
 // would flip the opening prompt to a continuation). A dependency that stops
-// without approval fails the run before anything was started — an aborted
-// chain has nothing to preserve, so the interrupt is a failure, not a park,
-// and re-submitting the chain is a human decision — unless the dependency
-// section releases that state (dependencyReleases), in which case the run
-// starts anyway from the resolved fallback branch, logged loudly so the
-// degraded chain is visible in history. A paused dependency is not a stop:
+// without approval releases the run onto the resolved fallback branch by
+// default (DependencyReleases' skip knob), logged loudly so the degraded
+// chain is visible in history — the released run stamps WingsStartedAt
+// here, so its TIME cells bill from the release, not the wait. When the
+// knob refuses (an explicit skip=false, a vanished dependency id, a
+// section left disabled) or the release has nowhere to land (an empty
+// fallback branch), the chain breaks into the canceled stop — Temporal
+// Canceled, WingsStatus canceled, the reason naming the dependency and its
+// state — instead of the raw workflow failure it used to be (per
+// chainBreakCanceledChangeID: recorded breaks replay as breaks). A paused
+// dependency is not a stop:
 // the probe reports it non-terminal and the gate keeps waiting, with the
 // unpause line logged once so a maintainer reading the log knows the run
 // is held, not hung. Transient probe errors back off and retry, capped
 // like the round timeouts: a permanently failing check (a worker too old
-// to know the activity) must fail loudly instead of pending forever. The
+// to know the activity) must fail loudly instead of pending forever — an
+// infrastructure error, never a chain break. The
 // first probe races nothing — a dependency already approved at submit
 // resolves here without a single sleep.
 //
@@ -2286,15 +2335,34 @@ func (r *pipelineRun) awaitDependency() error {
 				if probe.Completed {
 					state = "parked"
 				}
-				if dependencyReleases(r.input.Dependency, state, r.input.DepForce) {
+				if DependencyReleases(r.input.Dependency, state, r.input.DepSkip) {
 					if r.input.Dependency.FallbackBranch == "" {
+						if chainBreakCanceled(r.ctx) {
+							return r.stopCanceled(fmt.Sprintf("dependency %s %s — the release has nowhere to land: dependency.fallback_branch is empty and none was resolved at submit; set dependency.fallback_branch and re-submit", dep, state))
+						}
 						return fmt.Errorf("dependency %s %s — the forced release has nowhere to land: dependency.fallback_branch is empty and none was resolved at submit; set dependency.fallback_branch and re-submit", dep, state)
+					}
+					// The released child stamps its first moment of real work
+					// like an approved one — TIME bills from the release, not
+					// the wait — behind the gate's own marker: pre-marker
+					// release histories recorded no stamp here and replay
+					// without one.
+					if chainBreakCanceled(r.ctx) && wakeup && r.vis {
+						workflow.UpsertSearchAttributes(r.ctx, map[string]interface{}{WingsStartedAtAttr: workflow.Now(r.ctx)})
 					}
 					r.setStatus(StatusRunning)
 					r.logger.Info("Dependency stopped without approval; releasing onto the fallback branch",
-						"Dependency", dep, "State", state, "FallbackBranch", r.input.Dependency.FallbackBranch, "Forced", r.input.DepForce)
+						"Dependency", dep, "State", state, "FallbackBranch", r.input.Dependency.FallbackBranch)
 					r.worktreeInput.BaseBranch = r.input.Dependency.FallbackBranch
 					return nil
+				}
+				// The chain break: the knob refused this stopped state (an
+				// explicit skip=false, a vanished dependency id, a section
+				// left disabled) — behind the version marker the break is
+				// the canceled stop, not the raw workflow failure.
+				if chainBreakCanceled(r.ctx) {
+					return r.stopCanceled(fmt.Sprintf("dependency %s %s — the chain is broken; this run was canceled before any worktree, branch, or round existed. Resolve the dependency (check the id against \"wings list\"; closed sessions resume with `wings continue`), then re-submit",
+						dep, state))
 				}
 				return fmt.Errorf("dependency %s %s — the chain is broken; this run failed before any worktree, branch, or round existed. Resolve the dependency (check the id against \"wings list\"; closed sessions resume with `wings continue`), then re-submit",
 					dep, state)

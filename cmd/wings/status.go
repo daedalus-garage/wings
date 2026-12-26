@@ -79,6 +79,9 @@ func runStatus(cfg config.Config, configPath string, verbose bool) error {
 	var active, queued, sleeping []statusRun
 	for _, r := range runs {
 		switch r.stamp {
+		case workflows.StatusCanceled:
+			// The stop faces' stamp rides the close — a listed execution
+			// wearing it is already ending: not active, not sleeping.
 		case workflows.StatusStarved, workflows.StatusWaiting:
 			// Not using nor about to use tokens: outside the active
 			// count; verbose's sleeping listing is where they show.

@@ -351,7 +351,7 @@ func main() {
 				}
 			}
 			err = startPipelineFolders(cfg, configPath.configPath, workflowName, args[1], args[2], prompt, configPath.taskFile, configPath.taskPath, configPath.labyrinthRef, labyrinthTaskID, configPath.detach,
-				configPath.skipPreflight, configPath.depForce, resolveBranchPrefix(configPath.branchPrefix, cfg.BranchPrefix), configPath.agentCLI, folders, configPath.depends)
+				configPath.skipPreflight, configPath.depSkip, resolveBranchPrefix(configPath.branchPrefix, cfg.BranchPrefix), configPath.agentCLI, folders, configPath.depends)
 			if err != nil {
 				fail("run", err)
 			}

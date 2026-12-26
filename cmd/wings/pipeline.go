@@ -268,7 +268,7 @@ func issueIDGate(issueID string) error {
 // -cli/--cli, overrides the config's jailed agent for this run. Unless
 // detach is set, it then blocks until the pipeline finishes.
 func startPipeline(cfg config.Config, configPath, workflowName, repoPath, issueID, prompt string, detach bool, branchPrefix, agent string) error {
-	return startPipelineFolders(cfg, configPath, workflowName, repoPath, issueID, prompt, "", "", "", 0, detach, false, false, branchPrefix, agent, nil, "")
+	return startPipelineFolders(cfg, configPath, workflowName, repoPath, issueID, prompt, "", "", "", 0, detach, false, nil, branchPrefix, agent, nil, "")
 }
 
 // startPipelineFolders is startPipeline with the run's validated folder
@@ -290,7 +290,7 @@ func startPipeline(cfg config.Config, configPath, workflowName, repoPath, issueI
 // run instead of dead-ending on the seam's refusal — and the worker
 // daemon auto-start, in the same order the preflights always ran — repo
 // confirm before anything touches a daemon file.
-func startPipelineFolders(cfg config.Config, configPath, workflowName, repoPath, issueID, prompt, taskFile, taskPath, labyrinthTask string, labyrinthTaskID int, detach, skipPreflight, depForce bool, branchPrefix, agent string, folders []string, depends string) error {
+func startPipelineFolders(cfg config.Config, configPath, workflowName, repoPath, issueID, prompt, taskFile, taskPath, labyrinthTask string, labyrinthTaskID int, detach, skipPreflight bool, depSkip *bool, branchPrefix, agent string, folders []string, depends string) error {
 	// The cheap submit gates first, exactly where they always ran: a bad
 	// issue id or wire conflict must not cost a repo prompt or spawn a
 	// worker daemon.
@@ -309,7 +309,7 @@ func startPipelineFolders(cfg config.Config, configPath, workflowName, repoPath,
 		Depends:         depends,
 		Warn:            os.Stdout,
 		SkipPreflight:   skipPreflight,
-		DepForce:        depForce,
+		DepSkip:         depSkip,
 	}
 	if err := runstart.Validate(cfg, req); err != nil {
 		return err
@@ -382,7 +382,7 @@ func verifyBranchExists(repoPath, branch string) error {
 // usage error answered with the usage screen, exactly as the pre-extraction
 // gate answered it.
 func preflightDependency(c client.Client, cfg config.Config, workflowID, depID string) error {
-	err := runstart.PreflightDependency(c, cfg, workflowID, depID, false)
+	err := runstart.PreflightDependency(c, cfg, workflowID, depID, nil)
 	if errors.Is(err, runstart.ErrDependencyNotFound) {
 		usageFail("%s", err)
 	}
@@ -473,7 +473,9 @@ func dur(d time.Duration) string {
 // upserted WingsStatus over the raw Temporal enum — parks and approvals
 // are both Completed there — falling back to the enum for old runs without
 // the attribute. Closed runs render by the display taxonomy: approved →
-// completed, parked and aborted (Canceled) → paused, everything else
+// completed, parked and aborted (Canceled) → paused, the stop faces
+// (Canceled over the canceled stamp — the red preflight baseline, the
+// broken chain) → canceled, everything else
 // unchanged; a park not carrying the stamp — pre-marker history, or a
 // live-state attribute a close the stamps don't cover left behind — hides
 // in a green (or, on the oldest workers, failed) close and is recognized
@@ -501,6 +503,16 @@ func runDisplayStatus(c client.Client, info *workflow.WorkflowExecutionInfo, vis
 			return "completed"
 		case workflows.StatusParked:
 			return "paused"
+		case workflows.StatusCanceled:
+			// The pair, not the stamp alone: the canceled stamp rides the
+			// stop faces' own Canceled close (the red preflight baseline,
+			// the broken chain), while a wiped run closes Canceled over a
+			// stale live-state stamp (waiting/running) that must keep the
+			// abort face below — so the stamp names the stop only on a
+			// Canceled close.
+			if info.GetStatus() == enums.WORKFLOW_EXECUTION_STATUS_CANCELED {
+				return "canceled"
+			}
 		case workflows.StatusFailed:
 			return vis.Status
 		default:

@@ -320,58 +320,98 @@ func TestParseFlagsSkipPreflight(t *testing.T) {
 	}
 }
 
-// TestParseFlagsDepForce pins the forced-release flag's surface: both
-// spellings parse into depForce on a fresh run carrying -dep/--depends, it
-// stays off by default, a fresh run without a dependency is refused (the
-// force means nothing without the chain it forces past), and every other
-// command shape — append mode (the dependency was already resolved or
-// never existed there), a continue, and the non-run commands — is rejected
-// at parse time instead of silently dropping the flag.
-func TestParseFlagsDepForce(t *testing.T) {
-	for _, args := range [][]string{
-		{"--dep-force", "run", "/repo", "42", "-dep", "wf-1", "do it"},
-		{"run", "--dep-force", "/repo", "42", "-dep", "wf-1", "do it"},
-		{"run", "-dep", "wf-1", "-dep-force", "/repo", "42", "do it"},
+// TestParseFlagsDepSkip pins the release knob's surface: both spellings
+// parse into a non-nil depSkip on a fresh run carrying -dep/--depends, the
+// bare flag and the =true form release (=true is identical to the default's
+// release), the =false form refuses, a = form with anything else is a typo
+// refused at parse time, an unset flag leaves the knob nil (the gate reads
+// the config's own posture), a fresh run without a dependency is refused
+// (the knob means nothing without the chain it rides), and every other
+// command shape — append mode (the dependency was already resolved or never
+// existed there), a continue, and the non-run commands — is rejected at
+// parse time instead of silently dropping the flag.
+func TestParseFlagsDepSkip(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		want bool
+	}{
+		{[]string{"--dep-skip", "run", "/repo", "42", "-dep", "wf-1", "do it"}, true},
+		{[]string{"run", "--dep-skip", "/repo", "42", "-dep", "wf-1", "do it"}, true},
+		{[]string{"run", "-dep", "wf-1", "-dep-skip", "/repo", "42", "do it"}, true},
+		{[]string{"-dep-skip", "run", "/repo", "42", "-dep", "wf-1", "do it"}, true},
+		{[]string{"run", "--dep-skip=true", "/repo", "42", "-dep", "wf-1", "do it"}, true},
+		{[]string{"run", "--dep-skip=false", "/repo", "42", "-dep", "wf-1", "do it"}, false},
 	} {
-		f, rest, err := parseFlags(args)
+		f, rest, err := parseFlags(c.args)
 		if err != nil {
-			t.Errorf("parseFlags(%v): %v", args, err)
+			t.Errorf("parseFlags(%v): %v", c.args, err)
 			continue
 		}
-		if !f.depForce {
-			t.Errorf("parseFlags(%v) depForce = false, want true", args)
+		if f.depSkip == nil || *f.depSkip != c.want {
+			t.Errorf("parseFlags(%v) depSkip = %v, want a pointer to %v", c.args, f.depSkip, c.want)
 		}
 		if !reflect.DeepEqual(rest, []string{"run", "/repo", "42", "do it"}) {
-			t.Errorf("parseFlags(%v) rest = %v, want [run /repo 42 do it]", args, rest)
+			t.Errorf("parseFlags(%v) rest = %v, want [run /repo 42 do it]", c.args, rest)
 		}
 	}
 
 	f, _, err := parseFlags([]string{"run", "/repo", "42", "-dep", "wf-1", "do it"})
-	if err != nil || f.depForce {
-		t.Errorf("parseFlags(run without --dep-force): depForce = %v, err = %v, want false/nil", f.depForce, err)
+	if err != nil || f.depSkip != nil {
+		t.Errorf("parseFlags(run without --dep-skip): depSkip = %v, err = %v, want nil/nil — an unset knob stays unset", f.depSkip, err)
 	}
 
-	const freshRun = "--dep-force only applies to a fresh run"
+	const typo = `--dep-skip wants true or false, got "junk"`
 	for _, args := range [][]string{
-		{"run", "-a", "wf-1", "--dep-force", "steer it"},
-		{"--dep-force", "run", "-a", "wf-1", "steer it"},
-		{"continue", "--dep-force", "wf-1", "resume it"},
-		{"--dep-force", "list"},
-		{"log", "--status", "--dep-force", "wings-issue-42"},
+		{"run", "--dep-skip=junk", "/repo", "42", "-dep", "wf-1", "do it"},
+		{"--dep-skip=junk", "run", "/repo", "42", "-dep", "wf-1", "do it"},
+	} {
+		if _, _, err := parseFlags(args); err == nil || err.Error() != typo {
+			t.Errorf("parseFlags(%v) err = %v, want %q", args, err, typo)
+		}
+	}
+
+	const freshRun = "--dep-skip only applies to a fresh run"
+	for _, args := range [][]string{
+		{"run", "-a", "wf-1", "--dep-skip", "steer it"},
+		{"--dep-skip", "run", "-a", "wf-1", "steer it"},
+		{"continue", "--dep-skip", "wf-1", "resume it"},
+		{"--dep-skip", "list"},
+		{"log", "--status", "--dep-skip", "wings-issue-42"},
 	} {
 		if _, _, err := parseFlags(args); err == nil || err.Error() != freshRun {
 			t.Errorf("parseFlags(%v) err = %v, want %q", args, err, freshRun)
 		}
 	}
 
-	const alongside = "--dep-force only applies alongside -dep/--depends"
+	const alongside = "--dep-skip only applies alongside -dep/--depends"
 	for _, args := range [][]string{
-		{"run", "/repo", "42", "--dep-force", "do it"},
-		{"--dep-force", "run", "/repo", "42", "do it"},
+		{"run", "/repo", "42", "--dep-skip", "do it"},
+		{"--dep-skip", "run", "/repo", "42", "do it"},
 	} {
 		if _, _, err := parseFlags(args); err == nil || err.Error() != alongside {
 			t.Errorf("parseFlags(%v) err = %v, want %q", args, err, alongside)
 		}
+	}
+}
+
+// TestHelpDocumentsDepSkip pins the knob's help surface: the run screen
+// spells both forms of the flag and its =false refusal, and the retired
+// --dep-force name appears nowhere in any help screen — the rename was a
+// clean break, and a stale screen would teach an arg parseFlags refuses.
+func TestHelpDocumentsDepSkip(t *testing.T) {
+	run := commandHelp["run"]
+	for _, want := range []string{"-dep-skip", "--dep-skip", "--dep-skip=false"} {
+		if !strings.Contains(run, want) {
+			t.Errorf("commandHelp[run] is missing %q", want)
+		}
+	}
+	for name, screen := range commandHelp {
+		if strings.Contains(screen, "dep-force") {
+			t.Errorf("commandHelp[%s] still names the retired --dep-force flag", name)
+		}
+	}
+	if strings.Contains(usage, "dep-force") {
+		t.Error("usage still names the retired --dep-force flag")
 	}
 }
 

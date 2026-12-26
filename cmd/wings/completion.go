@@ -497,7 +497,7 @@ var localFlagSpecs = map[string]localFlagSpec{
 }
 
 var commandFlagSets = map[string][]string{
-	"run":               {"-c", "--config", "-w", "--workflow", "-d", "--detach", "-p", "--prefix", "-cli", "--cli", "-folder", "--folder", "-dep", "--depends", "-task", "--task", "-f", "--file", "-l", "--labyrinth", "-a", "--append", "--skip-preflight", "-dep-force", "--dep-force"},
+	"run":               {"-c", "--config", "-w", "--workflow", "-d", "--detach", "-p", "--prefix", "-cli", "--cli", "-folder", "--folder", "-dep", "--depends", "-task", "--task", "-f", "--file", "-l", "--labyrinth", "-a", "--append", "--skip-preflight", "-dep-skip", "--dep-skip"},
 	"continue":          {"-c", "--config", "-d", "--detach", "-cli", "--cli"},
 	"guide":             {"-c", "--config"},
 	"attach":            {"-c", "--config"},

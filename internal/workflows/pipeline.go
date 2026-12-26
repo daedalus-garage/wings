@@ -227,24 +227,25 @@ type PipelineInput struct {
 	// (cmd.startPipelineFolders fills FallbackBranch with the invocation
 	// branch when the section is enabled and the key unset). The gate reads
 	// it to release a run past a dependency that stopped without approval
-	// (dependencyReleases); the fallback lands in WorktreeInput.BaseBranch,
+	// (DependencyReleases); the fallback lands in WorktreeInput.BaseBranch,
 	// same as an approving dependency's preserved branch. The zero value —
-	// a run whose input predates the field, a run with no -dep, a section
-	// left disabled, or a release that never resolved a branch — keeps the
-	// historical refusal on every broken chain: Enabled nil reads true, but
-	// the empty FallbackBranch refuses, replay-safe in the loud direction
-	// like every zero-value fallback here.
+	// a run whose input predates the field, a run with no -dep, or a
+	// release that never resolved a branch — releases every stopped state
+	// by default but refuses at the empty-fallback face: the zero
+	// FallbackBranch has nowhere to land, replay-safe in the loud
+	// direction like every zero-value fallback here.
 	Dependency config.DependencyConfig
-	// DepForce, set by `run -dep-force` on a fresh run, releases this run
-	// past a dependency that already stopped without approval — parked,
-	// failed, timed out, canceled, terminated — whatever the section's
-	// skip flags say (dependencyReleases' force set); a vanished
-	// dependency id ("not found") still fails the run, and so does a
-	// forced release with no fallback branch to land on. The decision is
+	// DepSkip carries the CLI's --dep-skip (renamed from --dep-force), the
+	// per-run release knob: nil — every run before the flag existed, and
+	// every run without it — releases past every stopped dependency state,
+	// the same default the config's skip flags now carry; an explicit true
+	// is identical to the default; an explicit false refuses every stopped
+	// state, breaking the chain into the canceled stop, and overrides the
+	// config's per-state skip keys while it is present. The decision is
 	// made once, at the fresh run's start, and travels with the run like
-	// the skip flags. False — every run before the field existed, and
-	// every run without the flag — keeps the skip-flag table, replay-safe.
-	DepForce bool
+	// the skip flags. Tri-state (*bool) so unset and explicit true are
+	// distinguishable, replay-safe like every input field.
+	DepSkip *bool
 	// TinyParseSalvageTimeout bounds the tiny parse-salvage activity —
 	// both its Temporal StartToCloseTimeout and, carried on the activity
 	// input, the parsing-AI HTTP request deadline, so the outer window is
@@ -530,6 +531,14 @@ const (
 	StatusApproved RunStatus = "approved"
 	StatusParked   RunStatus = "parked"
 	StatusFailed   RunStatus = "failed"
+	// canceled is the stop face a red preflight baseline and a broken
+	// dependency chain share (rulings 2026-12-23): the run returns the
+	// canceled-category application error, Temporal closes the execution
+	// Canceled, and this stamp rides the close — the pair (Canceled,
+	// WingsStatus canceled) names the stop faces, distinct from a wipe's
+	// Canceled close over a stale live-state stamp. The reason text (the
+	// error's message) tells the two faces apart, not the vocabulary.
+	StatusCanceled RunStatus = "canceled"
 )
 
 // visibilityChangeID gates every upsert behind workflow.GetVersion: replay
@@ -591,6 +600,20 @@ const preflightSkipChangeID = "preflight-baseline-validated-skip"
 
 func baselineValidatedSkipEnabled(ctx workflow.Context) bool {
 	return workflow.GetVersion(ctx, preflightSkipChangeID, workflow.DefaultVersion, 1) == 1
+}
+
+// preflightStopChangeID gates the preflight gate's red-baseline stop
+// behind its own version marker, for the same replay reason as the
+// markers above: the stop replaces the red baseline's recorded park path
+// (a green COMPLETED completion carrying the park marker) with a
+// cancellation close plus a canceled-status upsert — commands a
+// pre-marker history does not hold. A recorded preflight park replaying
+// against this marker's absence gets DefaultVersion and parks again,
+// byte-identically; marker-carrying executions stop canceled.
+const preflightStopChangeID = "preflight-red-baseline-stop"
+
+func preflightStopEnabled(ctx workflow.Context) bool {
+	return workflow.GetVersion(ctx, preflightStopChangeID, workflow.DefaultVersion, 1) == 1
 }
 
 // starvedStatusChangeID gates the quota heartbeat's distinct run status
@@ -701,12 +724,14 @@ func CompleteGreen(fn func(workflow.Context, PipelineInput) (string, error)) fun
 		wakeup := dependencyWakeupEnabled(ctx)
 		branch, err := fn(ctx, input)
 		if vis {
-			// Terminal status stamped at the single choke point: parks and
-			// approvals are both Completed in ExecutionStatus — that gap is
-			// why the column exists.
+			// Terminal status stamped at the single choke point: parks,
+			// canceled stops, and approvals are all distinguishable from
+			// the raw enum — that gap is why the column exists.
 			switch {
 			case errors.Is(err, ErrAwaitingMaintainer):
 				setRunStatus(ctx, StatusParked)
+			case canceledStopFace(err):
+				setRunStatus(ctx, StatusCanceled)
 			case err != nil:
 				setRunStatus(ctx, StatusFailed)
 			default:
@@ -740,6 +765,27 @@ func CompleteGreen(fn func(workflow.Context, PipelineInput) (string, error)) fun
 			"Reason", err.Error())
 		return ParkedResult(err.Error()), nil
 	}
+}
+
+// canceledStopError builds the run's own cancellation: an application
+// error carrying the canceled category, whose message is the stop's
+// reason text. The SDK converts the category to a CancelWorkflowExecution
+// close — Temporal records ExecutionStatus Canceled — so the two stop
+// faces (the red preflight baseline, the broken dependency chain) end
+// stopped, not parked, not failed. The message survives the close on the
+// cancellation failure.
+func canceledStopError(reason string) error {
+	return temporal.NewApplicationErrorWithOptions(reason, temporal.ApplicationErrorOptions{
+		Category: temporal.ErrorCategoryCanceled,
+	})
+}
+
+// canceledStopFace reports whether an error is the run's own cancellation
+// (canceledStopError): CompleteGreen stamps WingsStatus canceled for it
+// instead of the failure stamp every other non-park error gets.
+func canceledStopFace(err error) bool {
+	var appErr *temporal.ApplicationError
+	return errors.As(err, &appErr) && appErr.Category() == temporal.ErrorCategoryCanceled
 }
 
 // WorkflowTypeName returns the Temporal workflow type name the SDK derives
@@ -1436,9 +1482,13 @@ testPhase:
 }
 
 // preFlightGate resolves and runs the native suite on the untouched
-// worktree before the first agent round. A red baseline parks the run —
-// no session may start on a failing suite — unless the run's input opts
-// out (PipelineInput.SkipPreflight, `run --skip-preflight`): the opted-in
+// worktree before the first agent round. A red baseline stops the run
+// canceled — no session may start on a failing suite, and the stop carries
+// no work to preserve (it fires before any worktree, branch, or round:
+// Temporal Canceled, WingsStatus canceled, the reason naming the failed
+// gate; resumption is the same re-submit-with-skip-or-fix path the park
+// offered) — unless the run's input opts out
+// (PipelineInput.SkipPreflight, `run --skip-preflight`): the opted-in
 // run still executes the suite and records the red result, then opens on
 // it deliberately, the flow's own suite gating expected to carry the fix.
 // The test-only flow is exempt by identity, not by flag: a `-w test-only`
@@ -1536,6 +1586,16 @@ func (r *pipelineRun) preFlightGate() (string, error) {
 	if r.input.Flow == "test-only" {
 		r.logger.Info("Preflight suite red; the test-only flow opens on it — repairing the suite is the run's task", "Command", command)
 		return command, nil
+	}
+	// The red baseline stops the run behind the version marker (the
+	// park-replacing cancellation above): Temporal Canceled, WingsStatus
+	// canceled, the reason naming the failed gate. The labyrinth stamp
+	// rides the replaced park path's own — parkRaw stamped failed for
+	// every stop without an implementation, and the stop keeps that face.
+	if preflightStopEnabled(r.ctx) {
+		r.logger.Info("Preflight suite failed; stopping the run canceled before the first session")
+		r.labyrinthStamp("failed", "", "")
+		return "", r.stopCanceled(fmt.Sprintf("preflight gate failed — the suite must be green before a session starts: %s", command))
 	}
 	r.logger.Info("Preflight suite failed; parking before the first session")
 	return "", r.park(fmt.Sprintf("preflight gate failed — the suite must be green before a session starts: %s", command))

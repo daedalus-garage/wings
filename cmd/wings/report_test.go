@@ -162,7 +162,7 @@ type listRow struct {
 	start             time.Time
 	close             time.Time
 	status            enums.WorkflowExecutionStatus
-	wingsStatus    string
+	wingsStatus       string
 	lastActivity      time.Time
 }
 
@@ -245,6 +245,12 @@ func TestRunRowFor(t *testing.T) {
 			name:      "a pending stamp renders the dependency gate",
 			row:       listRow{workflowID: "wf-x", runID: "r1", status: enums.WORKFLOW_EXECUTION_STATUS_RUNNING, wingsStatus: string(workflows.StatusPending), lastActivity: now.Add(-5 * time.Minute)},
 			wantState: "pending (dependency gate)",
+			wantRound: now.Add(-5 * time.Minute).UTC().Format(time.RFC3339),
+		},
+		{
+			name:      "a canceled stamp renders the stop face",
+			row:       listRow{workflowID: "wf-x", runID: "r1", status: enums.WORKFLOW_EXECUTION_STATUS_RUNNING, wingsStatus: string(workflows.StatusCanceled), lastActivity: now.Add(-5 * time.Minute)},
+			wantState: "canceled",
 			wantRound: now.Add(-5 * time.Minute).UTC().Format(time.RFC3339),
 		},
 		{

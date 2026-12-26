@@ -371,9 +371,11 @@ func uiChromeFor(nav, title string) uiChrome {
 
 // badgeClass maps a display status onto the component kit's badge colors —
 // the claudio mapping, decided: emerald running, amber waiting, muted
-// approved, red failed/parked. Paused is a resumable parked state, not a
-// failure, so it renders amber with the waiting family (the park-cause
-// banner keeps its red text — diagnostic content, not a status chip).
+// approved, red failed/parked/canceled. Paused is a resumable parked state,
+// not a failure, so it renders amber with the waiting family (the
+// park-cause banner keeps its red text — diagnostic content, not a status
+// chip); canceled is the stop faces' face — the red preflight baseline, the
+// broken chain — a stop, not a wait, so it renders red.
 func badgeClass(status string) string {
 	switch status {
 	case "running":
@@ -382,7 +384,7 @@ func badgeClass(status string) string {
 		return "b-wait"
 	case "approved", "completed":
 		return "b-idle"
-	case "parked", "failed":
+	case "parked", "failed", "canceled":
 		return "b-fail"
 	}
 	return "b-idle"
@@ -765,9 +767,9 @@ type uiFilters struct {
 
 // runStatuses is the filter's option set: every status the shared
 // derivation can render — the WingsStatus vocabulary (Q6) for live
-// runs plus the display taxonomy's closed faces (completed, paused) and
-// the pending hold.
-var runStatuses = []string{"running", "waiting", "pending", "approved", "parked", "failed", "completed", "paused"}
+// runs plus the display taxonomy's closed faces (completed, paused,
+// canceled) and the pending hold.
+var runStatuses = []string{"running", "waiting", "pending", "approved", "parked", "failed", "canceled", "completed", "paused"}
 
 func (s *uiServer) pageRuns(w http.ResponseWriter, req *http.Request) {
 	s.runsView(w, req, "page_runs")

@@ -179,12 +179,12 @@ func (s *stubPoolTemporal) SignalWorkflow(_ context.Context, workflowID, _ strin
 
 func (s *stubPoolTemporal) Close() { s.closed = true }
 
-// starvedRun is one listed execution stamped starved at lastAt — the shape
-// sleepingRuns' filters read (the WingsStatus stamp, the round stamp the
-// within-level ordering uses).
-func starvedRun(t *testing.T, dc converter.DataConverter, id string, lastAt time.Time) *workflowpb.WorkflowExecutionInfo {
+// stampedRun is one listed execution carrying the given WingsStatus stamp
+// at lastAt — the shape sleepingRuns' filters read (the WingsStatus stamp,
+// the round stamp the within-level ordering uses).
+func stampedRun(t *testing.T, dc converter.DataConverter, id string, lastAt time.Time, stamp workflows.RunStatus) *workflowpb.WorkflowExecutionInfo {
 	t.Helper()
-	status, err := dc.ToPayload(string(workflows.StatusStarved))
+	status, err := dc.ToPayload(string(stamp))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,9 +195,45 @@ func starvedRun(t *testing.T, dc converter.DataConverter, id string, lastAt time
 	return &workflowpb.WorkflowExecutionInfo{
 		Execution: &commonpb.WorkflowExecution{WorkflowId: id, RunId: id + "-run"},
 		SearchAttributes: &commonpb.SearchAttributes{IndexedFields: map[string]*commonpb.Payload{
-			workflows.WingsStatusAttr: status,
-			workflows.LastActivityAttr:   last,
+			workflows.WingsStatusAttr:  status,
+			workflows.LastActivityAttr: last,
 		}},
+	}
+}
+
+// starvedRun is one listed execution stamped starved at lastAt.
+func starvedRun(t *testing.T, dc converter.DataConverter, id string, lastAt time.Time) *workflowpb.WorkflowExecutionInfo {
+	return stampedRun(t, dc, id, lastAt, workflows.StatusStarved)
+}
+
+// TestSleepingRunsSkipsCanceledStamp pins the sleeper filter against the
+// new stop face: the canceled stamp rides the close — a listed execution
+// wearing it is a stop in flight, not a run waiting on a slot — so the
+// starved-only filter keeps it out of the revival list even fully
+// attributed, and a worker whose only attributed run stopped has no
+// sleeper at all (the caller must not spend a stop on it).
+func TestSleepingRunsSkipsCanceledStamp(t *testing.T) {
+	s := openPoolStore(t)
+	o := freshPoolOrchestrator(metricsrelay.NewPool(s), config.Config{Temporal: config.TemporalConfig{Host: deadTemporalHost}})
+	tp := &stubPoolTemporal{}
+	o.c = tp
+	now := time.Now()
+	tp.runs = []*workflowpb.WorkflowExecutionInfo{
+		starvedRun(t, o.dc, "task-w1-a", now),
+		stampedRun(t, o.dc, "task-w1-stopped", now, workflows.StatusCanceled),
+	}
+	seedLedgerTask(t, s, "w1", "task-w1-a")
+	seedLedgerTask(t, s, "w1", "task-w1-stopped")
+
+	ids, oldest, err := o.sleepingRuns("q7", "w1")
+	if err != nil {
+		t.Fatalf("sleepingRuns: %v", err)
+	}
+	if !slices.Equal(ids, []string{"task-w1-a"}) {
+		t.Errorf("sleepers = %v, want the starved run alone — a canceled-stamped run is never a sleeper", ids)
+	}
+	if oldest.IsZero() {
+		t.Error("oldest = zero time, want the starved run's round stamp as the ordering key")
 	}
 }
 

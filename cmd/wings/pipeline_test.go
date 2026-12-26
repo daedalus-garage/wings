@@ -12,6 +12,7 @@ import (
 	"time"
 
 	commonpb "go.temporal.io/api/common/v1"
+	enums "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	workflowservice "go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/converter"
@@ -607,6 +608,70 @@ func TestReadPriorRunBaselineValidation(t *testing.T) {
 			t.Error("gateGreen = true, want false — an undecodable result must not read as a green suite")
 		}
 	})
+}
+
+// TestContinuePipelineAcceptsCanceledStop pins the resume path against the
+// new stop face: a run stopped canceled (the red preflight baseline, the
+// broken chain) closes Canceled with the canceled stamp riding it, and
+// `wings continue` must accept that face exactly like any other abort —
+// reading the prior input from its history and dispatching the restart
+// from the preserved branch. The stop is a re-submit-shaped end: the face
+// is display vocabulary (runDisplayStatus renders it, the filter offers
+// it), never a continue gate, and the restarted run's BaselineValidated
+// stays false — the attempt died at the gate, so the restart re-runs it
+// (TestFeatureDevWorkflowContinuedPreflightGate's never-validated side).
+func TestContinuePipelineAcceptsCanceledStop(t *testing.T) {
+	repo := initGitRepo(t)
+	git := func(args ...string) {
+		t.Helper()
+		full := append([]string{"-C", repo, "-c", "user.email=test@example.com", "-c", "user.name=test"}, args...)
+		if out, err := exec.Command("git", full...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	// The preserved aborted branch is verifyBranch's precondition — the
+	// resume path's own gate, not this pin's subject.
+	git("commit", "--allow-empty", "--quiet", "-m", "seed")
+	git("branch", "aborted/issue-42")
+
+	in := workflows.PipelineInput{
+		RepoPath:   repo,
+		IssueID:    "42",
+		Prompt:     "implement the feature",
+		BaseBranch: "aborted/issue-42",
+	}
+	// The canceled stop's history: the started input, then the canceled
+	// close — the stamp rides the close and the face is the close.
+	history := []*historypb.HistoryEvent{
+		startedInputEvent(t, in),
+		{
+			EventId:   2,
+			EventType: enums.EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED,
+			Attributes: &historypb.HistoryEvent_WorkflowExecutionCanceledEventAttributes{
+				WorkflowExecutionCanceledEventAttributes: &historypb.WorkflowExecutionCanceledEventAttributes{
+					WorkflowTaskCompletedEventId: 1,
+				},
+			},
+		},
+	}
+	fake := &continueFrontend{histories: map[string][]*historypb.HistoryEvent{"wf": history}}
+	cfg := serveContinueFake(t, fake)
+
+	captureStdout(t, func() {
+		if err := continuePipeline(cfg, "wf", "carry on", true, ""); err != nil {
+			t.Fatalf("continuePipeline(canceled stop): %v", err)
+		}
+	})
+	if len(fake.starts) != 1 {
+		t.Fatalf("continue issued %d starts, want 1 — the canceled stop face must not block the resume", len(fake.starts))
+	}
+	got := dispatchedInput(t, fake.starts[0])
+	if got.BaseBranch != "aborted/issue-42" {
+		t.Errorf("dispatched BaseBranch = %q, want the aborted attempt's preserved branch", got.BaseBranch)
+	}
+	if got.BaselineValidated {
+		t.Error("dispatched BaselineValidated = true, want false — a gate-stopped attempt has no validated baseline to thread")
+	}
 }
 
 // continueFrontend is the gRPC face `continuePipeline` dials: canned

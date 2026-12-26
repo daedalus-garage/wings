@@ -1151,13 +1151,16 @@ type LabyrinthConfig struct {
 }
 
 // DependencyConfig governs what a run does when its `depends_on`
-// dependency stops without approval. The default posture is still the
-// refusal the gate has always had — the run fails before anything was
-// started — because the skip flags all default false and an empty
-// fallback_branch gives a release nowhere to land. opting into
-// `fallback_branch` turns the gate from a wall into a switch: a dependency
-// that stopped in a skip-listed state releases the waiting run onto that
-// branch instead of failing it.
+// dependency stops without approval. The release default is on (the skip
+// verb, uniform across this section's keys and the CLI's --dep-skip): a
+// stopped dependency — parked, failed, timed out, canceled, terminated —
+// releases the waiting run onto `fallback_branch`, which starts its
+// worktree there instead of stopping. `skip_<state>: false` refuses that
+// state, breaking the chain into the canceled stop; enabled: false refuses
+// every state. An empty fallback_branch gives a release nowhere to land
+// and refuses at the gate (the branch is resolved at submit — the
+// invocation branch when the key is unset — so the refusal is the
+// unresolvable corner, not the default).
 type DependencyConfig struct {
 	// Enabled gates the whole section: false restores the unconditional
 	// refusal whatever the other fields say. Default true; tri-state
@@ -1175,22 +1178,25 @@ type DependencyConfig struct {
 	FallbackBranch string `yaml:"fallback_branch"`
 	// SkipParked releases a run past a dependency that ended in a park
 	// (preserved on its aborted branch, resumable with `wings
-	// continue`). Default false, like every other skip flag: a parked
-	// origin released its dependent onto the fallback branch no approved
-	// dependency delivered (the branch-tail-fmt release, 2026-11-29), so
-	// moving past a park — even one whose work survives — is an explicit
-	// choice: the config flag, or the per-run `-dep-force`. Tri-state
-	// like Enabled for the same reason.
+	// continue`). Default true like every other skip flag now — the
+	// released dependent starts from a fallback branch no approved
+	// dependency delivered (the branch-tail-fmt release, 2026-11-29) —
+	// and skip_parked: false refuses that state. Tri-state like Enabled
+	// so the explicit false is distinguishable from the unset default.
 	SkipParked *bool `yaml:"skip_parked,omitempty"`
-	// SkipFailed releases past a dependency whose workflow failed. Default
-	// false: a failed dependency produced nothing to build on.
-	SkipFailed bool `yaml:"skip_failed"`
+	// SkipFailed releases past a dependency whose workflow failed.
+	// Default true; skip_failed: false refuses that state. Tri-state for
+	// the same reason.
+	SkipFailed *bool `yaml:"skip_failed,omitempty"`
 	// SkipStuck releases past a dependency that ran past its Temporal
-	// timeouts and was killed (status "timed out"). Default false.
-	SkipStuck bool `yaml:"skip_stuck"`
+	// timeouts and was killed (status "timed out"). Default true;
+	// skip_stuck: false refuses that state. Tri-state for the same
+	// reason.
+	SkipStuck *bool `yaml:"skip_stuck,omitempty"`
 	// SkipCanceled releases past a dependency that was canceled or
-	// terminated. Default false.
-	SkipCanceled bool `yaml:"skip_canceled"`
+	// terminated. Default true; skip_canceled: false refuses that state.
+	// Tri-state for the same reason.
+	SkipCanceled *bool `yaml:"skip_canceled,omitempty"`
 }
 
 // EnabledOrDefault reports the section's effective enabled: true unless an
@@ -1199,19 +1205,37 @@ func (d DependencyConfig) EnabledOrDefault() bool {
 	return d.Enabled == nil || *d.Enabled
 }
 
-// SkipParkedOrDefault reports the effective skip_parked: false unless an
-// explicit true was loaded (the default — nil — is off, like every other
-// skip flag).
+// SkipParkedOrDefault reports the effective skip_parked: true unless an
+// explicit false was loaded (the default — nil — releases, like every
+// other skip flag now).
 func (d DependencyConfig) SkipParkedOrDefault() bool {
-	return d.SkipParked != nil && *d.SkipParked
+	return d.SkipParked == nil || *d.SkipParked
+}
+
+// SkipFailedOrDefault reports the effective skip_failed: true unless an
+// explicit false was loaded.
+func (d DependencyConfig) SkipFailedOrDefault() bool {
+	return d.SkipFailed == nil || *d.SkipFailed
+}
+
+// SkipStuckOrDefault reports the effective skip_stuck: true unless an
+// explicit false was loaded.
+func (d DependencyConfig) SkipStuckOrDefault() bool {
+	return d.SkipStuck == nil || *d.SkipStuck
+}
+
+// SkipCanceledOrDefault reports the effective skip_canceled: true unless
+// an explicit false was loaded.
+func (d DependencyConfig) SkipCanceledOrDefault() bool {
+	return d.SkipCanceled == nil || *d.SkipCanceled
 }
 
 // ReleasePosture reports whether the section can release a dependent run
 // past a dependency that stopped without approval: enabled, with a
-// fallback branch resolved. Both the submit preflight and the workflow
-// gate key on it; which stopped states actually release is the skip flags'
-// decision (workflows.dependencyReleases), and a paused or vanished
-// dependency is outside every skip set.
+// fallback branch resolved. The skip flags decide which stopped states
+// actually release (workflows.DependencyReleases, default on) — the
+// posture is the section-level floor beneath them — and a paused or
+// vanished dependency is outside every skip set.
 func (d DependencyConfig) ReleasePosture() bool {
 	return d.EnabledOrDefault() && d.FallbackBranch != ""
 }
@@ -1906,8 +1930,8 @@ type Config struct {
 	// TestOutput is the suite-output dump toggle; inactive unless Enabled
 	// (see TestOutputConfig).
 	TestOutput TestOutputConfig `yaml:"test_output"`
-	// Dependency governs the -dep gate's broken-chain answer: refuse (the
-	// historical default) or release onto a fallback branch (see
+	// Dependency governs the -dep gate's broken-chain answer: release onto
+	// a fallback branch (the default) or refuse a state explicitly (see
 	// DependencyConfig).
 	Dependency DependencyConfig `yaml:"dependency"`
 	// AIMemory is the jailed ai-memory option (see AIMemoryConfig); off —
