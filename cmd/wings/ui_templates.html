@@ -475,10 +475,11 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
  {{if .TemporalURL}}<a class="btn text-xs" href="{{.TemporalURL}}" target="_blank" rel="noopener">Temporal UI ↗</a>{{end}}
 </div>
 
-{{if or (eq .Status "failed") (eq .Status "paused")}}
+{{if or (eq .Status "failed") (eq .Status "paused") (eq .Status "canceled")}}
 <div class="card p-4 mb-4 text-sm">
  {{if .ParkCause}}<div class="mono text-xs text-red-700 dark:text-red-400 break-words">park reason: {{.ParkCause}}</div>{{end}}
  {{if .FailCause}}<div class="mono text-xs text-red-700 dark:text-red-400 break-words">failure: {{.FailCause}}</div>{{end}}
+ {{if .StopCause}}<div class="mono text-xs text-red-700 dark:text-red-400 break-words">stop reason: {{.StopCause}}</div>{{end}}
  <div class="text-slate-500 mt-1">This session is closed but resumable: <span class="mono">wings continue {{.WorkflowID}}</span></div>
 </div>
 {{end}}

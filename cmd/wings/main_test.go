@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/temporal"
 
 	"github.com/daedalus-garage/wings/internal/config"
 	"github.com/daedalus-garage/wings/internal/version"
@@ -821,5 +822,48 @@ func TestAwaitPipelineParked(t *testing.T) {
 	})
 	if !strings.Contains(out, "wings/issue-42-1") {
 		t.Errorf("success output %q should name the preserved branch", out)
+	}
+}
+
+// TestAwaitPipelineCanceledStopDetails pins the canceled stop's client-side
+// reporting: the reason rides the close as the cancellation details — never
+// the bare error's Error(), whose text is the SDK's fixed close message —
+// and awaitPipeline recovers it from the surfaced *temporal.CanceledError,
+// printing the stop line and the resume hint and returning the
+// reason-shaped error. A details-less cancel close (a wipe's) keeps the
+// bare execution error: no stop line, no resume hint — the details gate is
+// what keeps the wipe face off.
+func TestAwaitPipelineCanceledStopDetails(t *testing.T) {
+	const reason = "preflight gate failed — the suite must be green before a session starts: go test ./..."
+
+	out := captureStdout(t, func() {
+		err := awaitPipeline(stubWorkflowRun{id: "wings-issue-42", getErr: temporal.NewCanceledError(reason)})
+		if err == nil || err.Error() != "workflow stopped canceled: "+reason {
+			t.Errorf("awaitPipeline(canceled stop) = %v, want the reason-shaped execution error", err)
+		}
+		if errors.Is(err, errRunParked) {
+			t.Error("a canceled stop must not be labeled as parked — nothing waits for a maintainer")
+		}
+	})
+	for _, want := range []string{
+		"Workflow stopped canceled: " + reason,
+		`wings continue wings-issue-42`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("canceled-stop output %q should contain %q", out, want)
+		}
+	}
+
+	out = captureStdout(t, func() {
+		err := awaitPipeline(stubWorkflowRun{id: "wings-issue-42", getErr: temporal.NewCanceledError()})
+		if err == nil || !strings.Contains(err.Error(), "workflow execution") {
+			t.Errorf("awaitPipeline(details-less cancel) = %v, want a wrapped execution error", err)
+		}
+		if errors.Is(err, errRunParked) {
+			t.Error("a details-less cancel close must not be labeled as parked")
+		}
+	})
+	if strings.Contains(out, "stopped canceled") || strings.Contains(out, "continue") {
+		t.Errorf("details-less cancel output %q should not carry the stop line or the resume hint", out)
 	}
 }

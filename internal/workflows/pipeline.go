@@ -758,6 +758,9 @@ func CompleteGreen(fn func(workflow.Context, PipelineInput) (string, error)) fun
 				workflow.GetLogger(ctx).Info("Poked dependents waiting on this run", "Dependents", poked)
 			}
 		}
+		// The stop's wrapper comes off here, after the stamp and the poke:
+		// the close switch sees the bare *temporal.CanceledError.
+		err = unwrapStopCanceled(err)
 		if err == nil || !errors.Is(err, ErrAwaitingMaintainer) {
 			return branch, err
 		}
@@ -767,25 +770,33 @@ func CompleteGreen(fn func(workflow.Context, PipelineInput) (string, error)) fun
 	}
 }
 
-// canceledStopError builds the run's own cancellation: an application
-// error carrying the canceled category, whose message is the stop's
-// reason text. The SDK converts the category to a CancelWorkflowExecution
-// close — Temporal records ExecutionStatus Canceled — so the two stop
-// faces (the red preflight baseline, the broken dependency chain) end
-// stopped, not parked, not failed. The message survives the close on the
-// cancellation failure.
-func canceledStopError(reason string) error {
-	return temporal.NewApplicationErrorWithOptions(reason, temporal.ApplicationErrorOptions{
-		Category: temporal.ErrorCategoryCanceled,
-	})
+// canceledStopFace reports whether an error is the run's own cancellation
+// — the stopCanceledError wrapper only stopCanceled produces, through any
+// %w wrapping: CompleteGreen stamps WingsStatus canceled for it instead of
+// the failure stamp every other non-park error gets. The SDK's own bare
+// canceled errors (a wipe landing on a sleep among them) do not wear the
+// wrapper: they keep the run's live-state stamp and the abort face the
+// display taxonomy gives a wiped run — the face is the run's own
+// decision, never the error's shape. The stop's reason text is the
+// wrapper's Error(); the bare error the unwrap hands the SDK carries it
+// as the cancellation details, not as its message, which is the SDK's
+// fixed canceled-close text.
+func canceledStopFace(err error) bool {
+	var stop *stopCanceledError
+	return errors.As(err, &stop)
 }
 
-// canceledStopFace reports whether an error is the run's own cancellation
-// (canceledStopError): CompleteGreen stamps WingsStatus canceled for it
-// instead of the failure stamp every other non-park error gets.
-func canceledStopFace(err error) bool {
-	var appErr *temporal.ApplicationError
-	return errors.As(err, &appErr) && appErr.Category() == temporal.ErrorCategoryCanceled
+// unwrapStopCanceled strips the stopCanceledError wrapper off a stopped
+// run's error, handing the SDK the bare *temporal.CanceledError its close
+// switch converts into a CancelWorkflowExecution close — a wrapper at the
+// close would fail the run as a plain error and lose the cancellation.
+// Every other error is returned unchanged.
+func unwrapStopCanceled(err error) error {
+	var stop *stopCanceledError
+	if errors.As(err, &stop) {
+		return stop.CanceledError
+	}
+	return err
 }
 
 // WorkflowTypeName returns the Temporal workflow type name the SDK derives

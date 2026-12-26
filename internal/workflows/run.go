@@ -720,19 +720,49 @@ func (r *pipelineRun) parkRaw(reason string) error {
 	return fmt.Errorf("%w: %s", ErrAwaitingMaintainer, reason)
 }
 
+// stopCanceledError is the run's own canceled stop: the bare
+// *temporal.CanceledError the SDK turns into a CancelWorkflowExecution
+// close, wrapped so the stop is recognizable as the run's own — a wipe's
+// cancellation arrives as the SDK's bare canceled errors out of the
+// sleeps (workflow.ErrCanceled among them), never wearing this wrapper,
+// so the stop faces keep a face a wipe cannot wear (canceledStopFace).
+// Error() is the reason text — the stop's diagnostic, what the error the
+// flow returns reads as — and the same reason rides the cancellation
+// details for readers that pull them off the surfaced
+// *temporal.CanceledError.
+type stopCanceledError struct {
+	*temporal.CanceledError
+	reason string
+}
+
+func (e *stopCanceledError) Error() string { return e.reason }
+
+// Unwrap exposes the carried *temporal.CanceledError: anything matching
+// for a cancellation — the SDK's close recognition among it — sees the
+// run's own stop as a cancellation.
+func (e *stopCanceledError) Unwrap() error { return e.CanceledError }
+
 // stopCanceled stamps the run's WingsStatus canceled and returns the
-// cancel error that ends the workflow in Temporal ExecutionStatus
-// Canceled (canceledStopError): the stop faces — the red preflight
-// baseline, the broken dependency chain — close stopped, not parked, not
-// failed. The reason text rides the error's message; CompleteGreen
-// recognizes the face (canceledStopFace) and stamps the same terminal
-// status at the choke point, so the closed run carries the pair (Canceled,
-// WingsStatus canceled) — distinct from a wipe's Canceled close over a
-// stale live-state stamp.
+// run's own stop error (stopCanceledError): a bare
+// *temporal.CanceledError carrying the reason, which CompleteGreen
+// unwraps before the error leaves the workflow, so the SDK's own
+// recognition converts the workflow's return into a
+// CancelWorkflowExecution close: Temporal records ExecutionStatus
+// Canceled, and the stop faces — the red preflight baseline, the broken
+// dependency chain — end stopped, not parked, not failed. The reason
+// text rides the close as the cancellation failure's details payload,
+// retrievable from the surfaced *temporal.CanceledError's details
+// accessors — never from that bare error's Error(), whose text is the
+// SDK's fixed close message; the wrapper's own Error() carries the
+// reason for every reader that meets the stop before the unwrap.
+// CompleteGreen recognizes the face (canceledStopFace) and stamps the
+// same terminal status at the choke point, so the closed run carries the
+// pair (Canceled, WingsStatus canceled) — distinct from a wipe's
+// Canceled close over a stale live-state stamp.
 func (r *pipelineRun) stopCanceled(reason string) error {
 	r.setStatus(StatusCanceled)
 	r.logger.Info("Run stopped canceled", "Reason", reason)
-	return canceledStopError(reason)
+	return &stopCanceledError{CanceledError: temporal.NewCanceledError(reason).(*temporal.CanceledError), reason: reason}
 }
 
 // labyrinthStatusChangeID gates the labyrinth task-status stamps behind

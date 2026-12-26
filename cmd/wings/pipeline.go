@@ -24,6 +24,7 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
+	"go.temporal.io/sdk/temporal"
 	"golang.org/x/sys/unix"
 
 	"github.com/daedalus-garage/wings/internal/activities"
@@ -1177,6 +1178,23 @@ func awaitPipeline(run client.WorkflowRun) error {
 			fmt.Printf("Workflow parked: %v\n", err)
 			fmt.Printf("The attempt's work is preserved on its aborted/ branch — resume with: wings continue %s \"<prompt>\"\n", run.GetID())
 			return errRunParked
+		}
+		// A canceled stop (the red preflight baseline, the broken chain)
+		// crosses the workflow→client boundary as the SDK's canceled
+		// close: its Error() is the SDK's fixed "canceled" text, and the
+		// reason survives the boundary only as the cancellation details —
+		// the same payload the run-detail page renders (stopCanceled).
+		// Recover it here, where the park branches print theirs; a wipe's
+		// cancel close carries no details and keeps the bare execution
+		// error below.
+		var stop *temporal.CanceledError
+		if errors.As(err, &stop) && stop.HasDetails() {
+			var reason string
+			if stop.Details(&reason) == nil && reason != "" {
+				fmt.Printf("Workflow stopped canceled: %s\n", reason)
+				fmt.Printf("The run is closed but resumable: wings continue %s \"<prompt>\"\n", run.GetID())
+				return fmt.Errorf("workflow stopped canceled: %s", reason)
+			}
 		}
 		return fmt.Errorf("workflow execution: %w", err)
 	}

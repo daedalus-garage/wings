@@ -101,11 +101,14 @@ func readDepVis(ctx workflow.Context) depVisSnapshot {
 	return s
 }
 
-// runDepVisProbe executes flow behind a "vis" query handler and captures
-// the attributes read after the flow returned — the same shape as
-// runVisProbe, with the dependency attributes included.
-func runDepVisProbe(t *testing.T, env *testsuite.TestWorkflowEnvironment, flow func(workflow.Context, PipelineInput) (string, error), in PipelineInput) depVisSnapshot {
-	t.Helper()
+// registerDepVisProbe registers the dep-vis wrapper workflow and returns
+// its execute half, which runs the wrapper and captures the attributes
+// read after the flow returned. The split exists for ordering: the
+// environment refuses a workflow registration once a workflow mock exists
+// (the same rule registerPipelineActivities defers to), so a test arming
+// a version mock between setup and execution registers first and executes
+// after the mocks — the forced shape of TestDependentRunLegacyReplayGate.
+func registerDepVisProbe(env *testsuite.TestWorkflowEnvironment, flow func(workflow.Context, PipelineInput) (string, error)) func(PipelineInput) depVisSnapshot {
 	final := new(depVisSnapshot)
 	env.RegisterWorkflowWithOptions(func(ctx workflow.Context, input PipelineInput) (string, error) {
 		if err := workflow.SetQueryHandler(ctx, "vis", func() (depVisSnapshot, error) {
@@ -117,8 +120,18 @@ func runDepVisProbe(t *testing.T, env *testsuite.TestWorkflowEnvironment, flow f
 		*final = readDepVis(ctx)
 		return "", err
 	}, workflow.RegisterOptions{Name: "depVisProbe"})
-	env.ExecuteWorkflow("depVisProbe", in)
-	return *final
+	return func(in PipelineInput) depVisSnapshot {
+		env.ExecuteWorkflow("depVisProbe", in)
+		return *final
+	}
+}
+
+// runDepVisProbe executes flow behind a "vis" query handler and captures
+// the attributes read after the flow returned — the same shape as
+// runVisProbe, with the dependency attributes included.
+func runDepVisProbe(t *testing.T, env *testsuite.TestWorkflowEnvironment, flow func(workflow.Context, PipelineInput) (string, error), in PipelineInput) depVisSnapshot {
+	t.Helper()
+	return registerDepVisProbe(env, flow)(in)
 }
 
 // runPokeProbe executes flow behind a wrapper that captures the run's own
@@ -675,9 +688,12 @@ func TestDependentRunReleaseStampsStartedAt(t *testing.T) {
 
 	t.Run("a pre-marker replay releases without the stamp", func(t *testing.T) {
 		env := newTestEnv(t)
-		// The version mock arms before the run: the recorded history
-		// carrying no chain-break marker, GetVersion hands back the
-		// default, and the release path must not issue the stamp command.
+		// The wrapper registers before any mock — the environment refuses
+		// a registration once a workflow mock exists — then the version
+		// mock arms before the run: the recorded history carrying no
+		// chain-break marker, GetVersion hands back the default, and the
+		// release path must not issue the stamp command.
+		run := registerDepVisProbe(env, FeatureDevWorkflow)
 		env.OnGetVersion(chainBreakCanceledChangeID, workflow.DefaultVersion, 1).Return(workflow.DefaultVersion)
 		probe := &depProbeRecorder{env: env, script: steps}
 		probe.record()
@@ -686,7 +702,7 @@ func TestDependentRunReleaseStampsStartedAt(t *testing.T) {
 		in := baseInput()
 		in.DependsOn = "tf-issue-41"
 		in.Dependency = config.DependencyConfig{FallbackBranch: "release-base"}
-		final := runDepVisProbe(t, env, FeatureDevWorkflow, in)
+		final := run(in)
 
 		if err := env.GetWorkflowError(); err != nil {
 			t.Fatalf("workflow error: %v — a release replays even pre-marker", err)
