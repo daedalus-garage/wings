@@ -1,11 +1,13 @@
 package metricsrelay
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"io"
 	"log"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -602,6 +604,60 @@ func TestProxyTokenGate(t *testing.T) {
 		h.Set("Authorization", "Bearer task-w1-role-dev-round-3-rk-deadbeef")
 		if status, _ := postRelay(t, stagedOpenAI+"/chat/completions", h, []byte(`{}`)); status != http.StatusUnauthorized {
 			t.Fatalf("status = %d, want 401", status)
+		}
+	})
+
+	t.Run("refused round closes the connection", func(t *testing.T) {
+		// The gate answers 401 without consuming the request body, and
+		// the forward handler runs full duplex — an unread body on a
+		// kept-alive connection races the server's next-request read:
+		// the serve loop panics "invalid concurrent Body.Read call"
+		// (golang/go#68560, unfixed on Go 1.26) and resets every pooled
+		// client connection. A refused round therefore marks the
+		// connection for close. This reads the raw wire: the transport
+		// strips hop-by-hop headers from a parsed resp.Header.
+		u, err := url.Parse(stagedOpenAI + "/chat/completions")
+		if err != nil {
+			t.Fatalf("parse staged url: %v", err)
+		}
+		conn, err := net.Dial("tcp", u.Host)
+		if err != nil {
+			t.Fatalf("dial relay: %v", err)
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(10 * time.Second))
+		req := "POST " + u.RequestURI() + " HTTP/1.1\r\n" +
+			"Host: " + u.Host + "\r\n" +
+			"Content-Type: application/json\r\n" +
+			"Content-Length: 2\r\n" +
+			"Authorization: Bearer task-w1-role-dev-round-3-rk-deadbeef\r\n" +
+			"\r\n{}"
+		if _, err := conn.Write([]byte(req)); err != nil {
+			t.Fatalf("write request: %v", err)
+		}
+		br := bufio.NewReader(conn)
+		statusLine, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read status line: %v", err)
+		}
+		if !strings.Contains(statusLine, " 401 ") {
+			t.Fatalf("status line = %q, want 401", strings.TrimSpace(statusLine))
+		}
+		connection := ""
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				t.Fatalf("read response head: %v", err)
+			}
+			if line == "\r\n" {
+				break
+			}
+			if name, val, ok := strings.Cut(line, ":"); ok && strings.EqualFold(name, "Connection") {
+				connection = strings.TrimSpace(val)
+			}
+		}
+		if !strings.EqualFold(connection, "close") {
+			t.Errorf("refused round Connection header = %q, want close — an unread request body on a kept-alive connection races the server's next-request read", connection)
 		}
 	})
 

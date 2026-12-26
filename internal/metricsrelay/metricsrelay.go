@@ -1284,6 +1284,22 @@ func (r *Relay) serveLedger(w http.ResponseWriter, req *http.Request) {
 // resolve the upstream, forward, and — for the two inspected POST shapes —
 // tee the response body so the usage block lands in the ledger while the
 // client's bytes stream through unharmed.
+// refusedRoundError answers a refused or failed round and marks the
+// connection for close. The full-duplex forward handlers exit here with
+// the request body unread, and an unread body on a kept-alive connection
+// races the server's next-request read: the drain-to-EOF in finishRequest
+// fires the onHitEOF background read after abortPendingRead has run, and
+// the serve loop then panics with "invalid concurrent Body.Read call" on
+// its next request, resetting pooled client connections
+// (golang/go#68560 — Go 1.27 patched the stdlib race window, 1.26 did
+// not; a closed connection is never re-read on any toolchain). The
+// handler-set close rides the wire but not a parsed resp.Header — the
+// transport strips hop-by-hop headers.
+func refusedRoundError(w http.ResponseWriter, msg string, code int) {
+	w.Header().Set("Connection", "close")
+	http.Error(w, msg, code)
+}
+
 func (r *Relay) serveProxy(w http.ResponseWriter, req *http.Request) {
 	rest, ok := strings.CutPrefix(req.URL.Path, prefix)
 	if !ok {
@@ -1379,7 +1395,7 @@ func (r *Relay) serveProxy(w http.ResponseWriter, req *http.Request) {
 	defer cancelUp()
 	up, err := http.NewRequestWithContext(upCtx, req.Method, forward, body)
 	if err != nil {
-		http.Error(w, "metricsrelay: build upstream request: "+err.Error(), http.StatusBadGateway)
+		refusedRoundError(w, "metricsrelay: build upstream request: "+err.Error(), http.StatusBadGateway)
 		return
 	}
 	// http.NewRequestWithContext leaves ContentLength unset for a body it
@@ -1402,7 +1418,7 @@ func (r *Relay) serveProxy(w http.ResponseWriter, req *http.Request) {
 	// the inbound credential untouched once the token checks.
 	if keyed {
 		if !tokenPresented(token, regToken) {
-			http.Error(w, "metricsrelay: keyed round presents no valid registration token", http.StatusUnauthorized)
+			refusedRoundError(w, "metricsrelay: keyed round presents no valid registration token", http.StatusUnauthorized)
 			return
 		}
 		if cred != "" {
@@ -1425,7 +1441,7 @@ func (r *Relay) serveProxy(w http.ResponseWriter, req *http.Request) {
 	resp, err := http.DefaultTransport.RoundTrip(up)
 	if err != nil {
 		log.Printf("metricsrelay: upstream unreachable worker=%s wire=%s: %v", worker, wire, err)
-		http.Error(w, "metricsrelay: upstream unreachable", http.StatusBadGateway)
+		refusedRoundError(w, "metricsrelay: upstream unreachable", http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
@@ -1730,7 +1746,7 @@ func (r *Relay) forwardManaged(w http.ResponseWriter, req *http.Request, forward
 	defer cancelUp()
 	up, err := http.NewRequestWithContext(upCtx, req.Method, forward, body)
 	if err != nil {
-		http.Error(w, "metricsrelay: build upstream request: "+err.Error(), http.StatusBadGateway)
+		refusedRoundError(w, "metricsrelay: build upstream request: "+err.Error(), http.StatusBadGateway)
 		return forwardResult{}, false
 	}
 	// http.NewRequestWithContext leaves ContentLength unset for a body it
@@ -1746,7 +1762,7 @@ func (r *Relay) forwardManaged(w http.ResponseWriter, req *http.Request, forward
 	resp, err := http.DefaultTransport.RoundTrip(up)
 	if err != nil {
 		log.Printf("metricsrelay: upstream unreachable wire=%s: %v", wire, err)
-		http.Error(w, "metricsrelay: upstream unreachable", http.StatusBadGateway)
+		refusedRoundError(w, "metricsrelay: upstream unreachable", http.StatusBadGateway)
 		return forwardResult{}, false
 	}
 	defer resp.Body.Close()
