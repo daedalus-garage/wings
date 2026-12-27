@@ -631,6 +631,46 @@ func TestEyesMergeLayoutMergeRules(t *testing.T) {
 		sectionRefsOnce(t, merged.Sections)
 	})
 
+	t.Run("stale pre-rename daedalus layout is purged with the wings want set", func(t *testing.T) {
+		// The daedalus_ / daedalus- prefix is the pre-rename daemon vocabulary.
+		// The persisted document carries it, but no wings_* metric ever uses it,
+		// so it must be treated as daemon-owned (stale) and dropped, not
+		// preserved as operator-owned pins that would render empty charts.
+		stalePanel := "daedalus_input_tokens_total"
+		staleSection := "daedalus-global"
+		staleWorkerPanel := "daedalus_input_tokens_total_daedalus"
+		staleWorkerSection := "daedalus-worker-daedalus"
+		cur := &eyes.DashboardConfig{
+			Version: 1,
+			Panels: []eyes.DashboardPanel{
+				{ID: stalePanel, Metric: stalePanel},
+				{ID: staleWorkerPanel, Metric: staleWorkerPanel},
+			},
+			Sections: []eyes.DashboardSection{
+				{ID: staleSection, Name: "Global", Items: []eyes.DashboardSectionItem{{ID: stalePanel}}},
+				{ID: staleWorkerSection, Name: "Worker daedalus", Items: []eyes.DashboardSectionItem{{ID: staleWorkerPanel}}},
+				{ID: eyes.BlockAllMetrics, Name: "All Metrics", Items: []eyes.DashboardSectionItem{{ID: eyes.BlockAllMetrics}}},
+			},
+		}
+		merged, dirty := eyesMergeLayout(cur, wantPanels, wantSections())
+		if !dirty {
+			t.Error("carrying stale pre-rename daedalus parts reported clean")
+		}
+		if _, ok := panelByID(merged.Panels, stalePanel); ok {
+			t.Error("the stale daedalus global panel survived the merge")
+		}
+		if _, ok := panelByID(merged.Panels, staleWorkerPanel); ok {
+			t.Error("the stale daedalus worker panel survived the merge")
+		}
+		if _, ok := sectionByID(merged.Sections, staleSection); ok {
+			t.Error("the stale daedalus-global band survived the merge")
+		}
+		if _, ok := sectionByID(merged.Sections, staleWorkerSection); ok {
+			t.Error("the stale daedalus-worker-daedalus band survived the merge")
+		}
+		sectionRefsOnce(t, merged.Sections)
+	})
+
 	t.Run("a run panel keeps its operator placement in the Runs band", func(t *testing.T) {
 		run := "wings_run_w-a_t1_tokens_in_total"
 		cur := &eyes.DashboardConfig{

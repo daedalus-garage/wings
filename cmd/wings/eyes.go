@@ -324,10 +324,25 @@ func (s *uiServer) feedEyesEntry(e metricsrelay.Entry) {
 // untouched. Run panels are the exception on both sides: their metrics
 // are the feed's, but their placement is the operator's — a pin into the
 // worker's Runs band — so wings_run_ ids are never regenerated.
+//
+// The daedalus_ / daedalus- prefix is the pre-rename (2026-12-20) daemon
+// vocabulary. A persisted layout document from before the rename still
+// carries daedalus-* sections and daedalus_* panels, but every metric is
+// now wings_* (the rename was a clean break: no old history replays, and
+// no daedalus_* metric is ever recorded again). Those stale entries
+// reference metrics that no longer exist, so they render as permanently
+// empty charts. Treat daedalus-* as daemon-owned (stale) so eyesMergeLayout
+// purges the parts that aren't in the current want set instead of
+// preserving them as operator-owned pins forever. daedalus_run_* panels
+// are included: they were operator-pinned run metrics under a band that
+// itself is being purged, and no live metric ever uses that prefix again.
 func eyesOwnedPanel(id string) bool {
-	return strings.HasPrefix(id, "wings_") && !strings.HasPrefix(id, "wings_run_")
+	return (strings.HasPrefix(id, "wings_") || strings.HasPrefix(id, "daedalus_")) &&
+		!strings.HasPrefix(id, "wings_run_")
 }
-func eyesOwnedSection(id string) bool { return strings.HasPrefix(id, "wings-") }
+func eyesOwnedSection(id string) bool {
+	return strings.HasPrefix(id, "wings-") || strings.HasPrefix(id, "daedalus-")
+}
 
 // eyesConfigDoc drives the registry's own /metrics/config handler
 // in-process: the layout document's only writer is the module's PUT
