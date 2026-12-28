@@ -2753,27 +2753,35 @@ func TestWorkerEnvVarsExactMembership(t *testing.T) {
 // helper extraction, or any silent under-count fails.
 func TestAgentEnvKeysAreProviderEnvVars(t *testing.T) {
 	agentEnvConsts := map[string]string{
-		"ContextTokensEnv":         ContextTokensEnv,
-		"MaxOutputTokensEnv":       MaxOutputTokensEnv,
-		"TopPEnv":                  TopPEnv,
-		"TemperatureEnv":           TemperatureEnv,
-		"PresencePenaltyEnv":       PresencePenaltyEnv,
-		"TopKEnv":                  TopKEnv,
-		"MinPEnv":                  MinPEnv,
-		"RepetitionPenaltyEnv":     RepetitionPenaltyEnv,
-		"ProviderReviewerURLEnv":   ProviderReviewerURLEnv,
-		"ProviderReviewerKeyEnv":   ProviderReviewerKeyEnv,
-		"ProviderReviewerModelEnv": ProviderReviewerModelEnv,
-		"ProviderReviewerAgentEnv": ProviderReviewerAgentEnv,
-		"ProviderReviewerAuthEnv":  ProviderReviewerAuthEnv,
-		"TinyFinalReviewEnv":       TinyFinalReviewEnv,
-		"VerdictRepairURLEnv":      VerdictRepairURLEnv,
-		"VerdictRepairModelEnv":    VerdictRepairModelEnv,
-		"VerdictRepairKeyEnv":      VerdictRepairKeyEnv,
-		"VerdictRepairPathEnv":     VerdictRepairPathEnv,
+		"ContextTokensEnv":             ContextTokensEnv,
+		"MaxOutputTokensEnv":           MaxOutputTokensEnv,
+		"TopPEnv":                      TopPEnv,
+		"TemperatureEnv":               TemperatureEnv,
+		"PresencePenaltyEnv":           PresencePenaltyEnv,
+		"TopKEnv":                      TopKEnv,
+		"MinPEnv":                      MinPEnv,
+		"RepetitionPenaltyEnv":         RepetitionPenaltyEnv,
+		"ProviderReviewerURLEnv":       ProviderReviewerURLEnv,
+		"ProviderReviewerKeyEnv":       ProviderReviewerKeyEnv,
+		"ProviderReviewerModelEnv":     ProviderReviewerModelEnv,
+		"ProviderReviewerAgentEnv":     ProviderReviewerAgentEnv,
+		"ProviderReviewerAuthEnv":      ProviderReviewerAuthEnv,
+		"TinyFinalReviewEnv":           TinyFinalReviewEnv,
+		"VerdictRepairURLEnv":          VerdictRepairURLEnv,
+		"VerdictRepairModelEnv":        VerdictRepairModelEnv,
+		"VerdictRepairKeyEnv":          VerdictRepairKeyEnv,
+		"VerdictRepairPathEnv":         VerdictRepairPathEnv,
+		"TinyPlannerThinkingEnv":       TinyPlannerThinkingEnv,
+		"TinyPlannerThinkingBudgetEnv": TinyPlannerThinkingBudgetEnv,
+		"TinyDevThinkingEnv":           TinyDevThinkingEnv,
+		"TinyDevThinkingBudgetEnv":     TinyDevThinkingBudgetEnv,
+		"TinyReviewThinkingEnv":        TinyReviewThinkingEnv,
+		"TinyReviewThinkingBudgetEnv":  TinyReviewThinkingBudgetEnv,
+		"TinyParserThinkingEnv":        TinyParserThinkingEnv,
+		"TinyParserThinkingBudgetEnv":  TinyParserThinkingBudgetEnv,
 	}
 	const (
-		wantSites  = 32
+		wantSites  = 40
 		envVarName = "env"
 	)
 	// This scan and TestRunWorkerExportsAreScrubbed (cmd/wings) are
@@ -2807,7 +2815,7 @@ func TestAgentEnvKeysAreProviderEnvVars(t *testing.T) {
 				// the sanctioned helper closures: record and skip their
 				// bodies (their internal env appends are the mechanism
 				// itself, not additional export families)
-				if (id.Name == "add" || id.Name == "addFloat") && len(node.Lhs) == 1 && len(node.Rhs) == 1 {
+				if (id.Name == "add" || id.Name == "addFloat" || id.Name == "addThinking" || id.Name == "addWindow") && len(node.Lhs) == 1 && len(node.Rhs) == 1 {
 					if _, isLit := node.Rhs[0].(*ast.FuncLit); isLit {
 						closures[id.Name] = true
 						return false
@@ -2875,7 +2883,7 @@ func TestAgentEnvKeysAreProviderEnvVars(t *testing.T) {
 						t.Fatalf("AgentEnv: direct append onto the %s slice — new families must go through the add/addFloat closures or update this pin", envVarName)
 					}
 				}
-				if fn.Name != "add" && fn.Name != "addFloat" {
+				if fn.Name != "add" && fn.Name != "addFloat" && fn.Name != "addThinking" && fn.Name != "addWindow" {
 					t.Fatalf("AgentEnv: call to %s — not on the scan's allowlist; extend the allowlist consciously if this is a new key family", fn.Name)
 				}
 			case *ast.SelectorExpr:
@@ -2886,7 +2894,7 @@ func TestAgentEnvKeysAreProviderEnvVars(t *testing.T) {
 				t.Fatalf("AgentEnv: unresolved call expression — extend the scan")
 			}
 			id, ok := node.Fun.(*ast.Ident)
-			if !ok || (id.Name != "add" && id.Name != "addFloat") {
+			if !ok || (id.Name != "add" && id.Name != "addFloat" && id.Name != "addThinking" && id.Name != "addWindow") {
 				return true
 			}
 			if len(node.Args) == 0 {
@@ -2919,7 +2927,7 @@ func TestAgentEnvKeysAreProviderEnvVars(t *testing.T) {
 		}
 		return true
 	})
-	for _, name := range []string{"add", "addFloat"} {
+	for _, name := range []string{"add", "addFloat", "addThinking", "addWindow"} {
 		if !closures[name] {
 			t.Errorf("AgentEnv carries no %s closure definition — the scan's sanctioned mechanism changed; re-anchor the pin", name)
 		}
@@ -2945,7 +2953,8 @@ func TestRoleOverrideEnvExports(t *testing.T) {
 	}
 
 	full := Config{
-		Dev: RoleOverrideConfig{URL: "https://dev.example", Key: "sk-dev", Model: "qwen3-dev", ContextTokens: 131072, DisableThinking: true},
+		Dev:  RoleOverrideConfig{URL: "https://dev.example", Key: "sk-dev", Model: "qwen3-dev", ContextTokens: 131072, DisableThinking: true},
+		Tiny: TinyConfig{Dev: TinyDevConfig{URL: "https://tinydev.example", Key: "sk-tinydev", Model: "qwen3-tinydev", ContextTokens: 65536}},
 	}
 	env := full.RoleOverrideEnv()
 	got := make([]string, 0, len(env))
@@ -2974,6 +2983,8 @@ func TestRoleOverrideEnvExports(t *testing.T) {
 	for _, wantKV := range []string{
 		DevURLEnv + "=https://dev.example", DevKeyEnv + "=sk-dev", DevModelEnv + "=qwen3-dev",
 		DevContextTokensEnv + "=131072", DevThinkingEnv + "=off",
+		TinyDevURLEnv + "=https://tinydev.example", TinyDevKeyEnv + "=sk-tinydev", TinyDevModelEnv + "=qwen3-tinydev",
+		TinyDevContextTokensEnv + "=65536",
 	} {
 		if !slices.Contains(env, wantKV) {
 			t.Errorf("RoleOverrideEnv() = %v, want %q", env, wantKV)
@@ -2997,6 +3008,119 @@ func TestRoleOverrideEnvExports(t *testing.T) {
 	}
 	if _, err := Load(writeConfig(t, "dev:\n  context_tokens: -1\n")); err == nil || !strings.Contains(err.Error(), "must not be negative") {
 		t.Errorf("Load(dev context_tokens: -1) err = %v, want a negative-context_tokens rejection", err)
+	}
+}
+
+// TestTinyThinkingEnvExports pins the per-role tiny thinking channel: each
+// role's disable_thinking exports WINGS_TINY_*_THINKING=off only when set,
+// and thinking_budget exports the raw int token value only when set (> 0).
+// Unset fields export nothing — never a default — next to the API timeout.
+func TestTinyThinkingEnvExports(t *testing.T) {
+	const head = "provider:\n  type: openai\n"
+	doc := head +
+		"tiny:\n" +
+		"  planner:\n    disable_thinking: true\n    thinking_budget: 2048\n" +
+		"  dev:\n    disable_thinking: true\n    thinking_budget: 4096\n" +
+		"  review:\n    disable_thinking: true\n    thinking_budget: 1024\n" +
+		"  parser:\n    disable_thinking: true\n    thinking_budget: 512\n"
+	cfg, err := Load(writeConfig(t, doc))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	env := cfg.AgentEnv()
+	want := []string{
+		TinyPlannerThinkingEnv + "=off",
+		TinyPlannerThinkingBudgetEnv + "=2048",
+		TinyDevThinkingEnv + "=off",
+		TinyDevThinkingBudgetEnv + "=4096",
+		TinyReviewThinkingEnv + "=off",
+		TinyReviewThinkingBudgetEnv + "=1024",
+		TinyParserThinkingEnv + "=off",
+		TinyParserThinkingBudgetEnv + "=512",
+	}
+	for _, kv := range want {
+		if !slices.Contains(env, kv) {
+			t.Errorf("AgentEnv() = %v, want %q", env, kv)
+		}
+	}
+
+	// Unset: nothing travels for any role.
+	cfg, err = Load(writeConfig(t, head))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	for _, name := range []string{
+		TinyPlannerThinkingEnv, TinyPlannerThinkingBudgetEnv,
+		TinyDevThinkingEnv, TinyDevThinkingBudgetEnv,
+		TinyReviewThinkingEnv, TinyReviewThinkingBudgetEnv,
+		TinyParserThinkingEnv, TinyParserThinkingBudgetEnv,
+	} {
+		for _, kv := range cfg.AgentEnv() {
+			if n, _, ok := strings.Cut(kv, "="); ok && n == name {
+				t.Errorf("AgentEnv() leaked %s=%q with every tiny knob unset", name, kv)
+			}
+		}
+	}
+
+	// Subsets: only the set fields travel.
+	subset := Config{
+		Tiny: TinyConfig{
+			Planner: TinyPlannerConfig{DisableThinking: true},
+			Dev:     TinyDevConfig{ThinkingBudget: 768},
+		},
+	}
+	got := subset.AgentEnv()
+	if !slices.Contains(got, TinyPlannerThinkingEnv+"=off") ||
+		!slices.Contains(got, TinyDevThinkingBudgetEnv+"=768") {
+		t.Errorf("AgentEnv() = %v, want the planner off and the dev 768 budget", got)
+	}
+	for _, kv := range got {
+		if n, _, ok := strings.Cut(kv, "="); ok && (n == TinyReviewThinkingEnv || n == TinyParserThinkingEnv) {
+			t.Errorf("AgentEnv() leaked an unset tiny role's signal %q", kv)
+		}
+	}
+}
+
+// TestTinyThinkingBudgetNegative pins that a negative thinking_budget is a
+// config load error for every tiny role, naming the offending key. Zero and
+// positive budgets load (a 0 budget exports nothing).
+func TestTinyThinkingBudgetNegative(t *testing.T) {
+	const head = "provider:\n  type: openai\n"
+	for _, c := range []struct {
+		section string
+		doc     string
+	}{
+		{"tiny.dev", head + "tiny:\n  dev:\n    thinking_budget: -1\n"},
+		{"tiny.planner", head + "tiny:\n  planner:\n    thinking_budget: -1\n"},
+		{"tiny.review", head + "tiny:\n  review:\n    thinking_budget: -1\n"},
+		{"tiny.parser", head + "tiny:\n  parser:\n    thinking_budget: -1\n"},
+	} {
+		t.Run(c.section, func(t *testing.T) {
+			if _, err := Load(writeConfig(t, c.doc)); err == nil ||
+				!strings.Contains(err.Error(), "must not be negative") {
+				t.Errorf("Load(%q) err = %v, want a negative-thinking_budget rejection", c.doc, err)
+			}
+		})
+	}
+
+	if _, err := Load(writeConfig(t, head+"tiny:\n  dev:\n    thinking_budget: 0\n  planner:\n    thinking_budget: 1\n")); err != nil {
+		t.Errorf("Load(zero/positive budgets) = %v, want nil", err)
+	}
+}
+
+// TestProviderEnvVarsIncludesTinyThinkingEnvs pins that every tiny thinking
+// var rides the daemon-spawn scrub list: a stale shell export must not
+// retarget a config that says nothing.
+func TestProviderEnvVarsIncludesTinyThinkingEnvs(t *testing.T) {
+	for _, name := range []string{
+		TinyPlannerThinkingEnv, TinyPlannerThinkingBudgetEnv,
+		TinyDevThinkingEnv, TinyDevThinkingBudgetEnv,
+		TinyReviewThinkingEnv, TinyReviewThinkingBudgetEnv,
+		TinyParserThinkingEnv, TinyParserThinkingBudgetEnv,
+	} {
+		if !slices.Contains(ProviderEnvVars(), name) {
+			t.Errorf("ProviderEnvVars() = %v, want %s listed", ProviderEnvVars(), name)
+		}
 	}
 }
 

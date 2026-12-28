@@ -1088,6 +1088,94 @@ func TestRunJailedAiderWireThinking(t *testing.T) {
 	})
 }
 
+// TestStageAiderModelFilesThinking pins the aider settings render of the
+// wire thinking knobs: extra_body chat_template_kwargs carries
+// enable_thinking: false when the off signal is set and thinking_budget: <n>
+// when a budget is set, each only when present (never a sent default).
+func TestStageAiderModelFilesThinking(t *testing.T) {
+	render := func(t *testing.T, s aiderSampler) string {
+		t.Helper()
+		wt := gitRepo(t)
+		if err := os.MkdirAll(filepath.Join(wt, ".wings-aider"), 0o700); err != nil {
+			t.Fatalf("mkdir .wings-aider: %v", err)
+		}
+		if err := stageAiderModelFiles(wt, "glm-selfhost", 131072, 8192, s); err != nil {
+			t.Fatalf("stageAiderModelFiles: %v", err)
+		}
+		b, err := os.ReadFile(filepath.Join(wt, ".wings-aider", "model.settings.yml"))
+		if err != nil {
+			t.Fatalf("read staged settings: %v", err)
+		}
+		return string(b)
+	}
+
+	t.Run("off plus budget stages both keys", func(t *testing.T) {
+		raw := render(t, aiderSampler{ThinkingOff: true, ThinkingBudget: 1024})
+		if !strings.Contains(raw, "        enable_thinking: false\n") {
+			t.Errorf("staged settings = %q, want enable_thinking: false", raw)
+		}
+		if !strings.Contains(raw, "        thinking_budget: 1024\n") {
+			t.Errorf("staged settings = %q, want thinking_budget: 1024", raw)
+		}
+	})
+
+	t.Run("budget alone stages only thinking_budget", func(t *testing.T) {
+		raw := render(t, aiderSampler{ThinkingBudget: 512})
+		if !strings.Contains(raw, "        thinking_budget: 512\n") {
+			t.Errorf("staged settings = %q, want thinking_budget: 512", raw)
+		}
+		if strings.Contains(raw, "enable_thinking") {
+			t.Errorf("staged settings = %q, want no enable_thinking without the off signal", raw)
+		}
+	})
+
+	t.Run("unset stages nothing", func(t *testing.T) {
+		raw := render(t, aiderSampler{})
+		if strings.Contains(raw, "chat_template_kwargs") {
+			t.Errorf("staged settings = %q, want no chat_template_kwargs", raw)
+		}
+	})
+}
+
+// TestAiderSamplerFromEnv pins the round-env parsing of the wire thinking
+// knobs into the aider sampler: the off signal and the raw int budget, each
+// only when present (garbage or a negative budget yields zero — nothing
+// sent).
+func TestAiderSamplerFromEnv(t *testing.T) {
+	t.Run("off and budget parse through", func(t *testing.T) {
+		s := samplerFromEnv([]string{
+			config.WireThinkingEnv + "=off",
+			config.WireThinkingBudgetEnv + "=1024",
+		})
+		if !s.ThinkingOff {
+			t.Errorf("ThinkingOff = %v, want true", s.ThinkingOff)
+		}
+		if s.ThinkingBudget != 1024 {
+			t.Errorf("ThinkingBudget = %d, want 1024", s.ThinkingBudget)
+		}
+	})
+
+	for _, c := range []struct {
+		name  string
+		value string
+	}{
+		{"garbage", "nope"},
+		{"negative", "-5"},
+		{"empty", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			env := []string{config.WireThinkingEnv + "=off"}
+			if c.value != "" {
+				env = append(env, config.WireThinkingBudgetEnv+"="+c.value)
+			}
+			s := samplerFromEnv(env)
+			if s.ThinkingBudget != 0 {
+				t.Errorf("ThinkingBudget with %q = %d, want 0 (nothing sent)", c.value, s.ThinkingBudget)
+			}
+		})
+	}
+}
+
 // TestRunJailedClaudeMaxOutputEnv pins claude's completion-cap lever: a
 // MaxOutputTokensEnv export (anthropic.max_output_tokens riding the round
 // env) is re-exported to the jailed claude as CLAUDE_CODE_MAX_OUTPUT_TOKENS,

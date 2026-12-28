@@ -205,16 +205,36 @@ func stagePiProvider(env []string) ([]string, func() error, error) {
 		modelEntry.SamplingParams = params
 	}
 	// The resolved wire-level thinking off signal (the openai and reviewer
-	// sections' disable_thinking, per role — see wireThinkingEnv):
-	// staged as chat_template_kwargs {"enable_thinking": false}, the
-	// Qwen3-template convention (see OpenAIConfig.DisableThinking for the
-	// probe-owed caveat). Merged as a top-level request param like every
-	// samplingParams entry.
-	if envLookup(env, config.WireThinkingEnv) == "off" {
-		if modelEntry.SamplingParams == nil {
-			modelEntry.SamplingParams = map[string]any{}
+	// sections' disable_thinking, per role — see wireThinkingEnv) and the
+	// per-role thinking budget (WireThinkingBudgetEnv, a raw int token
+	// value): staged as chat_template_kwargs
+	// {"enable_thinking": false, "thinking_budget": <n>}, the Qwen3-template
+	// convention (see OpenAIConfig.DisableThinking for the probe-owed
+	// caveat). Merged as a top-level request param like every
+	// samplingParams entry. enable_thinking is emitted only when the off
+	// signal is set; thinking_budget only when set (unset means the
+	// backend's own default stands, never a sent default).
+	{
+		off := envLookup(env, config.WireThinkingEnv) == "off"
+		budget := envLookup(env, config.WireThinkingBudgetEnv)
+		if off || budget != "" {
+			if modelEntry.SamplingParams == nil {
+				modelEntry.SamplingParams = map[string]any{}
+			}
+			ctk := map[string]any{}
+			if prev, ok := modelEntry.SamplingParams["chat_template_kwargs"].(map[string]any); ok {
+				ctk = prev
+			}
+			if off {
+				ctk["enable_thinking"] = false
+			}
+			if budget != "" {
+				if n, err := strconv.Atoi(budget); err == nil {
+					ctk["thinking_budget"] = n
+				}
+			}
+			modelEntry.SamplingParams["chat_template_kwargs"] = ctk
 		}
-		modelEntry.SamplingParams["chat_template_kwargs"] = map[string]any{"enable_thinking": false}
 	}
 	entry.Models = []piModelConfig{modelEntry}
 	if err := mergePiModelsEntry(id, entry); err != nil {
