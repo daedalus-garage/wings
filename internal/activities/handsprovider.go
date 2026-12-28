@@ -156,6 +156,9 @@ func stageHandsProvider(env []string, worktreePath string) error {
 	if envLookup(env, config.WireThinkingEnv) == "off" {
 		b.WriteString("  thinking: off\n")
 	}
+	if v := envLookup(env, config.WireThinkingBudgetEnv); v != "" {
+		fmt.Fprintf(&b, "  thinking_budget: %s\n", v)
+	}
 	// The run section stages only keys the hands schema still carries:
 	// its config loader decodes strictly, so an unknown key — e.g. the
 	// since-deleted budget_usd_cents — fails the whole staged config at

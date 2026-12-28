@@ -518,6 +518,26 @@ func TestStageHandsProviderStagesKnobs(t *testing.T) {
 			t.Errorf("staged config carries a thinking line for a non-off export: %s", raw)
 		}
 	})
+
+	t.Run("thinking_budget stages beside thinking: off", func(t *testing.T) {
+		wt := gitRepo(t)
+		if err := stageHandsProvider(append(slices.Clone(base),
+			"API_TIMEOUT_MS=60000",
+			config.ContextTokensEnv+"=131072",
+			config.MaxOutputTokensEnv+"=8192",
+			config.WireThinkingEnv+"=off",
+			config.WireThinkingBudgetEnv+"=1024",
+		), wt); err != nil {
+			t.Fatalf("stageHandsProvider: %v", err)
+		}
+		_, raw := readStagedHandsConfig(t, wt)
+		if !strings.Contains(raw, "thinking: off\n") {
+			t.Errorf("staged config = %q, want the thinking: off line", raw)
+		}
+		if !strings.Contains(raw, "thinking_budget: 1024\n") {
+			t.Errorf("staged config = %q, want thinking_budget: 1024", raw)
+		}
+	})
 }
 
 // installTinySampler installs a resolved tiny sampler set as the worker's

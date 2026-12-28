@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -83,15 +84,30 @@ func TinyParseSalvageActivity(ctx context.Context, in TinyParseSalvageInput) (Ti
 		},
 		"stream": false,
 	}
-	// The salvage face honors the same wire thinking knob as the dev face:
-	// an explicit openai.disable_thinking reaches this worker env as
-	// OpenAIThinkingEnv="off" (exported only when set), and without it a
-	// thinking-by-default parser burns its transcription on reasoning with
-	// no config lever. Absent, the body stays byte-identical to the
-	// unarmed shape — the backend's own thinking default stands, the same
-	// don't-send semantics the jailed-round stagings use.
-	if os.Getenv(config.OpenAIThinkingEnv) == "off" {
+	// The salvage face honors the wire thinking knob: tiny.parser's own
+	// disable_thinking (WINGS_TINY_PARSER_THINKING) read first, falling
+	// through to the provider's disable_thinking (WINGS_OPENAI_THINKING)
+	// as today. Only the strict "off" value stages the encoding — unset or
+	// garbage sends nothing and the backend's own thinking default stands,
+	// the same don't-send semantics the jailed-round stagings use. The
+	// thinking budget (WINGS_TINY_PARSER_THINKING_BUDGET) stages a raw int
+	// token value alongside it when set.
+	thinkingOff := false
+	if os.Getenv(config.TinyParserThinkingEnv) == "off" {
+		thinkingOff = true
+	} else if os.Getenv(config.OpenAIThinkingEnv) == "off" {
+		thinkingOff = true
+	}
+	if thinkingOff {
 		body["chat_template_kwargs"] = map[string]any{"enable_thinking": false}
+	}
+	if v := os.Getenv(config.TinyParserThinkingBudgetEnv); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			if body["chat_template_kwargs"] == nil {
+				body["chat_template_kwargs"] = map[string]any{}
+			}
+			body["chat_template_kwargs"].(map[string]any)["thinking_budget"] = n
+		}
 	}
 	reqBody, err := json.Marshal(body)
 	if err != nil { // unreachable: map of marshalable values

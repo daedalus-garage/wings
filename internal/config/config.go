@@ -295,6 +295,54 @@ const (
 	// like every other provider-derived value.
 	OpenAIThinkingEnv = "WINGS_OPENAI_THINKING"
 	WireThinkingEnv   = "WINGS_WIRE_THINKING"
+	// TinyDevThinkingEnv and TinyDevThinkingBudgetEnv carry the tiny.dev
+	// section's thinking knobs (tiny.dev.disable_thinking /
+	// thinking_budget) into the worker environment. wireThinkingEnv
+	// applies them to RoleDev rounds on the chain tiny.dev → dev →
+	// provider (serving). Exported only when set; scrubbed from the
+	// daemon spawn (ProviderEnvVars) like every other provider-derived
+	// value.
+	TinyDevThinkingEnv       = "WINGS_TINY_DEV_THINKING"
+	TinyDevThinkingBudgetEnv = "WINGS_TINY_DEV_THINKING_BUDGET"
+	// TinyDevURLEnv, TinyDevKeyEnv, TinyDevModelEnv, and
+	// TinyDevContextTokensEnv carry the tiny.dev seat's provider override
+	// (tiny.dev.url/key/model/context_tokens) into the worker environment.
+	// tinyDevEnv applies them to RoleDev rounds on the chain
+	// tiny.dev → dev → provider (serving). Exported only when set;
+	// scrubbed from the daemon spawn (ProviderEnvVars) like every other
+	// provider-derived value.
+	TinyDevURLEnv           = "WINGS_TINY_DEV_URL"
+	TinyDevKeyEnv           = "WINGS_TINY_DEV_KEY"
+	TinyDevModelEnv         = "WINGS_TINY_DEV_MODEL"
+	TinyDevContextTokensEnv = "WINGS_TINY_DEV_CONTEXT_TOKENS"
+	// TinyPlannerThinkingEnv and TinyPlannerThinkingBudgetEnv carry the
+	// tiny.planner section's thinking knobs into the worker environment.
+	// wireThinkingEnv applies them to RolePlanner rounds on the chain
+	// tiny.planner → dev → provider (serving). Exported only when set;
+	// scrubbed from the daemon spawn (ProviderEnvVars).
+	TinyPlannerThinkingEnv       = "WINGS_TINY_PLANNER_THINKING"
+	TinyPlannerThinkingBudgetEnv = "WINGS_TINY_PLANNER_THINKING_BUDGET"
+	// TinyReviewThinkingEnv and TinyReviewThinkingBudgetEnv carry the
+	// tiny.review section's thinking knobs into the worker environment.
+	// wireThinkingEnv applies them to RoleDevReview/RoleFinalReview rounds
+	// on the chain tiny.review → provider (serving). Exported only
+	// when set; scrubbed from the daemon spawn (ProviderEnvVars).
+	TinyReviewThinkingEnv       = "WINGS_TINY_REVIEW_THINKING"
+	TinyReviewThinkingBudgetEnv = "WINGS_TINY_REVIEW_THINKING_BUDGET"
+	// TinyParserThinkingEnv and TinyParserThinkingBudgetEnv carry the
+	// tiny.parser section's thinking knobs into the worker environment.
+	// The parse-salvage activity reads them directly (tinyparse.go),
+	// instead of only WINGS_OPENAI_THINKING. Exported only when set;
+	// scrubbed from the daemon spawn (ProviderEnvVars, like the parser's
+	// url/key/model exports).
+	TinyParserThinkingEnv       = "WINGS_TINY_PARSER_THINKING"
+	TinyParserThinkingBudgetEnv = "WINGS_TINY_PARSER_THINKING_BUDGET"
+	// WireThinkingBudgetEnv carries the resolved per-role thinking budget
+	// (wireThinkingEnv) into the round env — the one channel the provider
+	// stagings (pi, aider, hands) read it from. Unset means nothing is
+	// sent and the backend's own default stands. Scrubbed from the daemon
+	// spawn (ProviderEnvVars) like every other provider-derived value.
+	WireThinkingBudgetEnv = "WINGS_WIRE_THINKING_BUDGET"
 	// ToolRelayURLEnv carries the staged base URL of the worker's tiny
 	// tool-call relay (internal/toolrelay) — the relay's loopback address
 	// plus the openai upstream's path prefix, so pi's and opencode's
@@ -826,6 +874,65 @@ type TinyPlannerConfig struct {
 	URL   string `yaml:"url"`
 	Key   string `yaml:"key"`
 	Model string `yaml:"model"`
+	// DisableThinking, when true, stages the disable-thinking encoding
+	// onto the planner role's wire requests — chat_template_kwargs
+	// {"enable_thinking": false}, the Qwen3-template convention — read
+	// from WINGS_TINY_PLANNER_THINKING by wireThinkingEnv. Unset sends
+	// nothing and the backend's own default stands (never-send-a-default).
+	DisableThinking bool `yaml:"disable_thinking"`
+	// ThinkingBudget, when set, stages the per-token thinking budget onto
+	// the planner role's wire requests — read from
+	// WINGS_TINY_PLANNER_THINKING_BUDGET by wireThinkingEnv. Unset sends
+	// nothing; the backend's own default stands. A negative value is a
+	// config load error.
+	ThinkingBudget int `yaml:"thinking_budget"`
+}
+
+// TinyDevConfig is the tiny dev seat's provider override group
+// (tiny.dev): url, key, model, context_tokens, disable_thinking, and
+// thinking_budget. The tiny dev rounds (parse, step, fix) consult this
+// first — chain tiny.dev → dev → provider (serving) — so a tiny.dev that
+// says nothing leaves those rounds on the dev section's values exactly
+// as before.
+type TinyDevConfig struct {
+	URL   string `yaml:"url"`
+	Key   string `yaml:"key"`
+	Model string `yaml:"model"`
+	// ContextTokens, when set, is the dev role's context window in tokens
+	// (mirrors RoleOverrideConfig.ContextTokens). Zero (unset) keeps the
+	// serving window.
+	ContextTokens int `yaml:"context_tokens"`
+	// DisableThinking, when true, stages the disable-thinking encoding
+	// onto the dev role's wire requests — read from
+	// WINGS_TINY_DEV_THINKING by wireThinkingEnv. Unset falls through to
+	// the dev section's disable_thinking, then the provider's (the dev
+	// rounds' pre-role behavior).
+	DisableThinking bool `yaml:"disable_thinking"`
+	// ThinkingBudget, when set, stages the per-token thinking budget onto
+	// the dev role's wire requests — read from
+	// WINGS_TINY_DEV_THINKING_BUDGET by wireThinkingEnv. Unset sends
+	// nothing; the backend's own default stands. A negative value is a
+	// config load error.
+	ThinkingBudget int `yaml:"thinking_budget"`
+}
+
+// TinyReviewConfig is the tiny review seat's thinking override group
+// (tiny.review): disable_thinking and thinking_budget. The tiny review
+// rounds (RoleDevReview/RoleFinalReview) consult this first — chain
+// tiny.review → provider (serving). An unset group means review
+// rounds keep the serving provider's values exactly as before.
+type TinyReviewConfig struct {
+	// DisableThinking, when true, stages the disable-thinking encoding
+	// onto the review role's wire requests — read from
+	// WINGS_TINY_REVIEW_THINKING by wireThinkingEnv. Unset sends nothing
+	// and the backend's own default stands (never-send-a-default).
+	DisableThinking bool `yaml:"disable_thinking"`
+	// ThinkingBudget, when set, stages the per-token thinking budget onto
+	// the review role's wire requests — read from
+	// WINGS_TINY_REVIEW_THINKING_BUDGET by wireThinkingEnv. Unset sends
+	// nothing; the backend's own default stands. A negative value is a
+	// config load error.
+	ThinkingBudget int `yaml:"thinking_budget"`
 }
 
 // TinyParserConfig is the tiny parse seat's nested provider override
@@ -838,6 +945,18 @@ type TinyParserConfig struct {
 	URL   string `yaml:"url"`
 	Key   string `yaml:"key"`
 	Model string `yaml:"model"`
+	// DisableThinking, when true, stages the disable-thinking encoding
+	// onto the parse-salvage activity's wire request — read from
+	// WINGS_TINY_PARSER_THINKING by TinyParseSalvageActivity. Unset
+	// falls through to WINGS_OPENAI_THINKING (the provider's knob), as
+	// today.
+	DisableThinking bool `yaml:"disable_thinking"`
+	// ThinkingBudget, when set, stages the per-token thinking budget onto
+	// the parse-salvage activity's wire request — read from
+	// WINGS_TINY_PARSER_THINKING_BUDGET by TinyParseSalvageActivity.
+	// Unset sends nothing; the backend's own default stands. A negative
+	// value is a config load error.
+	ThinkingBudget int `yaml:"thinking_budget"`
 }
 
 type ProviderConfig struct {
@@ -1263,6 +1382,19 @@ type TinyConfig struct {
 	// first; url/key fall back to provider's url/key, key may be omitted.
 	// Unset → the planner inherits the serving provider's values.
 	Planner TinyPlannerConfig `yaml:"planner"`
+	// Dev is the tiny dev seat's provider override group
+	// (tiny.dev): url, key, model, context_tokens, disable_thinking,
+	// thinking_budget. The tiny dev rounds (parse, step, fix) consult this
+	// first — chain tiny.dev → dev → provider (serving) — so a tiny.dev
+	// that says nothing leaves those rounds on the dev section's values
+	// exactly as before.
+	Dev TinyDevConfig `yaml:"dev"`
+	// Review is the tiny review seat's thinking override group
+	// (tiny.review): disable_thinking and thinking_budget. The tiny review
+	// rounds (RoleDevReview/RoleFinalReview) consult this first — chain
+	// tiny.review → provider (serving) — so an unset group leaves
+	// review rounds on the serving provider's values exactly as before.
+	Review TinyReviewConfig `yaml:"review"`
 	// FinalReview gates the tiny terminal review: nil (unset) or true
 	// routes it through provider.reviewer → serving; explicit false uses
 	// the serving provider values directly (no reviewer override).
@@ -1510,6 +1642,14 @@ func (s *TinyConfig) UnmarshalYAML(value *yaml.Node) error {
 			}
 		case "planner":
 			if err := val.Decode(&s.Planner); err != nil {
+				return err
+			}
+		case "dev":
+			if err := val.Decode(&s.Dev); err != nil {
+				return err
+			}
+		case "review":
+			if err := val.Decode(&s.Review); err != nil {
 				return err
 			}
 		case "final_review":
@@ -2085,6 +2225,8 @@ type tinyRender struct {
 	Enabled                 bool              `yaml:"enabled"`
 	Parser                  tinyParserRender  `yaml:"parser"`
 	Planner                 tinyPlannerRender `yaml:"planner"`
+	Dev                     tinyDevRender     `yaml:"dev,omitempty"`
+	Review                  tinyReviewRender  `yaml:"review,omitempty"`
 	FinalReview             *bool             `yaml:"final_review,omitempty"`
 	TinyParseSalvageTimeout *durationValue    `yaml:"parse_salvage_timeout,omitempty"`
 	DisablePlanReview       *bool             `yaml:"disable_plan_review,omitempty"`
@@ -2109,13 +2251,36 @@ type tinyParserRender struct {
 	URL   string `yaml:"url"`
 	Key   string `yaml:"key"`
 	Model string `yaml:"model"`
+	// DisableThinking and ThinkingBudget render only when set (the
+	// omitempty family on the struct keeps unset keys absent).
+	DisableThinking bool `yaml:"disable_thinking,omitempty"`
+	ThinkingBudget  int  `yaml:"thinking_budget,omitempty"`
 }
 
 // tinyPlannerRender mirrors TinyPlannerConfig for the render.
 type tinyPlannerRender struct {
+	URL             string `yaml:"url"`
+	Key             string `yaml:"key"`
+	Model           string `yaml:"model"`
+	DisableThinking bool   `yaml:"disable_thinking,omitempty"`
+	ThinkingBudget  int    `yaml:"thinking_budget,omitempty"`
+}
+
+// tinyDevRender mirrors TinyDevConfig for the render.
+type tinyDevRender struct {
 	URL   string `yaml:"url"`
 	Key   string `yaml:"key"`
 	Model string `yaml:"model"`
+	// ContextTokens omitted when zero (unset).
+	ContextTokens   int  `yaml:"context_tokens,omitempty"`
+	DisableThinking bool `yaml:"disable_thinking,omitempty"`
+	ThinkingBudget  int  `yaml:"thinking_budget,omitempty"`
+}
+
+// tinyReviewRender mirrors TinyReviewConfig for the render.
+type tinyReviewRender struct {
+	DisableThinking bool `yaml:"disable_thinking,omitempty"`
+	ThinkingBudget  int  `yaml:"thinking_budget,omitempty"`
 }
 
 // tinyRenderOf projects a TinyConfig onto its render shape — the parse
@@ -2125,6 +2290,8 @@ func tinyRenderOf(s TinyConfig) tinyRender {
 		Enabled:                 s.Enabled,
 		Parser:                  tinyParserRenderOf(s.Parser),
 		Planner:                 tinyPlannerRenderOf(s.Planner),
+		Dev:                     tinyDevRenderOf(s.Dev),
+		Review:                  tinyReviewRenderOf(s.Review),
 		FinalReview:             s.FinalReview,
 		TinyParseSalvageTimeout: timeoutRender(s.TinyParseSalvageTimeout),
 		DisablePlanReview:       s.DisablePlanReview,
@@ -2147,17 +2314,40 @@ func tinyRenderOf(s TinyConfig) tinyRender {
 
 func tinyParserRenderOf(p TinyParserConfig) tinyParserRender {
 	return tinyParserRender{
-		URL:   p.URL,
-		Key:   p.Key,
-		Model: p.Model,
+		URL:             p.URL,
+		Key:             p.Key,
+		Model:           p.Model,
+		DisableThinking: p.DisableThinking,
+		ThinkingBudget:  p.ThinkingBudget,
+	}
+}
+
+func tinyDevRenderOf(d TinyDevConfig) tinyDevRender {
+	return tinyDevRender{
+		URL:   d.URL,
+		Key:   d.Key,
+		Model: d.Model,
+		// ContextTokens omitted when zero (unset).
+		ContextTokens:   d.ContextTokens,
+		DisableThinking: d.DisableThinking,
+		ThinkingBudget:  d.ThinkingBudget,
+	}
+}
+
+func tinyReviewRenderOf(r TinyReviewConfig) tinyReviewRender {
+	return tinyReviewRender{
+		DisableThinking: r.DisableThinking,
+		ThinkingBudget:  r.ThinkingBudget,
 	}
 }
 
 func tinyPlannerRenderOf(p TinyPlannerConfig) tinyPlannerRender {
 	return tinyPlannerRender{
-		URL:   p.URL,
-		Key:   p.Key,
-		Model: p.Model,
+		URL:             p.URL,
+		Key:             p.Key,
+		Model:           p.Model,
+		DisableThinking: p.DisableThinking,
+		ThinkingBudget:  p.ThinkingBudget,
 	}
 }
 
@@ -2564,6 +2754,29 @@ func (c Config) AgentEnv() []string {
 	if c.Tiny.FinalReview != nil {
 		add(TinyFinalReviewEnv, strconv.FormatBool(*c.Tiny.FinalReview))
 	}
+	// The tiny thinking knobs: each role's disable_thinking exports only
+	// "off" (an explicit true), unset sends nothing; each role's
+	// thinking_budget exports the raw int token value when set (> 0),
+	// unset sends nothing. Never-send-a-default: a 0 or unset budget
+	// leaves the backend's own default standing.
+	addThinking := func(key string, off bool) {
+		if off {
+			add(key, "off")
+		}
+	}
+	addWindow := func(key string, tokens int) {
+		if tokens > 0 {
+			add(key, strconv.Itoa(tokens))
+		}
+	}
+	addThinking(TinyPlannerThinkingEnv, c.Tiny.Planner.DisableThinking)
+	addWindow(TinyPlannerThinkingBudgetEnv, c.Tiny.Planner.ThinkingBudget)
+	addThinking(TinyDevThinkingEnv, c.Tiny.Dev.DisableThinking)
+	addWindow(TinyDevThinkingBudgetEnv, c.Tiny.Dev.ThinkingBudget)
+	addThinking(TinyReviewThinkingEnv, c.Tiny.Review.DisableThinking)
+	addWindow(TinyReviewThinkingBudgetEnv, c.Tiny.Review.ThinkingBudget)
+	addThinking(TinyParserThinkingEnv, c.Tiny.Parser.DisableThinking)
+	addWindow(TinyParserThinkingBudgetEnv, c.Tiny.Parser.ThinkingBudget)
 	add(VerdictRepairURLEnv, c.VerdictRepair.URL)
 	add(VerdictRepairModelEnv, c.VerdictRepair.Model)
 	add(VerdictRepairKeyEnv, c.VerdictRepair.Key)
@@ -2609,6 +2822,10 @@ func (c Config) RoleOverrideEnv() []string {
 	add(DevModelEnv, c.Dev.Model)
 	addWindow(DevContextTokensEnv, c.Dev.ContextTokens)
 	addThinking(DevThinkingEnv, c.Dev.DisableThinking)
+	add(TinyDevURLEnv, c.Tiny.Dev.URL)
+	add(TinyDevKeyEnv, c.Tiny.Dev.Key)
+	add(TinyDevModelEnv, c.Tiny.Dev.Model)
+	addWindow(TinyDevContextTokensEnv, c.Tiny.Dev.ContextTokens)
 	return env
 }
 
@@ -2623,6 +2840,10 @@ func RoleOverrideEnvVars() []string {
 		DevModelEnv,
 		DevContextTokensEnv,
 		DevThinkingEnv,
+		TinyDevURLEnv,
+		TinyDevKeyEnv,
+		TinyDevModelEnv,
+		TinyDevContextTokensEnv,
 	}
 }
 
@@ -2666,13 +2887,26 @@ func ProviderEnvVars() []string {
 		TinyPlannerURLEnv,
 		TinyPlannerKeyEnv,
 		TinyPlannerModelEnv,
+		TinyPlannerThinkingEnv,
+		TinyPlannerThinkingBudgetEnv,
+		TinyReviewThinkingEnv,
+		TinyReviewThinkingBudgetEnv,
+		TinyParserThinkingEnv,
+		TinyParserThinkingBudgetEnv,
 		DevURLEnv,
 		DevKeyEnv,
 		DevModelEnv,
 		DevContextTokensEnv,
 		DevThinkingEnv,
+		TinyDevThinkingEnv,
+		TinyDevThinkingBudgetEnv,
+		TinyDevURLEnv,
+		TinyDevKeyEnv,
+		TinyDevModelEnv,
+		TinyDevContextTokensEnv,
 		OpenAIThinkingEnv,
 		WireThinkingEnv,
+		WireThinkingBudgetEnv,
 		TinyFinalReviewEnv,
 		VerdictRepairURLEnv,
 		VerdictRepairModelEnv,
@@ -2763,6 +2997,16 @@ var roundEnvWorkerSideVars = map[string]bool{
 	TinyPlannerURLEnv:                true,
 	TinyPlannerKeyEnv:                true,
 	TinyPlannerModelEnv:              true,
+	TinyPlannerThinkingEnv:           true,
+	TinyPlannerThinkingBudgetEnv:     true,
+	TinyDevThinkingEnv:               true,
+	TinyDevThinkingBudgetEnv:         true,
+	TinyDevURLEnv:                    true,
+	TinyDevKeyEnv:                    true,
+	TinyReviewThinkingEnv:            true,
+	TinyReviewThinkingBudgetEnv:      true,
+	TinyParserThinkingEnv:            true,
+	TinyParserThinkingBudgetEnv:      true,
 	VerdictRepairURLEnv:              true,
 	VerdictRepairModelEnv:            true,
 	VerdictRepairKeyEnv:              true,
@@ -3099,6 +3343,22 @@ func (c Config) validate(path string) error {
 	// contract — validation adds no cross-field rules).
 	if c.Dev.ContextTokens < 0 {
 		return fmt.Errorf("config %s: dev.context_tokens: must not be negative", path)
+	}
+	// The tiny thinking budgets stage a raw int token value onto each
+	// role's wire request — a negative budget is meaningless and a load
+	// error, naming the key. Every unset-or-positive subset is legal.
+	for _, s := range []struct {
+		section string
+		budget  int
+	}{
+		{"tiny.dev.thinking_budget", c.Tiny.Dev.ThinkingBudget},
+		{"tiny.planner.thinking_budget", c.Tiny.Planner.ThinkingBudget},
+		{"tiny.review.thinking_budget", c.Tiny.Review.ThinkingBudget},
+		{"tiny.parser.thinking_budget", c.Tiny.Parser.ThinkingBudget},
+	} {
+		if s.budget < 0 {
+			return fmt.Errorf("config %s: %s: must not be negative", path, s.section)
+		}
 	}
 	// The provider section: its own field rules (type required, negatives,
 	// wire-knob placement). There is no legacy merge anymore — provider is

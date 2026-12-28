@@ -25,6 +25,8 @@ func clearSalvageEnv(t *testing.T) {
 	for _, name := range []string{
 		config.TinyParserModelEnv,
 		config.OpenAIThinkingEnv,
+		config.TinyParserThinkingEnv,
+		config.TinyParserThinkingBudgetEnv,
 		"OPENAI_API_BASE",
 		"OPENAI_BASE_URL",
 		"OPENAI_API_KEY",
@@ -235,6 +237,54 @@ func TestTinyParseSalvageActivity(t *testing.T) {
 			}
 		})
 	}
+
+	// The tiny.parser knob is read first: WINGS_TINY_PARSER_THINKING=off
+	// arms the transcription body even when the provider knob says on, and
+	// WINGS_TINY_PARSER_THINKING_BUDGET stages thinking_budget beside it.
+	t.Run("the tiny.parser knob arms the body ahead of the provider knob", func(t *testing.T) {
+		clearSalvageEnv(t)
+		srv := newSalvageServer(t, completionBody("ok"))
+		t.Setenv(config.TinyParserModelEnv, "parser")
+		t.Setenv("OPENAI_API_BASE", srv.srv.URL)
+		t.Setenv(config.TinyParserThinkingEnv, "off")
+		t.Setenv(config.OpenAIThinkingEnv, "on") // the provider says on; the parser knob wins
+		if out, err := TinyParseSalvageActivity(context.Background(), TinyParseSalvageInput{Prompt: prompt}); err != nil || !out.OK {
+			t.Fatalf("output = %+v, err %v, want OK", out, err)
+		}
+		if v, ok := srv.last().kwargs["enable_thinking"].(bool); !ok || v {
+			t.Errorf("request enable_thinking = %v, want the bool false", srv.last().kwargs["enable_thinking"])
+		}
+	})
+
+	t.Run("the tiny.parser thinking budget stages thinking_budget", func(t *testing.T) {
+		clearSalvageEnv(t)
+		srv := newSalvageServer(t, completionBody("ok"))
+		t.Setenv(config.TinyParserModelEnv, "parser")
+		t.Setenv("OPENAI_API_BASE", srv.srv.URL)
+		t.Setenv(config.TinyParserThinkingEnv, "off")
+		t.Setenv(config.TinyParserThinkingBudgetEnv, "1024")
+		if out, err := TinyParseSalvageActivity(context.Background(), TinyParseSalvageInput{Prompt: prompt}); err != nil || !out.OK {
+			t.Fatalf("output = %+v, err %v, want OK", out, err)
+		}
+		v, ok := srv.last().kwargs["thinking_budget"].(float64)
+		if !ok || v != 1024 {
+			t.Errorf("request thinking_budget = %v, want the number 1024", v)
+		}
+	})
+
+	t.Run("the tiny.parser knob falls back to the provider knob", func(t *testing.T) {
+		clearSalvageEnv(t)
+		srv := newSalvageServer(t, completionBody("ok"))
+		t.Setenv(config.TinyParserModelEnv, "parser")
+		t.Setenv("OPENAI_API_BASE", srv.srv.URL)
+		t.Setenv(config.OpenAIThinkingEnv, "off") // no parser knob; the provider knob applies
+		if out, err := TinyParseSalvageActivity(context.Background(), TinyParseSalvageInput{Prompt: prompt}); err != nil || !out.OK {
+			t.Fatalf("output = %+v, err %v, want OK", out, err)
+		}
+		if v, ok := srv.last().kwargs["enable_thinking"].(bool); !ok || v {
+			t.Errorf("request enable_thinking = %v, want the bool false", srv.last().kwargs["enable_thinking"])
+		}
+	})
 
 	t.Run("a trailing slash on the base is trimmed", func(t *testing.T) {
 		clearSalvageEnv(t)

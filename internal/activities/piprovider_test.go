@@ -645,6 +645,50 @@ func TestStagePiProviderWireThinking(t *testing.T) {
 			}
 		}
 	})
+	t.Run("off plus budget stages both keys", func(t *testing.T) {
+		home := piTestHome(t)
+		if _, _, err := stagePiProvider(piEnv(
+			"OPENAI_BASE_URL=http://localhost:11434/v1",
+			"OPENAI_MODEL=qwen",
+			config.WireThinkingEnv+"=off",
+			config.WireThinkingBudgetEnv+"=1024",
+		)); err != nil {
+			t.Fatalf("stagePiProvider: %v", err)
+		}
+		_, entry := stagedWingsEntry(t, home)
+		kwargs, ok := entry.Models[0].SamplingParams["chat_template_kwargs"].(map[string]any)
+		if !ok {
+			t.Fatalf("samplingParams chat_template_kwargs = %v, want the disable-thinking map staged", entry.Models[0].SamplingParams["chat_template_kwargs"])
+		}
+		if v, ok := kwargs["enable_thinking"].(bool); !ok || v {
+			t.Errorf("chat_template_kwargs enable_thinking = %v, want the bool false", kwargs["enable_thinking"])
+		}
+		if v, ok := kwargs["thinking_budget"].(float64); !ok || v != 1024 {
+			t.Errorf("chat_template_kwargs thinking_budget = %v, want the number 1024", kwargs["thinking_budget"])
+		}
+	})
+
+	t.Run("budget alone stages thinking_budget only", func(t *testing.T) {
+		home := piTestHome(t)
+		if _, _, err := stagePiProvider(piEnv(
+			"OPENAI_BASE_URL=http://localhost:11434/v1",
+			"OPENAI_MODEL=qwen",
+			config.WireThinkingBudgetEnv+"=1024",
+		)); err != nil {
+			t.Fatalf("stagePiProvider: %v", err)
+		}
+		_, entry := stagedWingsEntry(t, home)
+		kwargs, ok := entry.Models[0].SamplingParams["chat_template_kwargs"].(map[string]any)
+		if !ok {
+			t.Fatalf("samplingParams chat_template_kwargs = %v, want the thinking-budget map staged", entry.Models[0].SamplingParams["chat_template_kwargs"])
+		}
+		if _, ok := kwargs["enable_thinking"]; ok {
+			t.Errorf("chat_template_kwargs = %v, want no enable_thinking without the off signal", kwargs)
+		}
+		if v, ok := kwargs["thinking_budget"].(float64); !ok || v != 1024 {
+			t.Errorf("chat_template_kwargs thinking_budget = %v, want the number 1024", kwargs["thinking_budget"])
+		}
+	})
 }
 
 // TestStagePiProviderSlashModel pins the --model reference shape: the id is

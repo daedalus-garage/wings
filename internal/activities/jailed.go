@@ -1593,6 +1593,7 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 	// staging included.
 	env = reviewerEnv(env, role)
 	env = devEnv(env, role)
+	env = tinyDevEnv(env, role)
 	env = plannerEnv(env, role)
 	// The reviewer agent override lands before the CLI resolve: a
 	// configured provider.reviewer.agent retargets the round's CLI seat on
@@ -2523,10 +2524,13 @@ const (
 // defaults stand (a sent default overriding them was the exact bug class
 // that motivated these knobs). ThinkingOff is the resolved wire-level
 // disable-thinking signal (WireThinkingEnv, see wireThinkingEnv); false
-// stages nothing, exactly like a nil sampler field.
+// stages nothing, exactly like a nil sampler field. ThinkingBudget is the
+// resolved per-role thinking budget (WireThinkingBudgetEnv); zero (unset)
+// stages nothing.
 type aiderSampler struct {
 	TopP, Temperature, PresencePenalty, TopK, MinP, RepetitionPenalty *float64
 	ThinkingOff                                                       bool
+	ThinkingBudget                                                    int
 }
 
 // samplerFromEnv parses the WINGS_* sampler exports out of the round
@@ -2552,6 +2556,12 @@ func samplerFromEnv(env []string) aiderSampler {
 		MinP:              parse(config.MinPEnv),
 		RepetitionPenalty: parse(config.RepetitionPenaltyEnv),
 		ThinkingOff:       envLookup(env, config.WireThinkingEnv) == "off",
+		ThinkingBudget: func() int {
+			if n, err := strconv.Atoi(envLookup(env, config.WireThinkingBudgetEnv)); err == nil && n >= 0 {
+				return n
+			}
+			return 0
+		}(),
 	}
 }
 
@@ -2608,7 +2618,7 @@ func stageAiderModelFiles(worktreePath, prefixedModel string, maxInputTokens, ma
 	if sampler.RepetitionPenalty != nil {
 		fmt.Fprintf(&settings, "    repetition_penalty: %s\n", yamlFloat(*sampler.RepetitionPenalty))
 	}
-	if sampler.TopK != nil || sampler.MinP != nil || sampler.ThinkingOff {
+	if sampler.TopK != nil || sampler.MinP != nil || sampler.ThinkingOff || sampler.ThinkingBudget > 0 {
 		settings.WriteString("    extra_body:\n")
 		if sampler.TopK != nil {
 			fmt.Fprintf(&settings, "      top_k: %s\n", yamlFloat(*sampler.TopK))
@@ -2616,10 +2626,16 @@ func stageAiderModelFiles(worktreePath, prefixedModel string, maxInputTokens, ma
 		if sampler.MinP != nil {
 			fmt.Fprintf(&settings, "      min_p: %s\n", yamlFloat(*sampler.MinP))
 		}
-		if sampler.ThinkingOff {
-			// The disable-thinking encoding, Qwen3-template convention (see
-			// OpenAIConfig.DisableThinking for the probe-owed caveat).
-			settings.WriteString("      chat_template_kwargs:\n        enable_thinking: false\n")
+		if sampler.ThinkingOff || sampler.ThinkingBudget > 0 {
+			settings.WriteString("      chat_template_kwargs:\n")
+			if sampler.ThinkingOff {
+				// The disable-thinking encoding, Qwen3-template convention (see
+				// OpenAIConfig.DisableThinking for the probe-owed caveat).
+				settings.WriteString("        enable_thinking: false\n")
+			}
+			if sampler.ThinkingBudget > 0 {
+				fmt.Fprintf(&settings, "        thinking_budget: %d\n", sampler.ThinkingBudget)
+			}
 		}
 	}
 	dir := filepath.Join(worktreePath, ".wings-aider")

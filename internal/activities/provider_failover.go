@@ -424,34 +424,121 @@ func devEnv(env []string, role SessionRole) []string {
 	)
 }
 
+// tinyDevEnv pins a dev round's endpoint, key, model, and context window
+// to the tiny.dev seat first, then the dev section, then the serving
+// provider (tiny.dev → dev → provider): tiny.dev.url/key/model/
+// context_tokens win where set, and dev's values stand where tiny.dev is
+// silent. Applied in runJailedRoundFolders after devEnv so tiny.dev
+// overrides dev where it says anything and leaves dev's values intact
+// otherwise. Same relay-strip rules as devEnv (an endpoint or key
+// override removes the relay vars); every dimension absent leaves the
+// serving environment untouched.
+func tinyDevEnv(env []string, role SessionRole) []string {
+	if role != RoleDev {
+		return env
+	}
+	url := os.Getenv(config.TinyDevURLEnv)
+	if url == "" {
+		url = os.Getenv(config.DevURLEnv)
+	}
+	key := os.Getenv(config.TinyDevKeyEnv)
+	if key == "" {
+		key = os.Getenv(config.DevKeyEnv)
+	}
+	model := os.Getenv(config.TinyDevModelEnv)
+	if model == "" {
+		model = os.Getenv(config.DevModelEnv)
+	}
+	window := os.Getenv(config.TinyDevContextTokensEnv)
+	if window == "" {
+		window = os.Getenv(config.DevContextTokensEnv)
+	}
+	return applyRoleOverride(env, url, key, model, window)
+}
+
 // wireThinkingEnv resolves the round's wire-level thinking knob into the
 // round env (WireThinkingEnv) — the one channel the provider stagings read
 // for it, since their signatures take the env alone. Each role keys on its
-// own section's disable_thinking alone, and an unset knob sends nothing
-// even when another section toggles (never-send-a-default) — with the dev
-// role falling back to the provider's disable_thinking (OpenAIThinkingEnv),
-// exactly what dev rounds keyed on before the section existed. Review
-// roles no longer carry a per-role thinking override (the reviewer and
-// final_reviewer sections are removed); they follow the provider's own
-// setting. The exports carry only the off value ("off"; runWorker's
-// disable_thinking export), matched strictly like WINGS_THINKING — an
-// ambient garbage value is never read as an off. Set-or-removed every
+// own tiny section's disable_thinking first, then falls through the chain,
+// with only the strict "off" value resolving to a signal
+// (never-send-a-default): an unset knob sends nothing even when another
+// section toggles, and an ambient garbage value is never read as an off.
+// The dev role falls back to the dev section's knob, then the provider's
+// (OpenAIThinkingEnv) — exactly what dev rounds keyed on before the tiny
+// sections existed. The planner role falls back to the dev section's knob,
+// then the provider's, preserving its pre-tiny chain when its own knob is
+// unset. Review roles key on tiny.review first, then the provider's.
+// The exports carry only the off value ("off"; runWorker's disable_thinking
+// export), matched strictly like WINGS_THINKING. Set-or-removed every
 // round, so a stale foreground export can never leak into a round whose
-// config says nothing.
+// config says nothing. The thinking budget rides the same channel as its
+// own var (WireThinkingBudgetEnv): each tiny role's knob stages a raw int
+// token value, unset sends nothing, and no fallback exists for it (only
+// the tiny sections carry thinking_budget).
 func wireThinkingEnv(env []string, role SessionRole) []string {
-	name := config.OpenAIThinkingEnv
-	if role == RoleDev {
-		name = config.DevThinkingEnv
-		if os.Getenv(name) != "off" {
-			// The dev role's unset knob resolves to the serving section's —
-			// exactly what dev rounds keyed on before the section existed.
-			name = config.OpenAIThinkingEnv
+	thinkingOff := false
+	switch role {
+	case RoleDev:
+		// tiny.dev → dev → provider (serving).
+		if os.Getenv(config.TinyDevThinkingEnv) == "off" {
+			thinkingOff = true
+		} else if os.Getenv(config.DevThinkingEnv) == "off" {
+			thinkingOff = true
+		} else if os.Getenv(config.OpenAIThinkingEnv) == "off" {
+			thinkingOff = true
+		}
+	case RolePlanner:
+		// tiny.planner → dev → provider (serving): the dev-fallback chain
+		// preserved when the planner's own knob is unset.
+		if os.Getenv(config.TinyPlannerThinkingEnv) == "off" {
+			thinkingOff = true
+		} else if os.Getenv(config.DevThinkingEnv) == "off" {
+			thinkingOff = true
+		} else if os.Getenv(config.OpenAIThinkingEnv) == "off" {
+			thinkingOff = true
+		}
+	case RoleDevReview, RoleFinalReview:
+		// tiny.review → provider (serving).
+		if os.Getenv(config.TinyReviewThinkingEnv) == "off" {
+			thinkingOff = true
+		} else if os.Getenv(config.OpenAIThinkingEnv) == "off" {
+			thinkingOff = true
+		}
+	default:
+		if os.Getenv(config.OpenAIThinkingEnv) == "off" {
+			thinkingOff = true
 		}
 	}
-	if os.Getenv(name) == "off" {
-		return setEnvVar(env, config.WireThinkingEnv, "off")
+	if thinkingOff {
+		env = setEnvVar(env, config.WireThinkingEnv, "off")
+	} else {
+		env = removeEnvVar(env, config.WireThinkingEnv)
 	}
-	return removeEnvVar(env, config.WireThinkingEnv)
+	// The thinking budget: each tiny role's own knob stages a raw int
+	// token value; unset removes the var so a stale round-env value
+	// cannot linger into a round whose config says nothing.
+	switch role {
+	case RoleDev:
+		env = thinkingBudgetEnv(env, config.TinyDevThinkingBudgetEnv)
+	case RolePlanner:
+		env = thinkingBudgetEnv(env, config.TinyPlannerThinkingBudgetEnv)
+	case RoleDevReview, RoleFinalReview:
+		env = thinkingBudgetEnv(env, config.TinyReviewThinkingBudgetEnv)
+	default:
+		env = removeEnvVar(env, config.WireThinkingBudgetEnv)
+	}
+	return env
+}
+
+// thinkingBudgetEnv stages the round's thinking budget from the named
+// worker export (a raw int token value) onto WireThinkingBudgetEnv, or
+// removes it when unset. Unset means nothing is sent and the backend's
+// own default stands.
+func thinkingBudgetEnv(env []string, src string) []string {
+	if v := os.Getenv(src); v != "" {
+		return setEnvVar(env, config.WireThinkingBudgetEnv, v)
+	}
+	return removeEnvVar(env, config.WireThinkingBudgetEnv)
 }
 
 // lookupEnv returns the value of name in env, "" when absent.

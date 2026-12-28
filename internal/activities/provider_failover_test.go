@@ -1447,6 +1447,112 @@ func TestWireThinkingEnv(t *testing.T) {
 	}
 }
 
+// TestWireThinkingEnvTinyRoles pins the per-role tiny thinking resolution:
+// each role keys on its own tiny section's disable_thinking first, then the
+// chain's next link (dev rounds: dev then provider; planner rounds: dev then
+// provider; review rounds: provider only). Only the strict "off" value
+// resolves, and a role never reads another tiny role's knob.
+func TestWireThinkingEnvTinyRoles(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		role SessionRole
+		// worker-export values; "" leaves the var unset
+		tiny, dev, openai string
+		wantSet           bool
+	}{
+		{"dev round reads its own tiny knob first", RoleDev, "off", "", "", true},
+		{"dev round tiny garbage falls back to dev", RoleDev, "maybe", "off", "", true},
+		{"dev round tiny garbage falls back to openai", RoleDev, "maybe", "", "off", true},
+		{"dev round dev garbage with openai unset sends nothing", RoleDev, "maybe", "maybe", "", false},
+		{"dev round all unset sends nothing", RoleDev, "", "", "", false},
+		{"planner round reads its own tiny knob", RolePlanner, "off", "", "", true},
+		{"planner round falls back to dev", RolePlanner, "", "off", "", true},
+		{"planner round falls back to openai", RolePlanner, "", "", "off", true},
+		{"planner round dev garbage with openai unset sends nothing", RolePlanner, "", "maybe", "", false},
+		{"planner round all unset sends nothing", RolePlanner, "", "", "", false},
+		{"review round reads its own tiny knob", RoleDevReview, "off", "", "", true},
+		{"review round falls back to openai", RoleDevReview, "", "", "off", true},
+		{"review round ignores the dev knob", RoleDevReview, "", "off", "", false},
+		{"final-review round reads its own tiny knob", RoleFinalReview, "off", "", "", true},
+		{"final-review round falls back to openai", RoleFinalReview, "", "", "off", true},
+		{"final-review round ignores the dev knob", RoleFinalReview, "", "off", "", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if c.tiny != "" {
+				switch c.role {
+				case RoleDev:
+					t.Setenv(config.TinyDevThinkingEnv, c.tiny)
+				case RolePlanner:
+					t.Setenv(config.TinyPlannerThinkingEnv, c.tiny)
+				case RoleDevReview, RoleFinalReview:
+					t.Setenv(config.TinyReviewThinkingEnv, c.tiny)
+				}
+			}
+			if c.dev != "" {
+				t.Setenv(config.DevThinkingEnv, c.dev)
+			}
+			if c.openai != "" {
+				t.Setenv(config.OpenAIThinkingEnv, c.openai)
+			}
+			// A stale round-env value seeds the removal branch; the set
+			// branch must replace it in place, not append a second entry.
+			env := []string{"PATH=/usr/bin", config.WireThinkingEnv + "=off"}
+			got := wireThinkingEnv(env, c.role)
+			if !c.wantSet {
+				if _, ok := lookupTestEnv(got, config.WireThinkingEnv); ok {
+					t.Errorf("wireThinkingEnv(%q) kept %q with the knobs unset/garbage: %v", c.role, config.WireThinkingEnv, got)
+				}
+				return
+			}
+			if v := envValue(got, config.WireThinkingEnv); v != "off" {
+				t.Errorf("wireThinkingEnv(%q) %s = %q, want off", c.role, config.WireThinkingEnv, v)
+			}
+			if n := countEnv(got, config.WireThinkingEnv); n != 1 {
+				t.Errorf("wireThinkingEnv(%q) left %d entries for %s, want exactly one", c.role, n, config.WireThinkingEnv)
+			}
+		})
+	}
+}
+
+// TestWireThinkingEnvBudget pins the per-role thinking budget staging onto
+// WINGS_WIRE_THINKING_BUDGET: each tiny role's own budget export stages a
+// raw int token value; a pre-stale wire var is removed when the role's own
+// budget is unset so it cannot linger; non-tiny roles never stage a budget.
+func TestWireThinkingEnvBudget(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		role SessionRole
+		src  string // which tiny budget worker export to set, "" leaves unset
+		val  string // raw int token value
+		want string // WINGS_WIRE_THINKING_BUDGET value, "" when absent
+	}{
+		{"dev round stages its budget", RoleDev, config.TinyDevThinkingBudgetEnv, "4096", "4096"},
+		{"planner round stages its budget", RolePlanner, config.TinyPlannerThinkingBudgetEnv, "2048", "2048"},
+		{"review round stages its budget", RoleDevReview, config.TinyReviewThinkingBudgetEnv, "1024", "1024"},
+		{"final-review round stages its budget", RoleFinalReview, config.TinyReviewThinkingBudgetEnv, "768", "768"},
+		{"unset budget removes a stale wire var", RoleDev, config.TinyDevThinkingBudgetEnv, "", ""},
+		{"non-tiny role never stages a budget", RoleTest, config.TinyDevThinkingBudgetEnv, "4096", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if c.val != "" {
+				t.Setenv(c.src, c.val)
+			}
+			env := []string{"PATH=/usr/bin", config.WireThinkingBudgetEnv + "=999"}
+			got := wireThinkingEnv(env, c.role)
+			v := lookupEnv(got, config.WireThinkingBudgetEnv)
+			if c.want == "" {
+				if v != "" {
+					t.Errorf("%s: %s = %q, want absent", c.name, config.WireThinkingBudgetEnv, v)
+				}
+				return
+			}
+			if v != c.want {
+				t.Errorf("%s: %s = %q, want %q", c.name, config.WireThinkingBudgetEnv, v, c.want)
+			}
+		})
+	}
+}
+
 // lookupTestEnv reports whether env carries name, the removal probe.
 func lookupTestEnv(env []string, name string) (string, bool) {
 	for _, kv := range env {
