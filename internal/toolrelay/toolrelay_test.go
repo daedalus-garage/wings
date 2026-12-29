@@ -1475,6 +1475,361 @@ func TestRateLimiterPacesUpstream(t *testing.T) {
 	}
 }
 
+// toolLoopCall renders one assistant message carrying a single tool_call
+// whose arguments is a JSON-encoded string (the openai wire shape).
+func toolLoopCall(callID, name string, arguments json.RawMessage) json.RawMessage {
+	msg := map[string]any{
+		"role":      "assistant",
+		"content":   nil,
+		"tool_calls": []any{map[string]any{
+			"id":     callID,
+			"type":   "function",
+			"function": map[string]any{
+				"name":      name,
+				"arguments": arguments,
+			},
+		}},
+	}
+	b, err := json.Marshal(msg)
+	if err != nil {
+		panic(err) // unreachable: map of marshalable values
+	}
+	return b
+}
+
+// toolLoopResult renders one tool-role result message.
+func toolLoopResult(callID, content string) json.RawMessage {
+	msg := map[string]any{
+		"role":         "tool",
+		"tool_call_id": callID,
+		"content":      content,
+	}
+	b, err := json.Marshal(msg)
+	if err != nil {
+		panic(err) // unreachable: map of marshalable values
+	}
+	return b
+}
+
+// toolLoopRequestBody marshals a chat-completions request carrying the given
+// raw messages, with stream set as requested.
+func toolLoopRequestBody(t *testing.T, stream bool, messages []json.RawMessage) []byte {
+	t.Helper()
+	b, err := json.Marshal(map[string]any{
+		"model":  "qwen2.5-coder:3b",
+		"stream": stream,
+		"messages": messages,
+	})
+	if err != nil {
+		t.Fatalf("marshal request: %v", err)
+	}
+	return b
+}
+
+// forwardedCarriesSteer parses the upstream's forwarded body and returns the
+// messages plus the final message's role/content, failing the test on any
+// parse problem.
+func forwardedCarriesSteer(t *testing.T, req recordedRequest) ([]json.RawMessage, string, string) {
+	t.Helper()
+	var wire struct {
+		Messages []json.RawMessage `json:"messages"`
+	}
+	if err := json.Unmarshal(req.Body, &wire); err != nil {
+		t.Fatalf("parse forwarded body %s: %v", req.Body, err)
+	}
+	if len(wire.Messages) == 0 {
+		t.Fatalf("forwarded body carries no messages: %s", req.Body)
+	}
+	last := wire.Messages[len(wire.Messages)-1]
+	var tail struct {
+		Role    string `json:"role"`
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal(last, &tail); err != nil {
+		t.Fatalf("parse final forwarded message %s: %v", last, err)
+	}
+	return wire.Messages, tail.Role, tail.Content
+}
+
+// TestCanonicalJSON pins the local copy: key-order and whitespace
+// insensitivity, numeric-literal preservation (snowflake-scale ids must not
+// collapse onto one float), and raw-byte fallthrough for input that is not
+// exactly one JSON value.
+func TestCanonicalJSON(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		a, b     string
+		wantEqual bool
+	}{
+		{"key order", `{"b":2,"a":1}`, `{"a":1,"b":2}`, true},
+		{"whitespace", `{"a": 1, "b": 2}`, `{"a":1,"b":2}`, true},
+		{"nested key order", `{"a":{"z":1,"y":2},"b":[1,2]}`, `{"b":[1,2],"a":{"y":2,"z":1}}`, true},
+		{"snowflake id preserved", `{"id":9007199254740993}`, `{"id":9007199254740993}`, true},
+		{"numeric literal stays literal", `{"n":1e2}`, `{"n":100}`, false},
+		{"different arguments stay distinct", `{"path":"a.txt"}`, `{"path":"b.txt"}`, false},
+		{"non-JSON falls through", "not json", "not json", true},
+		{"multiple values fall through", `[1] [2]`, `[1] [2]`, true},
+		{"empty input falls through", "", "", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got := canonicalJSON(json.RawMessage(c.a)) == canonicalJSON(json.RawMessage(c.b))
+			if got != c.wantEqual {
+				t.Errorf("canonicalJSON(%q) == canonicalJSON(%q) = %v, want %v", c.a, c.b, got, c.wantEqual)
+			}
+		})
+	}
+
+	if got := canonicalJSON(json.RawMessage(`{"b":2,"a":1}`)); got != `{"a":1,"b":2}` {
+		t.Errorf("canonicalJSON = %q, want keys sorted %q", got, `{"a":1,"b":2}`)
+	}
+}
+
+// TestToolLoopSteer pins the advisory steer: appended exactly once for a
+// pure back-to-back identical call whose last two results are byte-identical,
+// never when the run is broken, the results differ, there is no repeat, or the
+// conversation already carries the marker — and identical for stream:true.
+func TestToolLoopSteer(t *testing.T) {
+	const result = `{"matches":2,"truncated":false}`
+	const resultB = `{"matches":3,"truncated":false}`
+	// Key-order-differing renderings of the same call: canonical args must
+	// collapse them onto one loop identity.
+	argsA := json.RawMessage(`"{\"path\":\"PLAN.md\",\"query\":\"TODO\"}"`)
+	argsB := json.RawMessage(`"{\"query\":\"TODO\",\"path\":\"PLAN.md\"}"`)
+	user := json.RawMessage(`{"role":"user","content":"grep PLAN.md for TODO"}`)
+
+	newUpstream := func(forward []byte) (*recorder, *httptest.Server) {
+		rec := &recorder{}
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			rec.add(r, body)
+			w.Write(forward)
+		}))
+		return rec, up
+	}
+
+	// Pure forwarder (no parser model): the steer rides the request-side
+	// transform and the request is proxied to upstream unchanged otherwise.
+	forwardReply := []byte(`{"upstream":"reply"}`)
+	makeRelay := func(t *testing.T, up *httptest.Server) *Relay {
+		t.Helper()
+		return startStubRelay(t, up, "", "", "")
+	}
+
+	t.Run("fire appends one steer for a pure back-to-back run", func(t *testing.T) {
+		msgs := []json.RawMessage{
+			user,
+			toolLoopCall("call_1", "grep", argsA),
+			toolLoopResult("call_1", result),
+			toolLoopCall("call_2", "grep", argsB),
+			toolLoopResult("call_2", result),
+		}
+		body := toolLoopRequestBody(t, false, msgs)
+
+		rec, up := newUpstream(forwardReply)
+		defer up.Close()
+		relay := makeRelay(t, up)
+
+		status, got := postCompletions(t, relay.URL(), body)
+		if status != http.StatusOK || string(got) != string(forwardReply) {
+			t.Fatalf("relay reply = %d/%q, want 200 with the upstream's bytes verbatim", status, got)
+		}
+		reqs := rec.all()
+		if len(reqs) != 1 {
+			t.Fatalf("upstream got %d requests, want 1", len(reqs))
+		}
+		if reqs[0].ContentLength != int64(len(reqs[0].Body)) {
+			t.Errorf("forwarded Content-Length = %d, want %d", reqs[0].ContentLength, len(reqs[0].Body))
+		}
+		msgsOut, role, content := forwardedCarriesSteer(t, reqs[0])
+		if len(msgsOut) != len(msgs)+1 {
+			t.Fatalf("forwarded %d messages, want %d (exactly one steer appended)", len(msgsOut), len(msgs)+1)
+		}
+		if role != "user" {
+			t.Errorf("steer role = %q, want user", role)
+		}
+		if !strings.HasPrefix(content, loopSteerMarker) {
+			t.Errorf("steer content = %q, want it to carry the %q marker", content, loopSteerMarker)
+		}
+		if !strings.Contains(content, "2 times") {
+			t.Errorf("steer content = %q, want it to report the run length", content)
+		}
+	})
+
+	t.Run("no fire with an intervening different tool call", func(t *testing.T) {
+		msgs := []json.RawMessage{
+			user,
+			toolLoopCall("call_1", "grep", argsA),
+			toolLoopResult("call_1", result),
+			toolLoopCall("call_2", "edit", argsA),
+			toolLoopResult("call_2", "edited"),
+			toolLoopCall("call_3", "grep", argsA),
+			toolLoopResult("call_3", result),
+		}
+		body := toolLoopRequestBody(t, false, msgs)
+
+		rec, up := newUpstream(forwardReply)
+		defer up.Close()
+		relay := makeRelay(t, up)
+
+		status, got := postCompletions(t, relay.URL(), body)
+		if status != http.StatusOK || string(got) != string(forwardReply) {
+			t.Fatalf("relay reply = %d/%q, want 200 with the upstream's bytes verbatim", status, got)
+		}
+		reqs := rec.all()
+		if len(reqs) != 1 {
+			t.Fatalf("upstream got %d requests, want 1", len(reqs))
+		}
+		if string(reqs[0].Body) != string(body) {
+			t.Errorf("forwarded body was rewritten although no steer applies:\ngot  %q\nwant %q", reqs[0].Body, body)
+		}
+	})
+
+	t.Run("no fire with an intervening assistant text turn", func(t *testing.T) {
+		msgs := []json.RawMessage{
+			user,
+			toolLoopCall("call_1", "grep", argsA),
+			toolLoopResult("call_1", result),
+			json.RawMessage(`{"role":"assistant","content":"let me re-check the output"}`),
+			toolLoopCall("call_2", "grep", argsA),
+			toolLoopResult("call_2", result),
+		}
+		body := toolLoopRequestBody(t, false, msgs)
+
+		rec, up := newUpstream(forwardReply)
+		defer up.Close()
+		relay := makeRelay(t, up)
+
+		status, got := postCompletions(t, relay.URL(), body)
+		if status != http.StatusOK || string(got) != string(forwardReply) {
+			t.Fatalf("relay reply = %d/%q, want 200 with the upstream's bytes verbatim", status, got)
+		}
+		reqs := rec.all()
+		if len(reqs) != 1 {
+			t.Fatalf("upstream got %d requests, want 1", len(reqs))
+		}
+		if string(reqs[0].Body) != string(body) {
+			t.Errorf("forwarded body was rewritten although no steer applies:\ngot  %q\nwant %q", reqs[0].Body, body)
+		}
+	})
+
+	t.Run("no fire when the last two results differ", func(t *testing.T) {
+		msgs := []json.RawMessage{
+			user,
+			toolLoopCall("call_1", "grep", argsA),
+			toolLoopResult("call_1", result),
+			toolLoopCall("call_2", "grep", argsA),
+			toolLoopResult("call_2", resultB),
+		}
+		body := toolLoopRequestBody(t, false, msgs)
+
+		rec, up := newUpstream(forwardReply)
+		defer up.Close()
+		relay := makeRelay(t, up)
+
+		status, got := postCompletions(t, relay.URL(), body)
+		if status != http.StatusOK || string(got) != string(forwardReply) {
+			t.Fatalf("relay reply = %d/%q, want 200 with the upstream's bytes verbatim", status, got)
+		}
+		reqs := rec.all()
+		if len(reqs) != 1 {
+			t.Fatalf("upstream got %d requests, want 1", len(reqs))
+		}
+		if string(reqs[0].Body) != string(body) {
+			t.Errorf("forwarded body was rewritten although no steer applies:\ngot  %q\nwant %q", reqs[0].Body, body)
+		}
+	})
+
+	t.Run("no fire for a single completed call", func(t *testing.T) {
+		msgs := []json.RawMessage{
+			user,
+			toolLoopCall("call_1", "grep", argsA),
+			toolLoopResult("call_1", result),
+		}
+		body := toolLoopRequestBody(t, false, msgs)
+
+		rec, up := newUpstream(forwardReply)
+		defer up.Close()
+		relay := makeRelay(t, up)
+
+		status, got := postCompletions(t, relay.URL(), body)
+		if status != http.StatusOK || string(got) != string(forwardReply) {
+			t.Fatalf("relay reply = %d/%q, want 200 with the upstream's bytes verbatim", status, got)
+		}
+		reqs := rec.all()
+		if len(reqs) != 1 {
+			t.Fatalf("upstream got %d requests, want 1", len(reqs))
+		}
+		if string(reqs[0].Body) != string(body) {
+			t.Errorf("forwarded body was rewritten although no steer applies:\ngot  %q\nwant %q", reqs[0].Body, body)
+		}
+	})
+
+	t.Run("no fire when the conversation already carries the steer marker", func(t *testing.T) {
+		msgs := []json.RawMessage{
+			json.RawMessage(`{"role":"user","content":"[WINGS TOOL LOOP STEER] already here"}`),
+			toolLoopCall("call_1", "grep", argsA),
+			toolLoopResult("call_1", result),
+			toolLoopCall("call_2", "grep", argsA),
+			toolLoopResult("call_2", result),
+		}
+		body := toolLoopRequestBody(t, false, msgs)
+
+		rec, up := newUpstream(forwardReply)
+		defer up.Close()
+		relay := makeRelay(t, up)
+
+		status, got := postCompletions(t, relay.URL(), body)
+		if status != http.StatusOK || string(got) != string(forwardReply) {
+			t.Fatalf("relay reply = %d/%q, want 200 with the upstream's bytes verbatim", status, got)
+		}
+		reqs := rec.all()
+		if len(reqs) != 1 {
+			t.Fatalf("upstream got %d requests, want 1", len(reqs))
+		}
+		if string(reqs[0].Body) != string(body) {
+			t.Errorf("forwarded body was rewritten although the marker already bounds the loop:\ngot  %q\nwant %q", reqs[0].Body, body)
+		}
+	})
+
+	t.Run("stream request still injects and SSE passthrough stays intact", func(t *testing.T) {
+		msgs := []json.RawMessage{
+			user,
+			toolLoopCall("call_1", "grep", argsA),
+			toolLoopResult("call_1", result),
+			toolLoopCall("call_2", "grep", argsB),
+			toolLoopResult("call_2", result),
+		}
+		body := toolLoopRequestBody(t, true, msgs)
+		forward := sseReply("here ", "it ", "is")
+
+		rec, up := newUpstream(forward)
+		defer up.Close()
+		relay := makeRelay(t, up)
+
+		status, got := postCompletions(t, relay.URL(), body)
+		if status != http.StatusOK || string(got) != string(forward) {
+			t.Fatalf("relay reply = %d/%q, want 200 with the SSE bytes verbatim", status, got)
+		}
+		if !strings.HasSuffix(string(got), "data: [DONE]\n\n") {
+			t.Errorf("stream does not end with the [DONE] sentinel:\n%s", got)
+		}
+		reqs := rec.all()
+		if len(reqs) != 1 {
+			t.Fatalf("upstream got %d requests, want 1", len(reqs))
+		}
+		if reqs[0].ContentLength != int64(len(reqs[0].Body)) {
+			t.Errorf("forwarded Content-Length = %d, want %d", reqs[0].ContentLength, len(reqs[0].Body))
+		}
+		_, role, content := forwardedCarriesSteer(t, reqs[0])
+		if role != "user" {
+			t.Errorf("steer role = %q, want user", role)
+		}
+		if !strings.HasPrefix(content, loopSteerMarker) {
+			t.Errorf("steer content = %q, want it to carry the %q marker", content, loopSteerMarker)
+		}
+	})
+}
+
 // TestStartRateLimitedPacesCompletions pins the rate cap end to end: a
 // relay started with a cap and no parser model is a pure forwarder whose
 // completions POSTs are admitted at most maxPerMinute per window, while
