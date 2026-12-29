@@ -5349,6 +5349,115 @@ func TestFeatureDevWorkflowVerdictResetsVerdictlessStreak(t *testing.T) {
 	env.AssertExpectations(t)
 }
 
+// TestFeatureDevWorkflowNoDeliveryStrikePark pins Item B: an un-salvageable
+// no-delivery kill counts a verdictless strike like any other marker-less
+// round. The run retries the review round while the budget has room
+// (strike one, strike two) and parks at the existing three-strike bound
+// (strike three) instead of looping into a fresh no-delivery loop: each
+// strike re-dispatches the reviewer directly, so no fix rounds run between
+// the strikes.
+func TestFeatureDevWorkflowNoDeliveryStrikePark(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	rec := &agentRecorder{env: env}
+	rec.record()
+	rev := &reviewerRecorder{env: env, stubErr: errNoDeliveryBareStub}
+	rev.record()
+
+	stubTestPhase(env)
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	// If the strike bound regresses, the repeating stub feeds this loop
+	// forever — bound the test so the regression fails fast instead of
+	// hanging until the go-test timeout.
+	env.SetTestTimeout(30 * time.Second)
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+
+	err := env.GetWorkflowError()
+	if err == nil {
+		t.Fatal("want workflow error from three un-salvageable no-delivery review rounds in a row")
+	}
+	for _, want := range []string{
+		ErrAwaitingMaintainer.Error(),
+		"reviewer round killed on a no-delivery watchdog 3 rounds in a row",
+		errNoDeliveryBareStub.Error(),
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("park error %q should contain %q", err, want)
+		}
+	}
+	// No fix rounds run between the strikes: each strike retries the
+	// review round directly, so the agent only ran the implement and
+	// tests rounds ahead of the first review.
+	if len(rec.inputs) != 2 {
+		t.Errorf("agent ran %d times, want 2 (implement and tests; no fix rounds between the strikes)", len(rec.inputs))
+	}
+	if len(rev.inputs) != 3 {
+		t.Errorf("reviewer ran %d times, want 3 (strike one, strike two, strike three parks)", len(rev.inputs))
+	}
+	for _, in := range rev.inputs {
+		if in.Role != activities.RoleDevReview {
+			t.Errorf("reviewer input role = %q, want %q", in.Role, activities.RoleDevReview)
+		}
+	}
+	env.AssertExpectations(t)
+}
+
+// TestFeatureDevWorkflowNoDeliveryStrikeRetries pins the retry face of Item
+// B: an un-salvageable no-delivery kill at strike one does not park — the
+// run re-dispatches the reviewer — and a real verdict on the retried round
+// continues the loop to approval instead.
+func TestFeatureDevWorkflowNoDeliveryStrikeRetries(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	rec := &agentRecorder{env: env}
+	rec.record()
+	rev := &reviewerRecorder{env: env,
+		script: []reviewStep{{err: errNoDeliveryBareStub}},
+		stub: []activities.ReviewResult{
+			{Approved: false, NoVerdict: true, Comments: "the request folded at the provider timeout"},
+			{Approved: true},
+		},
+	}
+	rev.record()
+
+	stubTestPhase(env)
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("wings/issue-42-1", nil).Once()
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	env.SetTestTimeout(30 * time.Second)
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	// Strike one (the bare no-delivery kill) retried the review; the
+	// retried round's marker-less verdict drove one fix round, and the
+	// next review approved — three reviewer dispatches in all, and the
+	// strike never reached the park bound.
+	if len(rev.inputs) != 3 {
+		t.Errorf("reviewer ran %d times, want 3 (bare no-delivery strike, the retried marker-less round, the approving round)", len(rev.inputs))
+	}
+	if len(rec.inputs) != 4 {
+		t.Errorf("agent ran %d times, want 4 (implement, tests, one fix round, tests again)", len(rec.inputs))
+	}
+	var branch string
+	if err := env.GetWorkflowResult(&branch); err != nil {
+		t.Fatalf("workflow result: %v", err)
+	}
+	if branch != "wings/issue-42-1" {
+		t.Errorf("workflow result = %q, want the preserved branch name", branch)
+	}
+	env.AssertExpectations(t)
+}
+
 // TestVerdictNote pins the repair annotation's rendering at its edges and
 // its three filled shapes: a round with no annotation — a parseable marker,
 // a marker-less one the repair layer never classified, or any RepairState

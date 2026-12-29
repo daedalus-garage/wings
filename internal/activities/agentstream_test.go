@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -458,6 +459,125 @@ func TestHandsTextEvents(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			if got := handsTextEvents(c.stdout); got != c.want {
 				t.Errorf("handsTextEvents(%q) = %q, want %q", c.stdout, got, c.want)
+			}
+		})
+	}
+}
+
+// TestHandsPreTailText pins the clamp-tail truncation the salvage classify
+// reads: walking the ride's events in order, the first usage frame at the
+// output ceiling with no tool_call frame between it and the next text turn
+// marks the tail onset, and the result is the last substantive text frame
+// before that onset — the full capture when there is no onset, empty when
+// the clamp opens before any text, and a capture ending in a bare marker
+// keeps that marker (parseReviewVerdict still decides it with no endpoint
+// call). The truncation never widens the classified input: it only cuts
+// the degenerate tail.
+func TestHandsPreTailText(t *testing.T) {
+	const ceiling = handsDefaultMaxOutTokens // 16,384: the staged output ceiling
+
+	newText := func(seq int, s string) handsEvent {
+		e := handsEvent{RoundID: "r-1", Seq: seq, Kind: "text"}
+		e.Payload.Text = s
+		return e
+	}
+	newUsage := func(seq int, in, out int64) handsEvent {
+		e := handsEvent{RoundID: "r-1", Seq: seq, Kind: "usage"}
+		e.Payload.InputTokens = in
+		e.Payload.OutputTokens = out
+		return e
+	}
+	newToolCall := func(seq int) handsEvent {
+		e := handsEvent{RoundID: "r-1", Seq: seq, Kind: "tool_call"}
+		e.Payload.Call.Name = "bash"
+		return e
+	}
+	preTail := "the adder overflows on large inputs\nand the suite never covers the overflow path"
+	tail := strings.Repeat("degenerate clamp-tail prose ", 200)
+
+	cases := []struct {
+		name   string
+		events []handsEvent
+		want   string
+	}{
+		{
+			name: "the first clamped no-tool-call turn cuts the tail",
+			events: []handsEvent{
+				newText(1, preTail),
+				newUsage(2, 15114, ceiling),
+				newText(3, tail),
+			},
+			want: preTail,
+		},
+		{
+			name: "a tool call between the clamp and the next text leaves the whole capture",
+			events: []handsEvent{
+				newText(1, preTail),
+				newUsage(2, 15114, ceiling),
+				newToolCall(3),
+				newText(4, tail),
+			},
+			want: tail,
+		},
+		{
+			name: "a usage below the ceiling never truncates",
+			events: []handsEvent{
+				newText(1, preTail),
+				newUsage(2, 15114, ceiling-1),
+				newText(3, tail),
+			},
+			want: tail,
+		},
+		{
+			name: "all-degenerate: the clamp opens before any text",
+			events: []handsEvent{
+				newUsage(1, 15114, ceiling),
+				newText(2, tail),
+			},
+			want: "",
+		},
+		{
+			name: "a clamp at the end of the stream truncates to the last text",
+			events: []handsEvent{
+				newText(1, preTail),
+				newUsage(2, 15114, ceiling),
+			},
+			want: preTail,
+		},
+		{
+			name: "a capture ending in a bare marker keeps it ahead of the clamp",
+			events: []handsEvent{
+				newText(1, preTail+"\n\nCHANGES_REQUESTED"),
+				newUsage(2, 15114, ceiling),
+				newText(3, tail),
+			},
+			want: preTail + "\n\nCHANGES_REQUESTED",
+		},
+		{
+			name: "the first clamp wins among several",
+			events: []handsEvent{
+				newText(1, "first"),
+				newUsage(2, 100, ceiling),
+				newText(3, "middle"),
+				newUsage(4, 100, ceiling),
+				newText(5, tail),
+			},
+			want: "first",
+		},
+		{
+			name: "no clamped turn leaves the full capture unchanged",
+			events: []handsEvent{
+				newText(1, "a"),
+				newUsage(2, 100, 100),
+				newText(3, "b"),
+			},
+			want: "b",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := handsPreTailText(c.events, ceiling); got != c.want {
+				t.Errorf("handsPreTailText = %q, want %q", got, c.want)
 			}
 		})
 	}
