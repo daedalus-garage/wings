@@ -857,6 +857,58 @@ func handsNoDelivery(stdout string) string {
 	return handsWatchdogNoDeliver(handsEventsFromStream(stdout))
 }
 
+// handsTextCandidate returns the substantive text one hands event carries
+// — kind "text"'s prose (flat payload.text, then the nested body, then a
+// bare JSON string payload) or a refused deliver tool call's args.content
+// — and whether it is non-blank after trimming. handsStrandedText and the
+// pre-tail truncation share it so they agree on what counts as text.
+func handsTextCandidate(e handsEvent) (string, bool) {
+	var candidate string
+	switch e.Kind {
+	case "text":
+		// The probe-proven shape: the prose flat on the payload.
+		candidate = e.Payload.Text
+		// The drift fallbacks: the body one nesting level deeper,
+		// then a bare JSON string payload.
+		if candidate == "" {
+			var body struct {
+				Text string `json:"text"`
+			}
+			if err := json.Unmarshal(e.Payload.Payload, &body); err == nil && body.Text != "" {
+				candidate = body.Text
+			}
+		}
+		if candidate == "" {
+			var s string
+			if err := json.Unmarshal(e.Payload.Payload, &s); err == nil {
+				candidate = s
+			}
+		}
+	case "tool_call":
+		// A refused delivery is salvage prose only when it is the
+		// forced deliver tool's call — captured at decode on the
+		// payload (probe-settled flat shape).
+		if e.Payload.Call.Name != "deliver" {
+			return "", false
+		}
+		// Content-only decode: the refused args can carry
+		// schema-invalid siblings (the live kill's files_changed
+		// was a string where the contract wants an array — the
+		// field that triggered the class), and the full
+		// handsDelivery decode errors on exactly that field.
+		var d struct {
+			Content string `json:"content"`
+		}
+		if json.Unmarshal(e.Payload.Call.Args, &d) != nil {
+			return "", false
+		}
+		candidate = d.Content
+	default:
+		return "", false
+	}
+	return candidate, strings.TrimSpace(candidate) != ""
+}
+
 // handsStrandedText returns the text of a hands round's last substantive
 // output — the prose the deliver contract refused, which survives only in
 // the stream when the kill lands before any accepted delivery (the
@@ -885,54 +937,53 @@ func handsNoDelivery(stdout string) string {
 func handsStrandedText(events []handsEvent) string {
 	text := ""
 	for _, e := range events {
-		var candidate string
-		switch e.Kind {
-		case "text":
-			// The probe-proven shape: the prose flat on the payload.
-			candidate = e.Payload.Text
-			// The drift fallbacks: the body one nesting level deeper,
-			// then a bare JSON string payload.
-			if candidate == "" {
-				var body struct {
-					Text string `json:"text"`
-				}
-				if err := json.Unmarshal(e.Payload.Payload, &body); err == nil && body.Text != "" {
-					candidate = body.Text
-				}
-			}
-			if candidate == "" {
-				var s string
-				if err := json.Unmarshal(e.Payload.Payload, &s); err == nil {
-					candidate = s
-				}
-			}
-		case "tool_call":
-			// A refused delivery is salvage prose only when it is the
-			// forced deliver tool's call — captured at decode on the
-			// payload (probe-settled flat shape).
-			if e.Payload.Call.Name != "deliver" {
-				continue
-			}
-			// Content-only decode: the refused args can carry
-			// schema-invalid siblings (the live kill's files_changed
-			// was a string where the contract wants an array — the
-			// field that triggered the class), and the full
-			// handsDelivery decode errors on exactly that field.
-			var d struct {
-				Content string `json:"content"`
-			}
-			if json.Unmarshal(e.Payload.Call.Args, &d) == nil {
-				candidate = d.Content
-			}
-		default:
-			continue
-		}
-		// Last non-blank candidate wins, by stream position.
-		if strings.TrimSpace(candidate) != "" {
+		if candidate, nonBlank := handsTextCandidate(e); nonBlank {
 			text = candidate
 		}
 	}
 	return text
+}
+
+// handsPreTailText returns the stranded capture cut at the first clamped
+// no-tool-call turn: walking the events in order, the first usage frame
+// whose output tokens sit at outputCeiling with no tool_call frame between
+// it and the next text turn marks the tail onset, and the result is the
+// last substantive text frame before that onset — the coherent pre-tail
+// prose the salvage classify reads instead of the degenerate clamp tail.
+// No onset found → the full capture (handsStrandedText, unchanged); an
+// onset with no preceding text → "" (the all-degenerate capture: the
+// fail-open park stands). The truncation never widens the classified input
+// — it only cuts the degenerate tail. A capture already ending in a bare
+// marker keeps that marker when it precedes the onset, so parseReviewVerdict
+// still decides it with no endpoint call.
+func handsPreTailText(events []handsEvent, outputCeiling int64) string {
+	lastText := ""
+	for i, e := range events {
+		if e.Kind == "usage" && e.Payload.OutputTokens == outputCeiling {
+			// A clamped turn that no tool call interrupts before the next
+			// text turn is the tail onset: the model hit the ceiling and
+			// kept emitting degenerate prose instead of delivering.
+			onset := true
+			for _, later := range events[i+1:] {
+				switch later.Kind {
+				case "tool_call":
+					onset = false
+				case "text":
+					// the next text turn arrived before any tool call
+				default:
+					continue
+				}
+				break
+			}
+			if onset {
+				return lastText
+			}
+		}
+		if candidate, nonBlank := handsTextCandidate(e); nonBlank {
+			lastText = candidate
+		}
+	}
+	return handsStrandedText(events)
 }
 
 // handsTextEvents is handsStrandedText over a captured stdout stream — the

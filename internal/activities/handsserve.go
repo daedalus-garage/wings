@@ -1016,7 +1016,17 @@ func runHandsServeRound(ctx context.Context, env []string, role SessionRole, wor
 				}
 				if noDeliver := handsWatchdogNoDeliver(events); noDeliver != "" {
 					noDelErr := fmt.Errorf("%w: hands round died on a no-delivery kill: %s", ErrAgentNoDelivery, noDeliver)
-					if captured := handsStrandedText(events); captured != "" &&
+					// The salvage ceiling: the staged max output tokens. A
+					// usage frame sitting at it with no tool call before the
+					// next text turn is the clamped no-delivery tail's onset,
+					// and the capture is cut there so the degenerate clamp
+					// tail never reaches the verdict parse or repair (see
+					// handsPreTailText).
+					maxOut := handsDefaultMaxOutTokens
+					if n, err := strconv.Atoi(envLookup(env, config.MaxOutputTokensEnv)); err == nil && n > 0 {
+						maxOut = n
+					}
+					if captured := handsPreTailText(events, int64(maxOut)); captured != "" &&
 						!strings.Contains(captured, noDeliveryCaptureBegin) &&
 						!strings.Contains(captured, noDeliveryCaptureEnd) {
 						noDelErr = fmt.Errorf("%w\n%s\n%s\n%s", noDelErr,

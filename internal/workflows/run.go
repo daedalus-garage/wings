@@ -1809,15 +1809,19 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 			return result, r.park(fmt.Sprintf("reviewer round stuck (focus %q): %v", focus, err))
 		}
 		if !killed && isAgentNoDelivery(err) {
-			// Same park for the fail-open residue only: the reviewer
-			// activity salvages a deliver-contract kill it can — the
-			// captured stranded prose rides the verdict parse → repair
-			// into a synthetic verdict — so this branch now sees just the
-			// unsalvageable shapes (a bare kill with no usable capture,
-			// or a verdict repair that is off, failing, or starved), and
-			// the park preserves the round for the operator instead of
-			// re-running it into the same kill.
-			return result, r.park(fmt.Sprintf("reviewer round killed on a no-delivery watchdog (focus %q): %v", focus, err))
+			// An un-salvageable no-delivery kill counts a verdictless
+			// strike like any other marker-less round: the activity's
+			// salvage (parse → repair) already ran and produced nothing,
+			// so this round is marker-less. The existing three-strike
+			// park bounds the retry instead of a fresh loop forming.
+			r.verdictlessReviews++
+			r.logger.Warn("Reviewer round killed on a no-delivery watchdog; counting a verdictless strike",
+				"Focus", focus, "ConsecutiveVerdictless", r.verdictlessReviews, "Of", maxVerdictlessReviews)
+			if r.verdictlessReviews >= maxVerdictlessReviews {
+				return result, r.park(fmt.Sprintf("reviewer round killed on a no-delivery watchdog %d rounds in a row (focus %q): %v", r.verdictlessReviews, focus, err))
+			}
+			// The strike budget still has room: retry the review round.
+			continue
 		}
 		if !killed && isAgentInputDenied(err) && !inputDeniedRetry {
 			// The jail cancelled the reviewer's request for an input it

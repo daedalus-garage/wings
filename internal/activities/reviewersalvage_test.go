@@ -2,7 +2,9 @@ package activities
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -329,4 +331,152 @@ func TestRunJailedReviewerActivityNoDeliverySalvage(t *testing.T) {
 			t.Errorf("decision endpoint dialed %d times, want 0 — the headroom rule skips the call", got)
 		}
 	})
+}
+
+// rideEvent builds one turn-level hands frame (text, usage, tool_call — the
+// shapes the salvage truncation walks) for a scripted daemon ride.
+func rideEvent(seq int, kind string, set func(*handsEvent)) serveEvent {
+	e := handsEvent{RoundID: "conv-2a8464029e36", Seq: seq, Kind: kind}
+	set(&e)
+	b, err := json.Marshal(e)
+	if err != nil {
+		panic(fmt.Sprintf("marshal ride event: %v", err))
+	}
+	return serveEvent(string(b))
+}
+
+func rideText(seq int, text string) serveEvent {
+	return rideEvent(seq, "text", func(e *handsEvent) { e.Payload.Text = text })
+}
+
+func rideUsage(seq int, in, out int64) serveEvent {
+	return rideEvent(seq, "usage", func(e *handsEvent) {
+		e.Payload.InputTokens = in
+		e.Payload.OutputTokens = out
+	})
+}
+
+// reviewerNoDeliveryRoundsEvents is reviewerNoDeliveryRounds for a ride
+// whose frames carry several turn-level events instead of one prose turn:
+// coherent text, a usage frame at the output ceiling, and the degenerate
+// clamp-tail prose a no-delivery watchdog strands in the stream.
+func reviewerNoDeliveryRoundsEvents(events ...serveEvent) []handsServeStep {
+	steps := []handsServeStep{serveStarted(0, "conv-2a8464029e36").step()}
+	for _, e := range events {
+		steps = append(steps, e.step())
+	}
+	steps = append(steps, serveFailed(len(events)+1, "no-delivery", "2 turns with no delivery tool call").step())
+	return steps
+}
+
+// salvageReviewerRoundEvents stages RunJailedReviewerActivity for a hands
+// ride killed on the no-delivery watchdog with the given turn-level frames.
+func salvageReviewerRoundEvents(t *testing.T, events ...serveEvent) {
+	t.Helper()
+	handsNoDeliveryRoundEnv(t)
+	newStubLog(t)
+	stubBin(t, "git", `if [ "$3" = "diff" ]; then printf 'M foo.go\n'; fi
+exit 0`)
+	stubHandsServeDaemon(t, handsServeScriptOf(round(reviewerNoDeliveryRoundsEvents(events...)...)))
+}
+
+const degenerateTail = "lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem "
+
+// TestRunJailedReviewerActivityNoDeliveryPreTail pins Item A end to end: a
+// no-delivery kill whose capture is coherent text followed by a usage frame
+// at the output ceiling and a degenerate clamp tail is truncated at the tail
+// onset before the verdict parse and the repair classify. The classify input
+// is exactly the pre-tail prose — the tail never reaches the endpoint — and
+// the round is judged from it.
+func TestRunJailedReviewerActivityNoDeliveryPreTail(t *testing.T) {
+	preTail := "the adder overflows on large inputs\nand the suite never covers the overflow path"
+
+	salvageReviewerRoundEvents(t,
+		rideText(1, preTail),
+		rideUsage(2, 15114, handsDefaultMaxOutTokens),
+		rideText(3, degenerateTail),
+	)
+	cs := newClassifyServer(t, "CHANGES_REQUESTED", 0.8)
+	armVerdictRepair(t, cs, "")
+
+	res, err := RunJailedReviewerActivity(context.Background(), salvageReviewerInput(salvageReviewerWorktree(t)))
+	if err != nil {
+		t.Fatalf("RunJailedReviewerActivity: %v", err)
+	}
+	if res.Approved || res.NeedsMaintainer || res.Rebuild {
+		t.Errorf("verdict = %+v, want changes-requested from the truncated capture", res)
+	}
+	if !res.NoVerdict {
+		t.Error("NoVerdict = false, want the flag kept — the salvage round counts against the verdictless strike budget")
+	}
+	if res.LikelyVerdict != "CHANGES_REQUESTED" || res.LikelyConfidence != 0.8 {
+		t.Errorf("annotation = %q %.2f, want the classify answer riding verbatim", res.LikelyVerdict, res.LikelyConfidence)
+	}
+	if res.Comments != preTail {
+		t.Errorf("Comments = %q, want the pre-tail prose only", res.Comments)
+	}
+	if got := cs.count(); got != 1 {
+		t.Errorf("decision endpoint dialed %d times, want 1", got)
+	}
+	if got := cs.last().state; got != preTail {
+		t.Errorf("classify input = %q, want the pre-tail prose with the clamped tail cut", got)
+	}
+	if res.SessionID != "" || (res.Usage != Usage{}) || res.Thinking != "" || res.DiffDigest != "" {
+		t.Errorf("synthetic fields = session %q usage %+v thinking %q digest %q, want all zero — no round ran to completion",
+			res.SessionID, res.Usage, res.Thinking, res.DiffDigest)
+	}
+}
+
+// TestRunJailedReviewerActivityNoDeliveryAllDegenerate pins the
+// all-degenerate capture: a clamp before any substantive text truncates to
+// nothing, so no salvage envelope is built, the fail-open park stands
+// unchanged, and no classify call is attempted.
+func TestRunJailedReviewerActivityNoDeliveryAllDegenerate(t *testing.T) {
+	salvageReviewerRoundEvents(t,
+		rideUsage(1, 15114, handsDefaultMaxOutTokens),
+		rideText(2, degenerateTail),
+	)
+	cs := newClassifyServer(t, "APPROVED", 0.99)
+	armVerdictRepair(t, cs, "")
+
+	_, err := RunJailedReviewerActivity(context.Background(), salvageReviewerInput(salvageReviewerWorktree(t)))
+	if !errors.Is(err, ErrAgentNoDelivery) {
+		t.Fatalf("error = %v, want ErrAgentNoDelivery preserved", err)
+	}
+	if strings.Contains(err.Error(), noDeliveryCaptureBegin) {
+		t.Errorf("error %q carries a salvage envelope, want the bare kill", err.Error())
+	}
+	if got := cs.count(); got != 0 {
+		t.Errorf("decision endpoint dialed %d times, want 0 — nothing to salvage", got)
+	}
+}
+
+// TestRunJailedReviewerActivityNoDeliveryMarkerAheadOfClamp pins that a
+// capture already ending in a bare marker keeps it ahead of the clamp:
+// parseReviewVerdict decides it with no endpoint call, and truncation never
+// widens the classified input.
+func TestRunJailedReviewerActivityNoDeliveryMarkerAheadOfClamp(t *testing.T) {
+	preTail := "the adder overflows on large inputs\n\nCHANGES_REQUESTED"
+
+	salvageReviewerRoundEvents(t,
+		rideText(1, preTail),
+		rideUsage(2, 15114, handsDefaultMaxOutTokens),
+		rideText(3, degenerateTail),
+	)
+	cs := newClassifyServer(t, "APPROVED", 0.99)
+	armVerdictRepair(t, cs, "")
+
+	res, err := RunJailedReviewerActivity(context.Background(), salvageReviewerInput(salvageReviewerWorktree(t)))
+	if err != nil {
+		t.Fatalf("RunJailedReviewerActivity: %v", err)
+	}
+	if res.NoVerdict {
+		t.Error("NoVerdict = true, want the bare marker parsed")
+	}
+	if res.Comments != "the adder overflows on large inputs" {
+		t.Errorf("Comments = %q, want everything above the marker line", res.Comments)
+	}
+	if got := cs.count(); got != 0 {
+		t.Errorf("decision endpoint dialed %d times, want 0 — a parsed capture needs no classify call", got)
+	}
 }
