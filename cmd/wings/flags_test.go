@@ -394,6 +394,89 @@ func TestParseFlagsDepSkip(t *testing.T) {
 	}
 }
 
+// TestParseFlagsWait pins the delayed-guidance switch's surface: --wait
+// parses — in either flag position — on guide, steer, and append mode, the
+// three surfaces that send an operator message, and stays off by default;
+// every other command shape, a fresh run included (a fresh run takes no
+// guidance at all), is rejected at parse time instead of silently dropping
+// the flag.
+func TestParseFlagsWait(t *testing.T) {
+	for _, c := range []struct {
+		args     []string
+		wantRest []string
+	}{
+		{[]string{"guide", "--wait", "wf-1", "hello"}, []string{"guide", "wf-1", "hello"}},
+		{[]string{"--wait", "guide", "wf-1", "hello"}, []string{"guide", "wf-1", "hello"}},
+		{[]string{"steer", "--wait", "wf-1", "hello"}, []string{"steer", "wf-1", "hello"}},
+		{[]string{"run", "-a", "wf-1", "--wait", "steer it"}, []string{"run", "steer it"}},
+		{[]string{"run", "--wait", "-a", "wf-1", "steer it"}, []string{"run", "steer it"}},
+		{[]string{"fly", "-a", "wf-1", "--wait", "carry on"}, []string{"fly", "carry on"}},
+		{[]string{"--wait", "fly", "-a", "wf-1", "carry on"}, []string{"fly", "carry on"}},
+	} {
+		f, rest, err := parseFlags(c.args)
+		if err != nil {
+			t.Errorf("parseFlags(%v): %v", c.args, err)
+			continue
+		}
+		if !f.wait {
+			t.Errorf("parseFlags(%v) wait = false, want true", c.args)
+		}
+		if !reflect.DeepEqual(rest, c.wantRest) {
+			t.Errorf("parseFlags(%v) rest = %v, want %v", c.args, rest, c.wantRest)
+		}
+	}
+
+	if f, _, err := parseFlags([]string{"guide", "wf-1", "hello"}); err != nil || f.wait {
+		t.Errorf("parseFlags(guide without --wait): wait = %v, err = %v, want false/nil — direct is the default", f.wait, err)
+	}
+
+	const rejection = "--wait only applies to guide, steer, and run -a/--append"
+	for _, args := range [][]string{
+		{"run", "--wait", "/repo", "42", "do it"},
+		{"--wait", "run", "/repo", "42", "do it"},
+		{"continue", "--wait", "wf-1", "resume it"},
+		{"mend", "--wait", "wf-1", "resume it"},
+		{"attach", "--wait", "wf-1"},
+		{"--wait", "list"},
+		{"log", "--status", "--wait", "wings-issue-42"},
+		{"wipe", "--yes", "--wait", "wings-issue-42"},
+		{"worker", "--wait", "status"},
+	} {
+		if _, _, err := parseFlags(args); err == nil || err.Error() != rejection {
+			t.Errorf("parseFlags(%v) err = %v, want %q", args, err, rejection)
+		}
+	}
+}
+
+// TestHelpDocumentsWait pins the two guidance modes' help surface: the
+// guide screen spells the default next-agent-round delivery and the --wait
+// fix-round hold, the steer pointer screen carries the flag too, and the
+// run screen documents the same switch for append mode — while the retired
+// fix-prompt-as-default wording appears nowhere, because a screen that
+// still taught the old default would misdocument every plain guide call.
+func TestHelpDocumentsWait(t *testing.T) {
+	guide := commandHelp["guide"]
+	for _, want := range []string{"--wait", "next agent round", "reviewer-triggered fix round"} {
+		if !strings.Contains(guide, want) {
+			t.Errorf("commandHelp[guide] is missing %q", want)
+		}
+	}
+	if !strings.Contains(commandHelp["steer"], "--wait") {
+		t.Error("commandHelp[steer] is missing --wait")
+	}
+	run := commandHelp["run"]
+	for _, want := range []string{"--wait", "next agent round", "reviewer-triggered fix round"} {
+		if !strings.Contains(run, want) {
+			t.Errorf("commandHelp[run] is missing %q", want)
+		}
+	}
+	for name, screen := range commandHelp {
+		if strings.Contains(screen, "next fix prompt") {
+			t.Errorf("commandHelp[%s] still describes guidance as the next fix prompt — the default is the next agent round now", name)
+		}
+	}
+}
+
 // TestHelpDocumentsDepSkip pins the knob's help surface: the run screen
 // spells both forms of the flag and its =false refusal, and the retired
 // --dep-force name appears nowhere in any help screen — the rename was a

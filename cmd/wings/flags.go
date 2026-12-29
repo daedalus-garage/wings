@@ -71,6 +71,12 @@ type flags struct {
 	// appendID, set via -a/--append on `run`, targets an already-running
 	// pipeline instead of starting a new one.
 	appendID string
+	// wait, set via --wait on `guide`/`steer` and on `run -a`, selects the
+	// delayed guidance form: the message is held for the next
+	// reviewer-triggered fix round specifically instead of landing in the
+	// next agent round's prompt (the default). Rejected on a fresh run and
+	// every other command.
+	wait bool
 	// agentCLI, set via -cli/--cli on `run`, overrides the config's agent
 	// for that run: the selection travels with the run's workflow input, so
 	// it applies on whichever worker serves the queue.
@@ -207,6 +213,7 @@ var flagTable = map[string]flagSpec{
 	"--type":           {name: "type", value: true, candidates: workerTypeCompletionCandidates, scope: []string{"worker"}},
 	"-d":               {name: "detach"},
 	"--detach":         {name: "detach"},
+	"--wait":           {name: "wait"},
 	"--skip-preflight": {name: "skip-preflight"},
 	"-dep-skip":        {name: "dep-skip", triState: true},
 	"--dep-skip":       {name: "dep-skip", triState: true},
@@ -351,6 +358,8 @@ parse:
 		switch spec.name {
 		case "detach":
 			f.detach = true
+		case "wait":
+			f.wait = true
 		case "skip-preflight":
 			f.skipPreflight = true
 		case "dep-skip":
@@ -460,6 +469,12 @@ parse:
 	// was validated or skipped before it existed.
 	if f.skipPreflight && len(rest) > 0 && (rest[0] != "run" && rest[0] != "fly" || f.appendID != "") {
 		return f, nil, errors.New("--skip-preflight only applies to a fresh run")
+	}
+	// And --wait: the delayed guidance form is guide/steer's and append
+	// mode's switch — a fresh run takes no guidance at all and every other
+	// command sends no messages, so the flag would be a silent no-op there.
+	if f.wait && len(rest) > 0 && (rest[0] != "guide" && rest[0] != "steer" && ((rest[0] != "run" && rest[0] != "fly") || f.appendID == "")) {
+		return f, nil, errors.New("--wait only applies to guide, steer, and run -a/--append")
 	}
 	// Likewise --dep-skip: the release knob rides the workflow input,
 	// decided once at the fresh run's start, so only a fresh `run` can

@@ -81,7 +81,23 @@ type pipelineRun struct {
 	discoverCtx     workflow.Context
 	testExecCtx     workflow.Context
 
+	// guideCh carries the delayed guidance form (`wings guide --wait`,
+	// `run -a --wait`): the message is held until the workflow builds a
+	// reviewer-triggered fix prompt, the only points drainGuidance is
+	// called. A run that approves or parks before another fix round never
+	// consumes it.
 	guideCh workflow.ReceiveChannel
+	// directCh carries the direct guidance form (`wings guide` and
+	// `run -a` by default): drained at the top of runAgent — the one
+	// dispatch every agent round routes through — so the message lands in
+	// the next round's prompt whatever kind of round it is, instead of
+	// waiting for a reviewer-triggered fix. A round already in progress
+	// finishes first (nothing interrupts a running agent); a run that
+	// finishes before another round starts never consumes the message.
+	// A separate signal name from "guide" keeps pre-change executions
+	// replay-safe: their recorded "guide" consumption points stay fixed,
+	// and a channel no old history carries never fires during replay.
+	directCh workflow.ReceiveChannel
 	// wakeupCh carries `wings worker wakeup`: a signal that interrupts
 	// the quota heartbeat's sleep so a recovered provider resumes the
 	// round immediately. The channel has two consumers — the quota
@@ -550,6 +566,7 @@ func startRun(ctx workflow.Context, input PipelineInput) (*pipelineRun, func(), 
 		lastVerdictRebuild:      map[reviewerKey]bool{},
 		consecutiveLiveBackoffs: 0,
 		guideCh:                 workflow.GetSignalChannel(ctx, "guide"),
+		directCh:                workflow.GetSignalChannel(ctx, "guide-direct"),
 		wakeupCh:                workflow.GetSignalChannel(ctx, "wakeup"),
 		branchName:              fmt.Sprintf("feat/%sissue-%s-%s", branchScope, input.IssueID, workflow.Now(ctx).Format("20060102-1504")),
 		// One reviewer conversation per skill review, per phase.
@@ -953,15 +970,42 @@ func (r *pipelineRun) touch() {
 	touchLastActivity(r.ctx)
 }
 
+// guidanceText formats drained operator guidance as the prompt prefix both
+// delivery modes share.
+func guidanceText(parts []string) string {
+	return "OPERATOR GUIDANCE (sent while this pipeline was running — treat as direct instructions from the operator, taking precedence over earlier plan assumptions):\n- " +
+		strings.Join(parts, "\n- ")
+}
+
 // drainGuidance returns the operator guidance sent since the last round
-// (`wings guide`), formatted as a prompt prefix; empty when none
+// (`wings guide --wait`), formatted as a prompt prefix; empty when none
 // arrived. Draining a signal channel is not a workflow command — adding it
 // mid-run is replay-safe.
 func (r *pipelineRun) drainGuidance() string {
+	return drainSignalChannel(r.guideCh)
+}
+
+// drainDirect returns the operator guidance sent for direct delivery
+// (`wings guide` and `run -a` without --wait), formatted as the same
+// prompt prefix; empty when none arrived. It is drained at the top of
+// runAgent — the one dispatch every agent round routes through — so the
+// message lands in the next round's prompt whatever kind of round it is,
+// instead of waiting for a reviewer-triggered fix round like guideCh. A
+// round already in progress finishes first: nothing interrupts a running
+// agent, and a run that finishes before another round starts never
+// consumes the message. Draining a signal channel is not a workflow
+// command — adding it mid-run is replay-safe.
+func (r *pipelineRun) drainDirect() string {
+	return drainSignalChannel(r.directCh)
+}
+
+// drainSignalChannel drains one guidance channel dry and formats its
+// messages as the operator-guidance prompt prefix.
+func drainSignalChannel(ch workflow.ReceiveChannel) string {
 	var parts []string
 	for {
 		var g string
-		if !r.guideCh.ReceiveAsync(&g) {
+		if !ch.ReceiveAsync(&g) {
 			break
 		}
 		if g != "" {
@@ -971,8 +1015,7 @@ func (r *pipelineRun) drainGuidance() string {
 	if len(parts) == 0 {
 		return ""
 	}
-	return "OPERATOR GUIDANCE (sent while this pipeline was running — treat as direct instructions from the operator, taking precedence over earlier plan assumptions):\n- " +
-		strings.Join(parts, "\n- ")
+	return guidanceText(parts)
 }
 
 // heartbeatStamp is the stamp the hourly exhaustion heartbeat applies:
@@ -1243,6 +1286,17 @@ const killedRetryBriefing = "\n\nNote: the previous attempt was killed mid-round
 // activity's post-turn gate re-executes the suite after the round's edits
 // before delivery.
 func (r *pipelineRun) runAgent(prompt string, stage string, role activities.SessionRole, session *string, selfTestCmd ...string) (activities.AgentRunResult, error) {
+	// Direct operator guidance (`wings guide`, `run -a`) lands here: this
+	// is the one dispatch every agent round routes through, so draining at
+	// entry folds the message into the next round's prompt whatever kind
+	// of round it is — implement, fix, test, rebuild, tiny step. Once per
+	// call, never per retry attempt: a slot-busy requeue or fresh retry
+	// re-runs the same prompt, not a new boundary. A round already in
+	// progress finishes first — the signal buffers until this call.
+	if g := r.drainDirect(); g != "" {
+		r.logger.Info("Operator guidance received, folding into the round's prompt", "Stage", stage)
+		prompt = g + "\n\n" + prompt
+	}
 	// One per-call fallback when a resumed round fails outright (e.g. the
 	// session no longer exists under the jail's state dir): retry the
 	// round fresh rather than failing the whole run over a lost

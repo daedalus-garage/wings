@@ -10,9 +10,9 @@ the help text are kept in agreement.
 | Command | Arguments | Flags | Purpose |
 |---|---|---|---|
 | `run` | `<repo-path> <issue-id> "<prompt>"` | `-w -d -p -cli -folder -dep -f -l -a` | Start an implementation pipeline for an issue |
-| `run -a <workflow-id>` | `<workflow-id> ["<prompt>"]` | `-f` | Append a prompt to an already-running pipeline (same as `guide`) |
+| `run -a <workflow-id>` | `<workflow-id> ["<prompt>"]` | `-f --wait` | Append a prompt to an already-running pipeline (same as `guide`: the next agent round by default, the next fix round with `--wait`) |
 | `continue` | `<workflow-id> "<prompt>"` | `-d` | Resume a closed, failed, or parked session |
-| `guide` | `<workflow-id> "<message>"` | — | Send operator instructions to a running pipeline |
+| `guide` | `<workflow-id> "<message>"` | `--wait` | Send operator instructions to a running pipeline — they land in the next agent round's prompt (with `--wait`, the next reviewer-triggered fix round) |
 | `attach` | `<workflow-id>` | — | Reconnect to an in-flight or completed pipeline |
 | `list` | `[max]` | — | Display past and current sessions on the task queue (newest first; `max` defaults to 10) |
 | `status` | — | `-v` | At-a-glance activity on this task queue: active runs (running + queued at the dependency gate, queued count broken out) and live workers, or a single `idle` line when neither — read-only (`worker status` is the roster with the stuck-work recapture). `-v` adds the overall picture: task queue and config path, the runs by id with their stamps, sleeping runs (starved/waiting), per-worker name/state rows, and live managed-key counts from the host relay |
@@ -56,7 +56,8 @@ Flag reference:
 | `-dep-skip[=true\|=false], --dep-skip` | fresh `run` (with `-dep`) | Tri-state release knob: bare or `=true` releases past a stopped dependency — the default the config's skip flags carry too — while `=false` refuses every stopped state (parked, failed, timed out, canceled, terminated), overriding the config's per-state skip keys while present; the refusing run stops canceled at its gate. A vanished dependency id still refuses, and the flag is rejected without `-dep/--depends` or on append mode |
 | `-f, --file <path>` | `run` (fresh and `-a`) | Read the task description from a file (glob-expandable); replaces the `"<prompt>"` argument |
 | `-l, --labyrinth <task-ref>` | fresh `run` | Feed a labyrinth-managed task as the run's task description: `labyrinth show <task-ref> --json` is resolved once at submit and the task's title, brief, and full description compose into the prompt exactly like `-f` content — later labyrinth edits or pruning never touch the running pipeline. Requires `labyrinth.enabled: true` in the config (`labyrinth.project` names the `-p` project, else the repo root's basename). The run's workflow stamps the task worker-side as it progresses — `started` at the opening round, `implemented` at the implementation review's approval, `failed` on a park; on a real landing the finalize seam re-attaches the run's preserved branch with its tip commit hash, merge evidence that survives the landing so `labyrinth grade` can verify it and stamp `merged` (never wings itself), and every status write fails open (a task-log note, never a failed run). Mutually exclusive with `-f` and the `"<prompt>"` argument; no folder is auto-granted (`--folder` works independently) |
-| `-a, --append <id>` | `run` | Append mode: fold the prompt into an already-running pipeline's next fix round |
+| `-a, --append <id>` | `run` | Append mode: the same operator surface as `guide` — the prompt lands in the next agent round's prompt; with `--wait` it is held for the next reviewer-triggered fix round |
+| `--wait` | `guide`, `run -a` | Delayed guidance: hold the message for the next reviewer-triggered fix round specifically instead of the default next-agent-round delivery — a run that approves or parks before another fix never consumes it. Rejected on a fresh run and every other command |
 | `--status` | `log` | Print a maintainer-facing status brief instead of the raw log |
 | `-cot` | `log` | Print the run's chain-of-thought logs from Temporal history |
 | `-cot-n <N>` | `log -cot` | Tail the CoT view to the last N completed rounds (whole sections only) |
@@ -280,10 +281,15 @@ namespace).
 ### Steering and resuming
 
 - **Steer a running pipeline**: `wings guide <workflow-id> "<message>"`
-  sends operator guidance that is folded into the agent's *next* fix
-  prompt, steering a stuck review loop without restarting the run.
-  `wings run -a <workflow-id> "<prompt>"` is the same thing with a
-  fuller prompt (`-f/--file` works there too).
+  delivers operator guidance at the next agent round's prompt — whichever
+  round the run dispatches next. A round already in progress finishes
+  first (nothing interrupts a running agent), and a run that finishes
+  before another round starts never consumes the message; reviewer rounds
+  are not steered. `wings guide --wait <workflow-id> "<message>"` selects
+  the delayed form: the message is held for the next reviewer-triggered
+  fix round specifically. `wings run -a <workflow-id> "<prompt>"` is the
+  same operator surface as `guide` with a fuller prompt (`-f/--file`
+  works there too, and `--wait` selects the delayed form).
 - **Resume a closed one**: `wings continue <workflow-id> "<prompt>"`
   restarts a canceled, failed, or parked session under a new prompt.
   The aborted attempt's preserved work (its `aborted/<issue>` branch)
