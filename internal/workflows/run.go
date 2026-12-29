@@ -387,8 +387,8 @@ type pipelineRun struct {
 	// through the pointer and returns the sentinel error for the caller to
 	// route. Set around the tiny plan phase's rounds — the opening
 	// planner round, its artifact re-ask and the plan-review re-plan lap
-	// (under the PLAN.md face the capture is narration the face discards
-	// — PLAN.md wins or the re-ask runs) — and the tiny parse seat, whose
+	// (under the TINY-PLAN.md face the capture is narration the face discards
+	// — TINY-PLAN.md wins or the re-ask runs) — and the tiny parse seat, whose
 	// captured prose the tool-parse salvage transcribes with one
 	// parsing-AI call (all see TinyWorkflow); every other stage leaves it
 	// nil and takes the park. A kill with no capture in its error parks
@@ -402,8 +402,8 @@ type pipelineRun struct {
 	// next agent round's capture-less no-delivery kill out of runAgent's
 	// park: the raw sentinel returns to the caller, which owns the
 	// terminal decision (TinyWorkflow's plan artifact face re-asks once
-	// for PLAN.md and parks only on the re-ask's own death). Set for the
-	// tiny plan phase's PLAN.md-gated rounds — the opening planner round,
+	// for TINY-PLAN.md and parks only on the re-ask's own death). Set for the
+	// tiny plan phase's TINY-PLAN.md-gated rounds — the opening planner round,
 	// its artifact re-ask, and the plan-review re-plan lap — and cleared
 	// with the seat; every other stage parks inside runAgent exactly as
 	// before.
@@ -2039,7 +2039,11 @@ func (r *pipelineRun) resolveTestCommand() (string, error) {
 	for {
 		var command string
 		err := workflow.ExecuteActivity(r.discoverCtx, activities.ResolveTestCommandActivity,
-			r.worktree.WorktreePath, r.input.Agent, r.input.TestCmd).Get(r.ctx, &command)
+			activities.ResolveTestCommandInput{
+				WorktreePath: r.worktree.WorktreePath,
+				Agent:        r.input.Agent,
+				TestCmd:      r.input.TestCmd,
+			}).Get(r.ctx, &command)
 		if err == nil {
 			// A discovery round is an agent round (same slot semaphore, same
 			// quota absorption), so its completion refreshes activity like

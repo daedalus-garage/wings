@@ -2466,12 +2466,16 @@ func TestReviewerRoundAgentAndAuthAtRoundBoundary(t *testing.T) {
 		}
 		// The serving wire is keyed (base env); the cli posture strips it
 		// whole, so the reviewer codex falls back to its own host config —
-		// the jail grants its public API host and stages no overrides.
+		// the jail grants its public API host plus the per-CLI ambient
+		// login host (the ChatGPT-account login dials chatgpt.com) and
+		// stages no overrides.
 		assertArgs(t, calls[0].Args, slices.Concat(
 			[]string{"--worktree",
 				"--no-save-config",
 				"--allow-host",
-				"api.openai.com"},
+				"api.openai.com",
+				"--allow-host",
+				"chatgpt.com"},
 			roundEnvRiders(calls[0].Env),
 			[]string{"--mask",
 				".claude/settings.json",
@@ -2596,7 +2600,7 @@ func TestJailEgressHosts(t *testing.T) {
 			{"claude does not grant the models.dev catalog host", "claude", []string{"ANTHROPIC_API_KEY=sk"}, []string{"api.anthropic.com"}, nil, nil},
 		}
 		for _, tc := range cases {
-			gotHosts, gotPrivate, gotPorts, err := jailEgressHosts(tc.env, tc.agent, "")
+			gotHosts, gotPrivate, gotPorts, err := jailEgressHosts(tc.env, tc.agent, "", false)
 			if err != nil {
 				t.Errorf("%s: jailEgressHosts error = %v, want none", tc.name, err)
 				continue
@@ -2634,7 +2638,7 @@ func TestJailEgressHosts(t *testing.T) {
 			{"codex link-local anthropic url skips silently", "codex", []string{"ANTHROPIC_BASE_URL=http://169.254.1.1:8000", "OPENAI_API_KEY=sk"}, ""},
 		}
 		for _, tc := range cases {
-			hosts, private, ports, err := jailEgressHosts(tc.env, tc.agent, "")
+			hosts, private, ports, err := jailEgressHosts(tc.env, tc.agent, "", false)
 			if tc.want == "" {
 				if err != nil {
 					t.Errorf("%s: jailEgressHosts error = %v, want a silent skip", tc.name, err)
@@ -2655,15 +2659,15 @@ func TestJailEgressHosts(t *testing.T) {
 	// scheme default — http forwards 80, https 443 — while an unknown
 	// scheme has no derivable port: strict fails loud, best-effort skips.
 	t.Run("portless loopback urls derive their scheme default port", func(t *testing.T) {
-		hosts, private, ports, err := jailEgressHosts([]string{"ANTHROPIC_BASE_URL=http://127.0.0.1/v1", "ANTHROPIC_API_KEY=sk"}, "claude", "")
+		hosts, private, ports, err := jailEgressHosts([]string{"ANTHROPIC_BASE_URL=http://127.0.0.1/v1", "ANTHROPIC_API_KEY=sk"}, "claude", "", false)
 		if err != nil || len(hosts) != 0 || len(private) != 0 || !slices.Equal(ports, []int{80}) {
 			t.Errorf("portless http loopback = (%v, %v, %v, %v), want (nil, nil, 80, nil)", hosts, private, ports, err)
 		}
-		_, _, ports, err = jailEgressHosts([]string{"ANTHROPIC_BASE_URL=https://127.0.0.1"}, "claude", "")
+		_, _, ports, err = jailEgressHosts([]string{"ANTHROPIC_BASE_URL=https://127.0.0.1"}, "claude", "", false)
 		if err != nil || !slices.Equal(ports, []int{443}) {
 			t.Errorf("portless https loopback = (%v, %v), want (443, nil)", ports, err)
 		}
-		if _, _, _, err = jailEgressHosts([]string{"ANTHROPIC_BASE_URL=ftp://127.0.0.1"}, "claude", ""); err == nil || !strings.Contains(err.Error(), "no derivable port") {
+		if _, _, _, err = jailEgressHosts([]string{"ANTHROPIC_BASE_URL=ftp://127.0.0.1"}, "claude", "", false); err == nil || !strings.Contains(err.Error(), "no derivable port") {
 			t.Errorf("unknown-scheme portless loopback error = %v, want the no-derivable-port failure", err)
 		}
 	})
@@ -2676,19 +2680,19 @@ func TestJailEgressHosts(t *testing.T) {
 	// loopback one, unlike the strict provider URLs.
 	t.Run("capture endpoint forwards its port and skips best-effort garbage", func(t *testing.T) {
 		env := []string{"ANTHROPIC_API_KEY=sk"}
-		hosts, _, ports, err := jailEgressHosts(env, "claude", "http://127.0.0.1:7778/v1/metrics")
+		hosts, _, ports, err := jailEgressHosts(env, "claude", "http://127.0.0.1:7778/v1/metrics", false)
 		if err != nil || !slices.Equal(hosts, []string{"api.anthropic.com"}) || !slices.Equal(ports, []int{7778}) {
 			t.Errorf("jailEgressHosts with capture endpoint = (%v, %v, %v), want (api.anthropic.com, 7778, nil)", hosts, ports, err)
 		}
-		_, _, ports, _ = jailEgressHosts(env, "claude", "")
+		_, _, ports, _ = jailEgressHosts(env, "claude", "", false)
 		if len(ports) != 0 {
 			t.Errorf("jailEgressHosts without a capture endpoint forwarded %v, want none", ports)
 		}
-		hosts, _, ports, err = jailEgressHosts(env, "claude", "not-a-url")
+		hosts, _, ports, err = jailEgressHosts(env, "claude", "not-a-url", false)
 		if err != nil || !slices.Equal(hosts, []string{"api.anthropic.com"}) || len(ports) != 0 {
 			t.Errorf("jailEgressHosts with a hostless capture endpoint = (%v, %v, %v), want the channel default only and the endpoint skipped silently", hosts, ports, err)
 		}
-		_, _, ports, err = jailEgressHosts(env, "claude", "http://127.0.0.2:9000/x")
+		_, _, ports, err = jailEgressHosts(env, "claude", "http://127.0.0.2:9000/x", false)
 		if err != nil || len(ports) != 0 {
 			t.Errorf("jailEgressHosts with an unbridgeable capture endpoint = (%v, %v), want it skipped silently", ports, err)
 		}
@@ -2724,7 +2728,7 @@ func TestJailEgressHosts(t *testing.T) {
 			{"hostless best-effort urls skip where a provider url fails", []string{"GOPROXY=not-a-url", "HTTPS_PROXY=also-junk", "ANTHROPIC_API_KEY=sk"}, []string{"api.anthropic.com"}, nil, nil},
 		}
 		for _, tc := range cases {
-			gotHosts, gotPrivate, gotPorts, err := jailEgressHosts(tc.env, "claude", "")
+			gotHosts, gotPrivate, gotPorts, err := jailEgressHosts(tc.env, "claude", "", false)
 			if err != nil {
 				t.Errorf("%s: jailEgressHosts error = %v, want none", tc.name, err)
 				continue
@@ -2732,6 +2736,42 @@ func TestJailEgressHosts(t *testing.T) {
 			if !slices.Equal(gotHosts, tc.wantHosts) || !slices.Equal(gotPrivate, tc.wantPrivate) || !slices.Equal(gotPorts, tc.wantPorts) {
 				t.Errorf("%s: jailEgressHosts = (%v, %v, %v), want (%v, %v, %v)", tc.name, gotHosts, gotPrivate, gotPorts, tc.wantHosts, tc.wantPrivate, tc.wantPorts)
 			}
+		}
+	})
+
+	// provider.reviewer.auth=cli seats a reviewer round on the CLI's own
+	// host config: the wire strip stages no provider URL for the
+	// derivation, so the per-CLI ambient hosts record the login shapes
+	// observed live in failing rounds — codex logged in with a ChatGPT
+	// account dials chatgpt.com, and pi configured with an anthropic
+	// provider dials api.anthropic.com from its openai-channel round. The
+	// set is the recorded dial evidence, not a verified binary inventory
+	// (the set's own record names the unverified remainder); claude's
+	// channel-matched posture needs no extra host, and every non-cli
+	// agent/posture combination grants none.
+	t.Run("cli reviewer rounds grant the per-CLI ambient hosts", func(t *testing.T) {
+		hosts, _, _, err := jailEgressHosts(nil, "codex", "", true)
+		if err != nil || !slices.Equal(hosts, []string{"api.openai.com", "chatgpt.com"}) {
+			t.Errorf("codex cli reviewer = (%v, %v), want the openai channel default and chatgpt.com", hosts, err)
+		}
+		hosts, _, _, err = jailEgressHosts(nil, "pi", "", true)
+		if err != nil || !slices.Equal(hosts, []string{"api.openai.com", "api.anthropic.com"}) {
+			t.Errorf("pi cli reviewer = (%v, %v), want the openai channel default and api.anthropic.com", hosts, err)
+		}
+		hosts, _, _, err = jailEgressHosts(nil, "claude", "", true)
+		if err != nil || !slices.Equal(hosts, []string{"api.anthropic.com"}) {
+			t.Errorf("claude cli reviewer = (%v, %v), want the channel default alone — the channel-matched posture needs no per-CLI host", hosts, err)
+		}
+	})
+
+	t.Run("the keyed posture grants no per-CLI ambient host", func(t *testing.T) {
+		hosts, _, _, err := jailEgressHosts([]string{"OPENAI_API_KEY=sk"}, "codex", "", false)
+		if err != nil || !slices.Equal(hosts, []string{"api.openai.com"}) {
+			t.Errorf("codex keyed round = (%v, %v), want the channel default alone", hosts, err)
+		}
+		hosts, _, _, err = jailEgressHosts(nil, "pi", "", false)
+		if err != nil || !slices.Equal(hosts, []string{"api.openai.com"}) {
+			t.Errorf("pi round without an anthropic credential = (%v, %v), want the channel default alone — api.anthropic.com is the cli posture's grant", hosts, err)
 		}
 	})
 }
@@ -4203,7 +4243,7 @@ func TestPlainHTTPEgressWarns(t *testing.T) {
 	// staging call site does (jailEgressHosts then plainHTTPEgressWarns).
 	t.Run("a plain-http url on a granted host warns once", func(t *testing.T) {
 		env := []string{"OPENAI_BASE_URL=http://maestro.example:8090/v1", "OPENAI_API_KEY=sk", "OPENAI_MODEL=qwen4"}
-		hosts, private, ports, err := jailEgressHosts(env, "codex", "")
+		hosts, private, ports, err := jailEgressHosts(env, "codex", "", false)
 		if err != nil {
 			t.Fatalf("jailEgressHosts: %v", err)
 		}
@@ -4223,7 +4263,7 @@ func TestPlainHTTPEgressWarns(t *testing.T) {
 
 	t.Run("a loopback target never warns", func(t *testing.T) {
 		env := []string{"OPENAI_BASE_URL=http://127.0.0.1:7778/v1", "OPENAI_API_KEY=sk"}
-		hosts, private, ports, err := jailEgressHosts(env, "codex", "")
+		hosts, private, ports, err := jailEgressHosts(env, "codex", "", false)
 		if err != nil {
 			t.Fatalf("jailEgressHosts: %v", err)
 		}
@@ -4237,7 +4277,7 @@ func TestPlainHTTPEgressWarns(t *testing.T) {
 
 	t.Run("an anthropic url warns naming its var", func(t *testing.T) {
 		env := []string{"ANTHROPIC_BASE_URL=http://relay.example/v1", "ANTHROPIC_API_KEY=sk"}
-		hosts, private, _, err := jailEgressHosts(env, "claude", "")
+		hosts, private, _, err := jailEgressHosts(env, "claude", "", false)
 		if err != nil {
 			t.Fatalf("jailEgressHosts: %v", err)
 		}

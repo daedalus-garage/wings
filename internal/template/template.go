@@ -1023,7 +1023,7 @@ type tinyPlanData struct {
 
 // TinyPlan builds the tiny flow's planner opener: the task, deconstructed
 // into a strictly ordered queue of atomic sub-tasks, delivered as the
-// PLAN.md file at the worktree root (the workflow reads the artifact; the
+// TINY-PLAN.md file at the worktree root (the workflow reads the artifact; the
 // round's prose reply is narration). No JSON contract; transcription into
 // the machine queue is the parse round's job (TinyParse). bugDir is the
 // configured out-of-scope-bug filing folder; empty drops the bug policy.

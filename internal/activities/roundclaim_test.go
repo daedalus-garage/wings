@@ -118,6 +118,46 @@ func TestClaimRoundWithoutIdentityStillClaims(t *testing.T) {
 	}
 }
 
+// TestClaimRoundConcurrentWritersAllLand pins the atomic read-modify-write:
+// concurrent claimRound calls on one worktree's record — the
+// two-runs-staging-rounds-in-one-worktree shape — must all land. The cycle
+// is serialized by sessionLock, so no writer's rename may discard another
+// writer's claim; a lost claim here leaves a live round unattributed and
+// the freshness faces degraded to the in-flight status line.
+func TestClaimRoundConcurrentWritersAllLand(t *testing.T) {
+	fakeHome(t)
+	wt := t.TempDir()
+	const writers = 8
+	results := make(chan string, writers)
+	for i := 0; i < writers; i++ {
+		go func(agent string) {
+			// No t.* here: t.Fatalf from a worker goroutine would Goexit
+			// only the worker and hang the collection below on a
+			// regression — every check runs after the claims are read.
+			claimRound(context.Background(), wt, agent, RoleDev, "")
+			results <- agent
+		}(fmt.Sprintf("agent-%d", i))
+	}
+	claimed := map[string]bool{}
+	for range writers {
+		claimed[<-results] = true
+	}
+	st, _ := readSessionState(wt)
+	if len(st.Runs[""].Rounds) != writers {
+		t.Fatalf("record holds %d claims, want all %d concurrent writers' claims — a rename over an unsynchronized read dropped some", len(st.Runs[""].Rounds), writers)
+	}
+	for _, c := range st.Runs[""].Rounds {
+		if !claimed[c.Agent] {
+			t.Errorf("claim for agent %q, want one of the concurrent writers", c.Agent)
+			continue
+		}
+		delete(claimed, c.Agent)
+	}
+	if len(claimed) != 0 {
+		t.Errorf("writers lost their claims entirely: %v", claimed)
+	}
+}
+
 // TestClaimRoundPersistsAndRefreshes pins the claim's lifecycle inside a
 // real round: the first claim persists the full ownership tuple, a
 // re-claim seeds the resumed session id and refreshes the window, and a

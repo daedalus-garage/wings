@@ -443,6 +443,26 @@ func goTotalCoverage(ctx context.Context, profile string) string {
 	return ""
 }
 
+// ResolveTestCommandInput is the discovery activity's payload. Struct
+// input per the repo's activity-payload convention: the next shape change
+// is a new field decoding as a zero value from older payloads, instead of
+// an arity error failing every scheduled-but-unstarted round at an
+// undrained upgrade. Inputs recorded before this conversion carried three
+// positional string payloads — that arity no longer matches the one-arg
+// registration and fails decode loud (the single fail-loud transition this
+// conversion bounds; a worker upgrade across it keeps the pre-conversion
+// drain caveat for tasks still scheduled on the old shape).
+type ResolveTestCommandInput struct {
+	// WorktreePath is the worktree whose suite is resolved.
+	WorktreePath string
+	// Agent is the run's -cli/--cli override, honored by the AI-discovery
+	// round alone; empty falls back to the worker's WINGS_AGENT.
+	Agent string
+	// TestCmd is the run config's test_cmd override; empty leaves the
+	// discovery surfaces to it.
+	TestCmd string
+}
+
 // ResolveTestCommandActivity resolves the worktree's test-suite entrypoint
 // — the run's config test_cmd first, winning outright over every discovery
 // surface, then a `.wings.yaml` declaration, then static detection, then an
@@ -450,10 +470,9 @@ func goTotalCoverage(ctx context.Context, profile string) string {
 // and returns the command string for RunTestSuiteActivity. It stays on the
 // main task queue because the AI-discovery fallback is a jailed agent round
 // needing the worker's provider environment, unlike the suite execution
-// itself. agent is the run's -cli/--cli override, honored by the discovery
-// round alone; empty falls back to the worker's WINGS_AGENT.
-func ResolveTestCommandActivity(ctx context.Context, worktreePath, agent, testCmd string) (string, error) {
-	argv, err := nativeTestCommand(ctx, worktreePath, agent, testCmd)
+// itself.
+func ResolveTestCommandActivity(ctx context.Context, in ResolveTestCommandInput) (string, error) {
+	argv, err := nativeTestCommand(ctx, in.WorktreePath, in.Agent, in.TestCmd)
 	if err != nil {
 		// The AI discovery round is a jailed agent round; its taxonomy kind
 		// rides as typed detail data like every jailed round's (see

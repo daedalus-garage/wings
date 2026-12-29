@@ -51,7 +51,7 @@ const maxTinyPlanReviewLaps = 4
 //     conversation opens later, at the first tiny-step: the approved
 //     plan reaches it only as prompt text riding that first round — the
 //     planner stages its own model and its own session, and the coding
-//     model does no planner work. The plan round's delivery is PLAN.md
+//     model does no planner work. The plan round's delivery is TINY-PLAN.md
 //     at the worktree root (the amended tiny_plan output contract; the
 //     write tool is the jailed toolset's only file face): the workflow
 //     reads the artifact when the round ends and its contents ride
@@ -117,13 +117,13 @@ func TinyWorkflow(ctx workflow.Context, input PipelineInput) (string, error) {
 	// conversation (RolePlanner, staged on the tiny.planner chain — see
 	// plannerEnv), never the coding model's: the plan reaches the coding
 	// rounds as prompt text on the first tiny-step, not as shared session
-	// state. The delivery is PLAN.md at the worktree root (the amended
+	// state. The delivery is TINY-PLAN.md at the worktree root (the amended
 	// tiny_plan output contract; the write tool is the jailed toolset's
 	// only file face): when the round ends, the workflow reads the
 	// artifact and its contents ride review and parsing unchanged. The
 	// salvage seat is armed around this one round: a deliver-contract
 	// kill with stranded prose hands the capture to the artifact face —
-	// PLAN.md is the plan whenever it exists, on a delivered round and a
+	// TINY-PLAN.md is the plan whenever it exists, on a delivered round and a
 	// killed one alike — and a zero-capture kill reaches the same face
 	// defer-armed. A missing file never lets the terminal prose stand in:
 	// the face runs one resume continuation for the file, and a second
@@ -173,7 +173,7 @@ func TinyWorkflow(ctx workflow.Context, input PipelineInput) (string, error) {
 		// run-visible record — the memo below stamps it where a
 		// maintainer asks why the deliver contract killed. Under the
 		// artifact face the captured prose is narration the face discards
-		// (PLAN.md wins or the re-ask runs); only the ungated face reads
+		// (TINY-PLAN.md wins or the re-ask runs); only the ungated face reads
 		// it.
 		planText = salvaged
 		if salvaged != "" {
@@ -183,7 +183,7 @@ func TinyWorkflow(ctx workflow.Context, input PipelineInput) (string, error) {
 	} else {
 		planText = planReply.Text
 	}
-	// The artifact face (tinyPlanArtifactChangeID): PLAN.md at the
+	// The artifact face (tinyPlanArtifactChangeID): TINY-PLAN.md at the
 	// worktree root is the plan's only delivery. Present, its contents
 	// replace whatever the round's terminal face carried — the round
 	// reply and the salvage capture alike — and ride review and parsing
@@ -231,7 +231,7 @@ func TinyWorkflow(ctx workflow.Context, input PipelineInput) (string, error) {
 		if lapsGate {
 			lapsBudget = maxTinyPlanReviewLaps
 		}
-		// The re-plan laps resolve through the same PLAN.md artifact face
+		// The re-plan laps resolve through the same TINY-PLAN.md artifact face
 		// as the opening round when their own marker is carried — read
 		// once here (GetVersion is memoized per execution) so the loop
 		// body replays its recorded shape unchanged on pre-marker runs.
@@ -267,7 +267,7 @@ func TinyWorkflow(ctx workflow.Context, input PipelineInput) (string, error) {
 			// so the planner revises its own draft.
 			replanPrompt := planPrompt + "\n\nThe plan reviewer returned the verdict CHANGES_REQUESTED, requesting changes:\n\n" + verdict.Comments
 			// Under the lap artifact face the re-plan round is armed like
-			// the opening one: its delivery contract is PLAN.md too, so a
+			// the opening one: its delivery contract is TINY-PLAN.md too, so a
 			// no-delivery kill returns here un-parked (defer-armed, its
 			// prose capture ignored) and the face below reads a file the
 			// dying round wrote first. Armed only under the face: the
@@ -291,7 +291,7 @@ func TinyWorkflow(ctx workflow.Context, input PipelineInput) (string, error) {
 			}
 			if lapArtifactFace {
 				// The revised plan resolves through the same artifact face
-				// as the opening round — PLAN.md wins whenever it exists,
+				// as the opening round — TINY-PLAN.md wins whenever it exists,
 				// one resume continuation asks for a missing file, and a
 				// second absence parks. The lap's terminal prose is
 				// narration exactly like the opening round's, so review
@@ -738,7 +738,7 @@ func tinyQueueValidationEnabled(ctx workflow.Context) bool {
 	return workflow.GetVersion(ctx, tinyQueueValidationChangeID, workflow.DefaultVersion, 1) == 1
 }
 
-// tinyPlanArtifactChangeID gates the tiny planner's PLAN.md artifact
+// tinyPlanArtifactChangeID gates the tiny planner's TINY-PLAN.md artifact
 // contract behind its own version marker, for the same replay reason as
 // tinyPlanReviewChangeID: the contract changes which commands the plan
 // phase issues (a resume continuation keyed on the artifact read) and adds
@@ -754,7 +754,7 @@ func tinyPlanArtifactEnabled(ctx workflow.Context) bool {
 }
 
 // tinyPlanArtifactLapsChangeID gates the plan-review re-plan laps'
-// PLAN.md resolution behind its own version marker, for the same replay
+// TINY-PLAN.md resolution behind its own version marker, for the same replay
 // reason as tinyPlanArtifactChangeID: a marker-carrying lap resolves its
 // re-plan round through the artifact face — a SideEffect read after every
 // lap where pre-lap-marker history recorded the terminal-prose hand-off
@@ -791,16 +791,16 @@ func (r *pipelineRun) planReview(plan string) (activities.ReviewResult, error) {
 
 // tinyPlanReaskText is the plan round's one artifact re-ask, composed
 // workflow-side like the re-plan lap's prompt above: the planner delivered
-// no PLAN.md, and the correction rides the same planner conversation — the
+// no TINY-PLAN.md, and the correction rides the same planner conversation — the
 // model sees its previous work and fixes it. The plan prompt rides above
 // it (the parse re-ask's own shape), so a continuation whose recorded
 // conversation was lost still opens on the full contract. Not an
 // overridable prompt file: the overridable vocabulary is pinned to the
 // embedded prompts/*.md stems, and the plan contract itself already rides
 // the plan prompt above this text.
-const tinyPlanReaskText = "Your previous reply wrote no PLAN.md at the worktree root, and the plan's only delivery is that file: write the plan to PLAN.md at the worktree root now with the write tool — one complete file, structured per the output contract above. The prose afterward is narration; the workflow reads the file from disk."
+const tinyPlanReaskText = "Your previous reply wrote no TINY-PLAN.md at the worktree root, and the plan's only delivery is that file: write the plan to TINY-PLAN.md at the worktree root now with the write tool — one complete file, structured per the output contract above. The prose afterward is narration; the workflow reads the file from disk."
 
-// planArtifactRead is one recorded PLAN.md read: the file's text when it
+// planArtifactRead is one recorded TINY-PLAN.md read: the file's text when it
 // exists and carries non-blank content, and the read error's text when the
 // read failed for a reason absence cannot explain (a permissions or I/O
 // fault — the run fails on it rather than reading it as "no plan was
@@ -810,7 +810,7 @@ type planArtifactRead struct {
 	Err  string `json:"err,omitempty"`
 }
 
-// readPlanArtifact reads PLAN.md at the worktree root — the tiny planner's
+// readPlanArtifact reads TINY-PLAN.md at the worktree root — the tiny planner's
 // delivery artifact (the amended tiny_plan output contract). Absence is a
 // decision face, not an error: a missing or blank file reads as "" and the
 // caller decides what that means (one re-ask, then the park). The read
@@ -822,7 +822,7 @@ type planArtifactRead struct {
 func (r *pipelineRun) readPlanArtifact() (string, error) {
 	var out planArtifactRead
 	if err := workflow.SideEffect(r.ctx, func(ctx workflow.Context) interface{} {
-		data, err := os.ReadFile(filepath.Join(r.worktree.WorktreePath, "PLAN.md"))
+		data, err := os.ReadFile(filepath.Join(r.worktree.WorktreePath, "TINY-PLAN.md"))
 		switch {
 		case err == nil:
 			return planArtifactRead{Text: string(data)}
@@ -843,7 +843,7 @@ func (r *pipelineRun) readPlanArtifact() (string, error) {
 	return out.Text, nil
 }
 
-// planArtifact resolves the plan text from the planner's PLAN.md artifact
+// planArtifact resolves the plan text from the planner's TINY-PLAN.md artifact
 // (the amended tiny_plan output contract — the round's terminal prose is
 // narration, not the plan). Present, the file's contents replace whatever
 // the round's terminal face carried — the delivered reply and the salvage
@@ -867,9 +867,9 @@ func (r *pipelineRun) planArtifact(planPrompt string) (string, error) {
 	if plan != "" {
 		return plan, nil
 	}
-	r.logger.Warn("Planner round wrote no PLAN.md; re-asking once for the artifact")
+	r.logger.Warn("Planner round wrote no TINY-PLAN.md; re-asking once for the artifact")
 	// Defer-armed like the opening round: the re-ask runs unflagged and
-	// its canonical shape under the PLAN.md contract is "write the file,
+	// its canonical shape under the TINY-PLAN.md contract is "write the file,
 	// then narrate" — exactly the face the two-strike no-delivery kill
 	// parks. The kill must return here un-parked so the second read
 	// below can see a file the round wrote before dying; the salvage arm
@@ -894,11 +894,11 @@ func (r *pipelineRun) planArtifact(planPrompt string) (string, error) {
 	}
 	if reaskErr != nil {
 		if isAgentNoDelivery(reaskErr) {
-			return "", r.park(fmt.Sprintf("%s — and PLAN.md is still absent: the output contract names PLAN.md at the worktree root as the plan's only delivery, and the parse seat has no artifact to transcribe", noDeliveryParkReason("tiny-plan-artifact-reask", reaskErr)))
+			return "", r.park(fmt.Sprintf("%s — and TINY-PLAN.md is still absent: the output contract names TINY-PLAN.md at the worktree root as the plan's only delivery, and the parse seat has no artifact to transcribe", noDeliveryParkReason("tiny-plan-artifact-reask", reaskErr)))
 		}
 		return "", fmt.Errorf("plan artifact re-ask round: %w", reaskErr)
 	}
-	return "", r.park("the planner wrote no PLAN.md and the re-ask did not either — the output contract names PLAN.md at the worktree root as the plan's only delivery, and the parse seat has no artifact to transcribe")
+	return "", r.park("the planner wrote no TINY-PLAN.md and the re-ask did not either — the output contract names TINY-PLAN.md at the worktree root as the plan's only delivery, and the parse seat has no artifact to transcribe")
 }
 
 // tinyPlanPlaceholderPath is tiny_parse.md's own example path. A

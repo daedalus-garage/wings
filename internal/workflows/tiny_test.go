@@ -37,18 +37,18 @@ func stubTinyRun(t *testing.T) (*testsuite.TestWorkflowEnvironment, *agentRecord
 	t.Helper()
 	env := newTestEnv(t)
 	// The stub worktree is a real per-test directory: the plan-artifact
-	// face reads PLAN.md under it via a workflow.SideEffect, so the path
+	// face reads TINY-PLAN.md under it via a workflow.SideEffect, so the path
 	// must exist on disk and stay test-scoped (never a host path like
 	// /wt/issue-42). Tests stage the artifact by writing agents.worktree.
 	wt := t.TempDir()
 	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
 		Return(activities.WorktreeOutput{WorktreePath: wt}, nil)
-	// The plan-artifact face reads PLAN.md under the worktree, so the stub
+	// The plan-artifact face reads TINY-PLAN.md under the worktree, so the stub
 	// stages the shared prose plan as the artifact — the plan phase's
 	// delivery contract. Tests pinning the missing-artifact face remove it;
 	// tests asserting other plan text overwrite it before the run.
-	if err := os.WriteFile(filepath.Join(wt, "PLAN.md"), []byte(twoSubtaskProsePlan), 0o600); err != nil {
-		t.Fatalf("write PLAN.md: %v", err)
+	if err := os.WriteFile(filepath.Join(wt, "TINY-PLAN.md"), []byte(twoSubtaskProsePlan), 0o600); err != nil {
+		t.Fatalf("write TINY-PLAN.md: %v", err)
 	}
 	agents := &agentRecorder{env: env, worktree: wt}
 	agents.record()
@@ -789,7 +789,7 @@ func TestTinyWorkflowNoSuiteParks(t *testing.T) {
 	env.OnActivity(activities.RunJailedAgentActivity, mock.Anything, mock.Anything).
 		Run(func(args mock.Arguments) { agentCalls++ }).
 		Return(activities.AgentRunResult{}, nil).Maybe()
-	env.OnActivity(activities.ResolveTestCommandActivity, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+	env.OnActivity(activities.ResolveTestCommandActivity, mock.Anything, mock.Anything).
 		Return("", activities.ErrNoSuite)
 	var cleanupCount int
 	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).
@@ -1280,7 +1280,7 @@ func TestTinyWorkflowPlanReview(t *testing.T) {
 		env, agents, reviews, _, _ := stubTinyRun(t)
 		agents.script = []agentStep{
 			{result: activities.AgentRunResult{Text: twoSubtaskProsePlan, SessionID: "dev-1"}},
-			// The re-plan round's revision is delivered as PLAN.md — the
+			// The re-plan round's revision is delivered as TINY-PLAN.md — the
 			// artifact face reads the file, never the lap's terminal reply.
 			{result: activities.AgentRunResult{Text: revisedPlan, SessionID: "dev-1"}, artifact: revisedPlan},
 			{result: activities.AgentRunResult{Text: oneSubtaskQueue, SessionID: "dev-2"}},
@@ -1728,7 +1728,7 @@ const tinySalvageQueue = `[{"id":1,"type":"implement","target_files":["adder.go"
 // deliver-contract kill never fails the run outright. Under the artifact
 // face the captured prose is narration — stamped on the run memo (the
 // run-visible record a maintainer reads for "why did the deliver contract
-// kill?") and then discarded: review and parsing read PLAN.md, and the
+// kill?") and then discarded: review and parsing read TINY-PLAN.md, and the
 // staged artifact carries the plan text the parse pin reads. The kill is
 // never re-run, and the implementation rounds open the dev conversation
 // cold — the killed round never returned a session to chain. A kill
@@ -1762,7 +1762,7 @@ func TestTinyWorkflowNoDeliverySalvage(t *testing.T) {
 			t.Errorf("parse SessionID = %q, want empty (the parse round always opens fresh)", got)
 		}
 		if p := parse.Prompt; !strings.Contains(p, tinySalvagePlanText) || strings.Contains(p, "PLANNER") {
-			t.Errorf("parse prompt should carry the plan text (the staged PLAN.md — the kill's capture is narration) under the parse template, never a planner re-run, got:\n%s", p)
+			t.Errorf("parse prompt should carry the plan text (the staged TINY-PLAN.md — the kill's capture is narration) under the parse template, never a planner re-run, got:\n%s", p)
 		}
 		if got := agents.inputs[2].SessionID; got != "" {
 			t.Errorf("step SessionID = %q, want empty — the killed round never returned a session, so the dev conversation opens cold", got)
@@ -1777,11 +1777,11 @@ func TestTinyWorkflowNoDeliverySalvage(t *testing.T) {
 
 	t.Run("a kill without a capture parks", func(t *testing.T) {
 		env, agents, reviews, _, _ := stubTinyRun(t)
-		// The stub stages PLAN.md; this subtest pins the missing-artifact
+		// The stub stages TINY-PLAN.md; this subtest pins the missing-artifact
 		// park — the plan kill returns to the face un-parked, the re-ask
 		// dies, and the still-missing artifact parks.
-		if err := os.Remove(filepath.Join(agents.worktree, "PLAN.md")); err != nil {
-			t.Fatalf("remove PLAN.md: %v", err)
+		if err := os.Remove(filepath.Join(agents.worktree, "TINY-PLAN.md")); err != nil {
+			t.Fatalf("remove TINY-PLAN.md: %v", err)
 		}
 		env.OnUpsertMemo(map[string]interface{}{"PlanProseSalvaged": true}).Never()
 		agents.script = []agentStep{
@@ -1815,14 +1815,14 @@ func TestTinyWorkflowNoDeliverySalvage(t *testing.T) {
 	})
 }
 
-// TestTinyWorkflowPlanArtifactTerminal pins the PLAN.md terminal contract:
+// TestTinyWorkflowPlanArtifactTerminal pins the TINY-PLAN.md terminal contract:
 // a no-delivery planner ending is usable when the artifact exists, and the
 // artifact contents—not the round's terminal reply—feed review and parsing.
 func TestTinyWorkflowPlanArtifactTerminal(t *testing.T) {
 	env, agents, reviews, suites, _ := stubTinyRun(t)
 	plan := "# Plan\n\nUse the artifact text.\n"
-	if err := os.WriteFile(filepath.Join(agents.worktree, "PLAN.md"), []byte(plan), 0o600); err != nil {
-		t.Fatalf("write PLAN.md: %v", err)
+	if err := os.WriteFile(filepath.Join(agents.worktree, "TINY-PLAN.md"), []byte(plan), 0o600); err != nil {
+		t.Fatalf("write TINY-PLAN.md: %v", err)
 	}
 	agents.script = []agentStep{
 		{err: errNoDeliveryBareStub},
@@ -1848,21 +1848,21 @@ func TestTinyWorkflowPlanArtifactTerminal(t *testing.T) {
 		t.Fatalf("branch = %q, want finalized branch", branch)
 	}
 	if len(agents.inputs) < 2 || !strings.Contains(agents.inputs[1].Prompt, plan) {
-		t.Errorf("parse prompt does not carry PLAN.md contents %q: %+v", plan, agents.inputs)
+		t.Errorf("parse prompt does not carry TINY-PLAN.md contents %q: %+v", plan, agents.inputs)
 	}
 	if len(reviews.inputs) == 0 || !strings.Contains(reviews.inputs[0].Focus, plan) {
-		t.Errorf("review focus does not carry PLAN.md contents %q: %+v", plan, reviews.inputs)
+		t.Errorf("review focus does not carry TINY-PLAN.md contents %q: %+v", plan, reviews.inputs)
 	}
 }
 
 // TestTinyWorkflowPlanArtifactResume pins the missing-artifact recovery:
-// exactly one planner continuation asks for PLAN.md, then a second missing
+// exactly one planner continuation asks for TINY-PLAN.md, then a second missing
 // artifact parks instead of repeatedly spending planner rounds.
 func TestTinyWorkflowPlanArtifactResume(t *testing.T) {
 	env, agents, reviews, _, _ := stubTinyRun(t)
-	// The stub stages PLAN.md; this test pins the missing-artifact face.
-	if err := os.Remove(filepath.Join(agents.worktree, "PLAN.md")); err != nil {
-		t.Fatalf("remove PLAN.md: %v", err)
+	// The stub stages TINY-PLAN.md; this test pins the missing-artifact face.
+	if err := os.Remove(filepath.Join(agents.worktree, "TINY-PLAN.md")); err != nil {
+		t.Fatalf("remove TINY-PLAN.md: %v", err)
 	}
 	agents.script = []agentStep{{err: errNoDeliveryBareStub}, {err: errNoDeliveryBareStub}}
 
@@ -1873,11 +1873,11 @@ func TestTinyWorkflowPlanArtifactResume(t *testing.T) {
 	if len(agents.inputs) != 2 {
 		t.Fatalf("planner ran %d times, want exactly one resume continuation", len(agents.inputs))
 	}
-	if !strings.Contains(agents.inputs[1].Prompt, "PLAN.md") {
-		t.Errorf("resume prompt = %q, want a PLAN.md request", agents.inputs[1].Prompt)
+	if !strings.Contains(agents.inputs[1].Prompt, "TINY-PLAN.md") {
+		t.Errorf("resume prompt = %q, want a TINY-PLAN.md request", agents.inputs[1].Prompt)
 	}
 	if len(reviews.inputs) != 0 {
-		t.Errorf("reviewer ran %d times, want none before PLAN.md exists", len(reviews.inputs))
+		t.Errorf("reviewer ran %d times, want none before TINY-PLAN.md exists", len(reviews.inputs))
 	}
 }
 

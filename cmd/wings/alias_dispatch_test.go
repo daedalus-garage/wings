@@ -178,11 +178,13 @@ func TestAliasFlagGuards(t *testing.T) {
 			{[]string{"witness", "-cli", "pi", "wf-1"}, "-cli/--cli only applies to run and continue"},
 			{[]string{"witness", "-d", "wf-1"}, "-d/--detach only applies to a fresh run and continue"},
 			{[]string{"steer", "-d", "wf-1", "hello"}, "-d/--detach only applies to a fresh run and continue"},
-			// --yes stays wipe's alone; --rotate-keys stays the dash boot's.
+			// --yes stays wipe's alone; --rotate-keys stays the boot faces'
+			// alone — every non-boot face rejects with the canonical
+			// message, aliases included.
 			{[]string{"vigil", "--yes"}, "--yes only applies to wings wipe <workflow-id>"},
 			{[]string{"mend", "--yes", "wf-1", "carry on"}, "--yes only applies to wings wipe <workflow-id>"},
-			{[]string{"fly", "--rotate-keys", "/repo", "42", "do it"}, "--rotate-keys only applies to wings dash"},
-			{[]string{"tower", "status", "--rotate-keys"}, "--rotate-keys only applies to wings dash"},
+			{[]string{"fly", "--rotate-keys", "/repo", "42", "do it"}, "--rotate-keys only applies to wings dash, tower, and metrics"},
+			{[]string{"tower", "status", "--rotate-keys"}, "--rotate-keys only applies to wings dash, tower, and metrics"},
 			// -v stays status's verbose switch; -t stays refused on run.
 			{[]string{"threads", "-v"}, "verbose only applies to wings status"},
 		} {

@@ -32,8 +32,9 @@ import (
 // serves by the window drain only because the flag rode the whole way.
 
 // TestParseFlagsRotateKeys pins --rotate-keys' scoping: it parses into
-// rotateKeys from anywhere on a dash line (the boot faces — bare dash,
-// start, restart, foreground), defaults off, and on every other
+// rotateKeys from anywhere on a boot line — dash, tower, and metrics are
+// three spellings of the same boot and their boot faces (bare, start,
+// restart, foreground) all take it — defaults off, and on every other
 // subcommand it is rejected at parse time with the exact diagnostic — a
 // flag the subcommand would parse and drop must fail loud, the same
 // posture as -p/--prefix's run-only sweep.
@@ -49,6 +50,13 @@ func TestParseFlagsRotateKeys(t *testing.T) {
 			{[]string{"--rotate-keys", "dash", "start"}, []string{"dash", "start"}},
 			// A global flag: it parses from anywhere, config path included.
 			{[]string{"-c", "cfg.yaml", "dash", "restart", "--rotate-keys"}, []string{"dash", "restart"}},
+			// tower and metrics are three spellings of the same boot — the
+			// flag rides every spelling's boot faces in parity, not dash's
+			// alone.
+			{[]string{"metrics", "--rotate-keys"}, []string{"metrics"}},
+			{[]string{"metrics", "start", "--rotate-keys"}, []string{"metrics", "start"}},
+			{[]string{"metrics", "restart", "--rotate-keys"}, []string{"metrics", "restart"}},
+			{[]string{"tower", "--rotate-keys"}, []string{"tower"}},
 		} {
 			f, rest, err := parseFlags(c.args)
 			if err != nil {
@@ -71,7 +79,7 @@ func TestParseFlagsRotateKeys(t *testing.T) {
 	})
 
 	t.Run("rejected on every other subcommand", func(t *testing.T) {
-		const rejection = "--rotate-keys only applies to wings dash"
+		const rejection = "--rotate-keys only applies to wings dash, tower, and metrics"
 		for _, args := range [][]string{
 			{"run", "--rotate-keys", "/repo", "42", "do it"},
 			{"--rotate-keys", "run", "/repo", "42", "do it"},
@@ -83,13 +91,15 @@ func TestParseFlagsRotateKeys(t *testing.T) {
 			{"guide", "--rotate-keys", "wf-1", "hello"},
 			{"log", "--rotate-keys", "wf-1"},
 			{"init", "--rotate-keys"},
-			// The record-driven dash faces (the third arm of the sweep,
-			// the same isMetricsRecordRead test -c uses) and the bare flag
-			// with no subcommand at all: every non-boot face rejects, none
-			// silently drops.
+			// The record-driven read faces (every spelling of the boot
+			// included, the same isMetricsRecordRead test -c uses) and the
+			// bare flag with no subcommand at all: every non-boot face
+			// rejects, none silently drops.
 			{"dash", "status", "--rotate-keys"},
 			{"dash", "stop", "--rotate-keys"},
 			{"dash", "list", "--rotate-keys"},
+			{"metrics", "status", "--rotate-keys"},
+			{"tower", "list", "--rotate-keys"},
 			{"--rotate-keys"},
 		} {
 			if _, _, err := parseFlags(args); err == nil || err.Error() != rejection {

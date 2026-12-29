@@ -80,11 +80,11 @@ func stubLabyrinthWorktree(t *testing.T, env *testsuite.TestWorkflowEnvironment)
 	t.Helper()
 	var created activities.WorktreeInput
 	// A real per-test directory, never a host path: the tiny flow's
-	// plan-artifact face reads PLAN.md under the worktree, so the stub
+	// plan-artifact face reads TINY-PLAN.md under the worktree, so the stub
 	// stages the shared prose plan as the artifact.
 	wt := t.TempDir()
-	if err := os.WriteFile(filepath.Join(wt, "PLAN.md"), []byte(twoSubtaskProsePlan), 0o600); err != nil {
-		t.Fatalf("write PLAN.md: %v", err)
+	if err := os.WriteFile(filepath.Join(wt, "TINY-PLAN.md"), []byte(twoSubtaskProsePlan), 0o600); err != nil {
+		t.Fatalf("write TINY-PLAN.md: %v", err)
 	}
 	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
 		Run(func(args mock.Arguments) {

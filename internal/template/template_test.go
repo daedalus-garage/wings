@@ -233,11 +233,13 @@ func TestBugDirPolicy(t *testing.T) {
 func TestBugPolicyThreadsEveryNewlyArmedPrompt(t *testing.T) {
 	const dir = "docs/known-bugs"
 	prompts := map[string]func(string) (string, error){
-		"continue":        func(d string) (string, error) { return Continue("task", "prior feedback", d) },
-		"implement_fix":   func(d string) (string, error) { return ImplementFix("the comments", d) },
-		"tests_fix":       func(d string) (string, error) { return TestsFix("--- FAIL: TestBoom", "the comments", d) },
-		"rebuild":         func(d string) (string, error) { return Rebuild("the finding", d) },
-		"triage":          func(d string) (string, error) { return Triage("task", "the reply", "", "--- FAIL: TestBoom", "M x.go", d, nil) },
+		"continue":      func(d string) (string, error) { return Continue("task", "prior feedback", d) },
+		"implement_fix": func(d string) (string, error) { return ImplementFix("the comments", d) },
+		"tests_fix":     func(d string) (string, error) { return TestsFix("--- FAIL: TestBoom", "the comments", d) },
+		"rebuild":       func(d string) (string, error) { return Rebuild("the finding", d) },
+		"triage": func(d string) (string, error) {
+			return Triage("task", "the reply", "", "--- FAIL: TestBoom", "M x.go", d, nil)
+		},
 		"investigate":     func(d string) (string, error) { return Investigate("task", d) },
 		"investigate_fix": func(d string) (string, error) { return InvestigateFix("the comments", d) },
 		"refactor":        func(d string) (string, error) { return Refactor("task", d) },
@@ -1178,13 +1180,13 @@ func TestTinyPrompts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("TinyPlan: %v", err)
 	}
-	for _, want := range []string{"ship the widget", "write the plan to PLAN.md at the worktree root", "the prose afterward is narration", "Do not emit JSON, arrays, or code fences"} {
+	for _, want := range []string{"ship the widget", "write the plan to TINY-PLAN.md at the worktree root", "the prose afterward is narration", "Do not emit JSON, arrays, or code fences"} {
 		if !strings.Contains(plan, want) {
 			t.Errorf("TinyPlan = %q, want it to contain %q", plan, want)
 		}
 	}
 	if strings.Contains(plan, "your final prose message IS the delivery") {
-		t.Errorf("TinyPlan = %q, want the PLAN.md artifact contract instead of prose delivery", plan)
+		t.Errorf("TinyPlan = %q, want the TINY-PLAN.md artifact contract instead of prose delivery", plan)
 	}
 	for _, notWant := range []string{`"acceptance_criteria"`, "raw JSON array"} {
 		if strings.Contains(plan, notWant) {
