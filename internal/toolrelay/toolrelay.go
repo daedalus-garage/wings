@@ -235,6 +235,9 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		if repaired := sanitizeEmptyAssistant(body); repaired != nil {
 			body = repaired
 		}
+		if steered := toolLoopSteer(body); steered != nil {
+			body = steered
+		}
 		if !bytes.Equal(body, orig) {
 			// The forwarded Content-Length must describe the rewritten
 			// body: the transport writes the header from the
@@ -343,6 +346,156 @@ func replaceMessages(body []byte, messages []json.RawMessage, replaced map[int]j
 	return out
 }
 
+// wireMessage is the slice of an OpenAI chat message the loop scan reads:
+// role, content, the assistant's tool_calls, and a tool result's
+// tool_call_id.
+type wireMessage struct {
+	Role      string          `json:"role"`
+	Content   json.RawMessage `json:"content"`
+	ToolCalls json.RawMessage `json:"tool_calls"`
+	ToolCallID string         `json:"tool_call_id"`
+}
+
+// wireToolCall is one entry of an assistant message's tool_calls array; the
+// loop identity is the function name plus canonicalized arguments, and the
+// call id matches a tool result's tool_call_id.
+type wireToolCall struct {
+	ID     string `json:"id"`
+	Type   string `json:"type"`
+	Function struct {
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+	} `json:"function"`
+}
+
+// canonicalJSON re-encodes raw json so equal values render equal strings:
+// decoding into any and marshaling again sorts object keys and strips
+// whitespace, while UseNumber keeps every number literal verbatim — plain
+// float64 decoding collapses adjacent integers above 2^53 (snowflake ids,
+// unix-nano timestamps) onto one float, which would alias distinct calls
+// into one loop identity. Two emissions of the same call compare equal
+// regardless of key order or spacing; any argument difference stays
+// distinct. Raw bytes fall through when they are not exactly one json
+// value — byte-identical repeats still compare equal.
+// Local copy: internal/toolrelay is stdlib-only and must not import
+// internal/activities; this mirrors internal/activities/agentstream.go
+// exactly.
+func canonicalJSON(raw json.RawMessage) string {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return string(raw)
+	}
+	// The input must be exactly one json value, or the raw bytes stay the
+	// identity.
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return string(raw)
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return string(raw)
+	}
+	return string(b)
+}
+
+// canonicalArgs canonicalizes one tool call's arguments for loop identity.
+// On the OpenAI wire function.arguments is a JSON-encoded string of the
+// argument object, so it is unwrapped before canonicalization — otherwise
+// key order inside the encoded object would alias distinct calls into
+// distinct identities.
+func canonicalArgs(raw json.RawMessage) string {
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return canonicalJSON(json.RawMessage(s))
+	}
+	return canonicalJSON(raw)
+}
+
+// toolLoopRun scans the message tail for a pure consecutive run of the same
+// completed tool call: each execution is an assistant message carrying one
+// tool_call immediately followed by the tool result whose tool_call_id
+// matches it. It returns the number of executions and each execution's raw
+// result bytes, newest first. Anything that is not exactly
+// assistant(tool_call X) → tool(result for X), alternating, breaks the run —
+// intervening text turns, different tools, and multi-call turns all keep the
+// run short, so a legitimate re-check after an intervening action is never
+// steered.
+func toolLoopRun(messages []json.RawMessage) (executions int, results [][]byte) {
+	i := len(messages) - 1
+	var identity string
+	for i >= 0 {
+		var res wireMessage
+		if err := json.Unmarshal(messages[i], &res); err != nil || res.Role != "tool" {
+			break
+		}
+		i--
+		if i < 0 {
+			break
+		}
+		var callMsg wireMessage
+		if err := json.Unmarshal(messages[i], &callMsg); err != nil || callMsg.Role != "assistant" {
+			break
+		}
+		var calls []wireToolCall
+		if err := json.Unmarshal(callMsg.ToolCalls, &calls); err != nil || len(calls) != 1 {
+			break
+		}
+		call := calls[0]
+		if call.ID != res.ToolCallID {
+			break
+		}
+		id := call.Function.Name + "\x00" + canonicalArgs(call.Function.Arguments)
+		if executions == 0 {
+			identity = id
+		} else if id != identity {
+			break
+		}
+		results = append(results, res.Content)
+		executions++
+		i--
+	}
+	return
+}
+
+// toolLoopSteer rewrites body by appending one advisory user message at the
+// end of messages when the transcript tail is a pure back-to-back repetition
+// of the same successful tool call whose last two results are byte-identical
+// after the relay's own result capping — identical results prove the call is
+// information-free, so a re-issue is a livelock, not new information. It
+// returns nil when the tail is not a pure run, fewer than two executions
+// completed, the last two results differ, or the conversation already carries
+// the steer marker (the bound: a second loop passes through untouched to
+// hands' hard kill). The rewritten body rides replaceMessages so every
+// message and top-level field other than the appended steer stays byte-exact.
+func toolLoopSteer(body []byte) []byte {
+	var wire struct {
+		Messages []json.RawMessage `json:"messages"`
+	}
+	if err := json.Unmarshal(body, &wire); err != nil {
+		return nil
+	}
+	for _, raw := range wire.Messages {
+		if bytes.Contains(raw, []byte(loopSteerMarker)) {
+			return nil
+		}
+	}
+	executions, results := toolLoopRun(wire.Messages)
+	if executions < 2 || len(results) < 2 || !bytes.Equal(results[0], results[1]) {
+		return nil
+	}
+	content := fmt.Sprintf(loopSteerTmpl, executions)
+	steer, err := json.Marshal(map[string]any{"role": "user", "content": content})
+	if err != nil { // unreachable: map of marshalable values
+		return nil
+	}
+	newMsgs := make([]json.RawMessage, len(wire.Messages)+1)
+	copy(newMsgs, wire.Messages)
+	newMsgs[len(wire.Messages)] = steer
+	return replaceMessages(body, newMsgs, map[int]json.RawMessage{len(newMsgs) - 1: steer})
+}
+
 // elideToolResult shortens one oversized tool result to its head and tail
 // around an elision marker naming the way out (re-run the command bounded).
 // Cuts snap to rune boundaries so multi-byte content is never split, and
@@ -367,6 +520,15 @@ func elideToolResult(text string) string {
 // stable (the provider rejection that motivated the repair names an
 // index), and the established head+tail+marker elision style is followed.
 const emptyAssistantMarker = "(empty assistant turn)"
+
+// loopSteerMarker is the advisory steer's content prefix; once a message in
+// the conversation carries it, the relay never injects a second steer — a
+// second loop passes through untouched to hands' hard kill.
+const loopSteerMarker = "[WINGS TOOL LOOP STEER]"
+
+// loopSteerTmpl is the advisory steer message body; %d is the observed
+// back-to-back run length of the identical, successful call.
+const loopSteerTmpl = "[WINGS TOOL LOOP STEER] this exact call has already run %d times back-to-back and every result was identical; the latest result is already in your context. Do not re-issue the same call — analyze the result and act on it, or issue a different call that advances the task."
 
 // sanitizeEmptyAssistant walks the messages of an OpenAI chat-completions
 // request body and returns the body with every assistant message that
