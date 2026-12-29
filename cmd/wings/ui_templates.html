@@ -1045,6 +1045,34 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 {{if .StoreErr}}<div class="card p-3 mb-3 text-sm text-red-600 dark:text-red-400">store read failed: {{.StoreErr}}</div>{{end}}
 {{if .Locked}}<div class="card p-3 mb-3 text-sm text-amber-700 dark:text-amber-400">Key store locked — the daemon booted without the dash password, so keys cannot be read, saved, or served to workers. Enter the password below to unlock until the next restart, or restart without <span class="mono">--no-auth</span>.</div>
 {{else if .NoPassword}}<div class="card p-3 mb-3 text-sm">No dash password is set — the keys rest under the local master keyfile only. Set one below to seal the store: it gates this screen and, once set, workers spend keys only while the daemon runs unlocked.</div>{{end}}
+<div class="card p-4 mb-4">
+ <div class="space-y-4">
+ {{range $.Overview.Sections}}
+  <div>
+   <h2 class="text-xs uppercase tracking-wide text-slate-500 mb-2">{{.Wire}}</h2>
+   <div class="grid gap-3 sm:grid-cols-2">
+    <div>
+     <div class="text-sm font-medium capitalize">{{.Dev.Class}}</div>
+     <div class="mono text-sm truncate max-w-[96px]" title="{{if .Dev.Model}}{{.Dev.Model}}{{else}}—{{end}}">{{if .Dev.Model}}{{.Dev.Model}}{{else}}—{{end}}</div>
+     <span class="badge {{.Dev.Badge}}">{{if eq .Dev.Badge "b-run"}}eligible{{else if eq .Dev.Badge "b-fail"}}dry{{else}}idle{{end}}</span>
+     {{if .Dev.Fallback}}<span class="badge b-idle" title="reviewer class committed no model — dev stages review rounds">→ dev</span>{{end}}
+     <div class="text-sm text-slate-500">{{.Dev.Eligible}} eligible · {{.Dev.Dry}} dry · {{.Dev.Expired}} expired</div>
+     <div class="text-sm text-slate-500" title="{{.Dev.WaitingTip}}">{{if $.Degraded}}—{{else}}{{.Dev.Waiting}}{{end}} waiting</div>
+    </div>
+    <div>
+     <div class="text-sm font-medium capitalize">{{.Reviewer.Class}}</div>
+     <div class="mono text-sm truncate max-w-[96px]" title="{{if .Reviewer.Model}}{{.Reviewer.Model}}{{else}}—{{end}}">{{if .Reviewer.Model}}{{.Reviewer.Model}}{{else}}—{{end}}</div>
+     <span class="badge {{.Reviewer.Badge}}">{{if eq .Reviewer.Badge "b-run"}}eligible{{else if eq .Reviewer.Badge "b-fail"}}dry{{else}}idle{{end}}</span>
+     {{if .Reviewer.Fallback}}<span class="badge b-idle" title="reviewer class committed no model — dev stages review rounds">→ dev</span>{{end}}
+     <div class="text-sm text-slate-500">{{.Reviewer.Eligible}} eligible · {{.Reviewer.Dry}} dry · {{.Reviewer.Expired}} expired</div>
+     <div class="text-sm text-slate-500" title="{{.Reviewer.WaitingTip}}">{{if $.Degraded}}—{{else}}{{.Reviewer.Waiting}}{{end}} waiting</div>
+    </div>
+   </div>
+  </div>
+ {{end}}
+ </div>
+ <div class="mt-2 text-right text-xs text-slate-500">stopped: {{$.Overview.Stopped}}</div>
+</div>
 {{if .Stops}}
 <div class="card p-3 mb-3 text-sm">
  <div class="lbl mb-1">Stopped FIFO — unserved, stop order</div>

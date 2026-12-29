@@ -65,8 +65,9 @@ var providerState = struct {
 type providerSide string
 
 const (
-	sidePrimary  providerSide = "primary"
-	sideFallback providerSide = "fallback"
+	sidePrimary      providerSide = "primary"
+	sideFallback     providerSide = "fallback"
+	sideReviewerPool providerSide = "managed-pool"
 )
 
 // fallbackConfigured reports whether the worker environment carries a
@@ -119,6 +120,14 @@ func otherProviderEnv(side providerSide) ([]string, providerSide) {
 		return os.Environ(), sidePrimary
 	}
 	return nil, side
+}
+
+// reviewerConfigured reports whether provider.reviewer carries an endpoint
+// or key, i.e. reviewer rounds dial provider.reviewer first and may fall
+// back to the managed pool on exhaustion.
+func reviewerConfigured(env []string) bool {
+	return envLookup(env, config.ProviderReviewerURLEnv) != "" ||
+		envLookup(env, config.ProviderReviewerKeyEnv) != ""
 }
 
 // markProviderDry benches a provider that just failed a round exhausted.

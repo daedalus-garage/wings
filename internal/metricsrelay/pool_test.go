@@ -1059,15 +1059,13 @@ func TestPoolAcquireClass(t *testing.T) {
 	})
 
 	t.Run("a reviewer class that serves the model but cannot serve right now waits", func(t *testing.T) {
-		// The trigger reads the models lists only: a classed entry that
-		// serves the model but is dry, disabled, or expired keeps the D18
-		// waiting face — never the dev fallback (the temporarily-
-		// unavailable shape, not the cannot-serve one).
+		// Disabled or expired entries that list the model stay class-scoped
+		// and ride acquire's D18 waiting face — never the dev fallback
+		// (the temporarily-unavailable shape, not the cannot-serve one).
 		for _, c := range []struct {
 			name   string
 			mutate func(*ManagedKey)
 		}{
-			{"dry", func(k *ManagedKey) { k.DryKind = DryTransient; k.DryUntil = testBase.Add(time.Hour) }},
 			{"disabled", func(k *ManagedKey) { k.Enabled = false }},
 			{"expired", func(k *ManagedKey) { past := testBase.Add(-time.Hour); k.ExpiresAt = &past }},
 		} {
@@ -1085,6 +1083,39 @@ func TestPoolAcquireClass(t *testing.T) {
 					t.Errorf("refusal = %+v, want the waiting face naming the reviewer class (no dev fallback)", ref)
 				}
 			})
+		}
+	})
+
+	t.Run("a dry reviewer class widens to dev and admits via the other class", func(t *testing.T) {
+		// Dry-only is bidirectional: the class lists the model and every
+		// serving entry is dry, so reviewer → dev — one log line naming the
+		// direction and the wire, then admission via the dev class.
+		s, p := newScenario(t)
+		rev, found, err := s.Key("k-rev")
+		if err != nil || !found {
+			t.Fatalf("Key(k-rev): (%v, %v)", found, err)
+		}
+		rev.Models = []string{"m-a"}
+		rev.DryKind = DryTransient
+		rev.DryUntil = testBase.Add(time.Hour)
+		mustPutKey(t, s, rev)
+		old := log.Writer()
+		var buf bytes.Buffer
+		log.SetOutput(&buf)
+		defer log.SetOutput(old)
+		got, release, ref := p.acquire("c", WireOpenAI, "m-a", "", ClassReviewer, 2)
+		if ref != nil {
+			t.Errorf("dry: acquire = (%v, %+v), want admission via the dev class (ref nil)", got, ref)
+		}
+		if got != nil && release != nil {
+			release()
+		}
+		if got == nil || got.Alias != "k-dev" {
+			t.Errorf("dry: admit = %v, want k-dev (reviewer → dev widen)", got)
+		}
+		wantLine := "reviewer class on wire openai cannot serve \"m-a\" right now — all serving entries dry, dev-class keys serve"
+		if !strings.Contains(buf.String(), wantLine) {
+			t.Errorf("dry: the widen log line is missing (%q):\n%s", wantLine, buf.String())
 		}
 	})
 

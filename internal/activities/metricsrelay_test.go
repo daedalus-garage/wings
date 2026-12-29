@@ -21,26 +21,133 @@ import (
 	"github.com/daedalus-garage/wings/internal/metricsrelay"
 )
 
-func TestRelayPoolLivenessActivityReadsStatus(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+// statusRoot serves a decoded /status summary: every managed wire's pool at
+// live > 0 answers live, any managed wire at live == 0 answers dry.
+func statusRoot(t *testing.T, body string) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/status" {
 			t.Errorf("status path = %q, want /status", r.URL.Path)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"pools":{"anthropic":{"live":1}}}`))
+		_, _ = w.Write([]byte(body))
 	}))
-	defer server.Close()
-	t.Setenv(config.MetricsRelayAnthropicEnv, server.URL+"/relay/worker/anthropic")
-	t.Setenv(config.MetricsRelayOpenAIEnv, "")
-	t.Setenv(config.ManagedWiresEnv, "anthropic")
+}
 
-	live, err := RelayPoolLivenessActivity(context.Background())
-	if err != nil {
-		t.Fatalf("RelayPoolLivenessActivity: %v", err)
-	}
-	if !live {
-		t.Fatal("RelayPoolLivenessActivity = false, want live")
-	}
+func TestRelayPoolLivenessActivityReadsStatus(t *testing.T) {
+	t.Run("a decoded status with every managed wire live answers live", func(t *testing.T) {
+		server := statusRoot(t, `{"pools":{"openai":{"live":2},"anthropic":{"live":1}}}`)
+		defer server.Close()
+		t.Setenv(config.MetricsRelayAnthropicEnv, server.URL)
+		t.Setenv(config.MetricsRelayOpenAIEnv, server.URL)
+		t.Setenv(config.ManagedWiresEnv, "openai,anthropic")
+
+		got, err := RelayPoolLivenessActivity(context.Background())
+		if err != nil {
+			t.Fatalf("RelayPoolLivenessActivity: %v", err)
+		}
+		if got != RelayPoolLive {
+			t.Fatalf("RelayPoolLivenessActivity = %q, want %q", got, RelayPoolLive)
+		}
+	})
+
+	t.Run("a decoded status with a managed wire at live zero answers dry", func(t *testing.T) {
+		server := statusRoot(t, `{"pools":{"openai":{"live":0},"anthropic":{"live":3}}}`)
+		defer server.Close()
+		t.Setenv(config.MetricsRelayAnthropicEnv, server.URL)
+		t.Setenv(config.MetricsRelayOpenAIEnv, server.URL)
+		t.Setenv(config.ManagedWiresEnv, "openai,anthropic")
+
+		got, err := RelayPoolLivenessActivity(context.Background())
+		if err != nil {
+			t.Fatalf("RelayPoolLivenessActivity: %v", err)
+		}
+		if got != RelayPoolDry {
+			t.Fatalf("RelayPoolLivenessActivity = %q, want %q", got, RelayPoolDry)
+		}
+	})
+
+	t.Run("an unenrolled worker answers unknown with relay roots present", func(t *testing.T) {
+		server := statusRoot(t, `{"pools":{"openai":{"live":2}}}`)
+		defer server.Close()
+		t.Setenv(config.MetricsRelayAnthropicEnv, server.URL)
+		t.Setenv(config.MetricsRelayOpenAIEnv, server.URL)
+		t.Setenv(config.ManagedWiresEnv, "")
+
+		got, err := RelayPoolLivenessActivity(context.Background())
+		if err != nil {
+			t.Fatalf("RelayPoolLivenessActivity: %v", err)
+		}
+		if got != RelayPoolUnknown {
+			t.Fatalf("RelayPoolLivenessActivity = %q, want %q — an unenrolled worker is unknown, never dry", got, RelayPoolUnknown)
+		}
+	})
+
+	t.Run("an unenrolled worker answers unknown with no relay roots", func(t *testing.T) {
+		t.Setenv(config.MetricsRelayAnthropicEnv, "")
+		t.Setenv(config.MetricsRelayOpenAIEnv, "")
+		t.Setenv(config.ManagedWiresEnv, "openai")
+
+		got, err := RelayPoolLivenessActivity(context.Background())
+		if err != nil {
+			t.Fatalf("RelayPoolLivenessActivity: %v", err)
+		}
+		if got != RelayPoolUnknown {
+			t.Fatalf("RelayPoolLivenessActivity = %q, want %q — no root answering is unknown, never dry", got, RelayPoolUnknown)
+		}
+	})
+
+	t.Run("an unreachable relay answers unknown", func(t *testing.T) {
+		t.Setenv(config.MetricsRelayAnthropicEnv, "http://127.0.0.1:1/status")
+		t.Setenv(config.MetricsRelayOpenAIEnv, "")
+		t.Setenv(config.ManagedWiresEnv, "openai")
+
+		got, err := RelayPoolLivenessActivity(context.Background())
+		if err != nil {
+			t.Fatalf("RelayPoolLivenessActivity: %v", err)
+		}
+		if got != RelayPoolUnknown {
+			t.Fatalf("RelayPoolLivenessActivity = %q, want %q — an unreachable relay is unknown, never dry", got, RelayPoolUnknown)
+		}
+	})
+
+	t.Run("a non-200 relay answers unknown", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"pools":{"openai":{"live":2}}}`))
+		}))
+		defer server.Close()
+		t.Setenv(config.MetricsRelayAnthropicEnv, "")
+		t.Setenv(config.MetricsRelayOpenAIEnv, server.URL)
+		t.Setenv(config.ManagedWiresEnv, "openai")
+
+		got, err := RelayPoolLivenessActivity(context.Background())
+		if err != nil {
+			t.Fatalf("RelayPoolLivenessActivity: %v", err)
+		}
+		if got != RelayPoolUnknown {
+			t.Fatalf("RelayPoolLivenessActivity = %q, want %q — a non-200 /status is unknown, never dry", got, RelayPoolUnknown)
+		}
+	})
+
+	t.Run("malformed JSON answers unknown", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`not json`))
+		}))
+		defer server.Close()
+		t.Setenv(config.MetricsRelayAnthropicEnv, "")
+		t.Setenv(config.MetricsRelayOpenAIEnv, server.URL)
+		t.Setenv(config.ManagedWiresEnv, "openai")
+
+		got, err := RelayPoolLivenessActivity(context.Background())
+		if err != nil {
+			t.Fatalf("RelayPoolLivenessActivity: %v", err)
+		}
+		if got != RelayPoolUnknown {
+			t.Fatalf("RelayPoolLivenessActivity = %q, want %q — undecodable /status is unknown, never dry", got, RelayPoolUnknown)
+		}
+	})
 }
 
 // metricsRoundBaseEnv is the environment a metrics-enabled worker hands a

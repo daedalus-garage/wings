@@ -836,6 +836,40 @@ func classServes(classed []*ManagedKey, model string) bool {
 	return false
 }
 
+// otherClass names the class a class widens to when it cannot serve: the
+// reviewer class widens to dev and the dev class widens to reviewer. Any
+// other spelling is not widened (the unset default reads as dev but is not
+// re-scoped).
+func otherClass(class string) string {
+	switch class {
+	case ClassReviewer:
+		return ClassDev
+	case ClassDev:
+		return ClassReviewer
+	}
+	return ""
+}
+
+// classDryFallback is the shared dry-fallback trigger, used by acquire and
+// by /pool/entry-info staging (ClassEntryModel) so staged models match the
+// class acquire serves. It reports the class to fall to when the class
+// lists the model (serving entries exist) and every serving entry is dry
+// (DryKind != ""). Disabled or expired entries that list the model keep the
+// class scoped; a class with no serving entry (cannot-serve) does not
+// trigger the dry face. Returns the other class and true when the trigger
+// fires, "" and false otherwise.
+func classDryFallback(classed []*ManagedKey, model, class string) (string, bool) {
+	if !classServes(classed, model) {
+		return "", false
+	}
+	for _, k := range classed {
+		if k.ServesModel(model) && k.DryKind == "" {
+			return "", false // a non-dry serving entry keeps the class scoped
+		}
+	}
+	return otherClass(class), true
+}
+
 // reviewRoles are the attribution roles a reviewer round rides — the
 // worker-side reviewRole set, mirrored here by string because importing
 // activities from the relay would cycle. These rounds acquire
@@ -885,22 +919,34 @@ func (p *Pool) acquire(consumer, wire, model, preferred, class string, priority 
 
 	// Class scope: the candidates are the wire's entries of the requested
 	// class only — dev rounds never acquire a reviewer entry, and a
-	// reviewer round never a dev one. A reviewer class that cannot serve
-	// the requested model — empty, or enrolled with entries whose models
-	// all miss — falls back to the dev class with one log line per
-	// fallback round (Q4=A; the model-miss widening ruled 2026-12-22),
-	// mirroring config.yaml's unset-group→serving semantics. The trigger
-	// reads the models lists only: reviewer entries that serve the model
-	// but are dry, disabled, or expired stay the waiting face (D18) —
-	// the fallback is for the cannot-serve shape, never the
-	// temporarily-unavailable one.
+	// reviewer round never a dev one. Two distinct triggers widen to the
+	// other class, each with one log line per round naming the direction
+	// and the wire (delta 3, ruled 2026-12-28):
+	//
+	//   * cannot-serve (empty or model-miss): one-sided, reviewer → dev
+	//     only. Dev never drafts reviewer entries on a model miss.
+	//   * dry-only (bidirectional): the class lists the model but every
+	//     serving entry is dry (DryKind != "") — reviewer → dev and dev
+	//     → reviewer alike.
+	// Disabled or expired entries that list the model stay class-scoped
+	// and ride acquire's D18 waiting face; they never trigger a widen.
 	classed := make([]*ManagedKey, 0, len(keys))
 	for i := range keys {
 		if classMatches(&keys[i], class) {
 			classed = append(classed, &keys[i])
 		}
 	}
-	if class == ClassReviewer && !classServes(classed, model) {
+	// Dry-only bidirectional widen: the class lists the model and every
+	// serving entry is dry → serve the other class.
+	if other, dry := classDryFallback(classed, model, class); dry {
+		log.Printf("metricsrelay: pool: %s class on wire %s cannot serve %q right now — all serving entries dry, %s-class keys serve", class, wire, model, other)
+		for i := range keys {
+			if classMatches(&keys[i], other) {
+				classed = append(classed, &keys[i])
+			}
+		}
+	} else if class == ClassReviewer && !classServes(classed, model) {
+		// Cannot-serve (empty/model-miss): one-sided reviewer → dev only.
 		if len(classed) == 0 {
 			log.Printf("metricsrelay: pool: reviewer class empty on wire %s — dev-class keys serve review rounds", wire)
 		} else {
@@ -1024,6 +1070,16 @@ func (p *Pool) classifyRefusal(keys []ManagedKey, classed []*ManagedKey, wire, m
 	}
 	ready, serving := 0, 0
 	for _, k := range classed {
+		if !classMatches(k, class) {
+			// A widened entry of the other class (the dry or the
+			// cannot-serve widen) stands outside the requested
+			// class's face: ready or not, it is not this class's
+			// capacity and must not flip this class's D18 waiting
+			// face into the model-miss config park. The pool_state
+			// parenthetical keeps riding the widened slice — that
+			// count stays classed-wide for the saturation flavor.
+			continue
+		}
 		if !k.Enabled || k.DryKind != "" || k.Expired(now) {
 			continue
 		}

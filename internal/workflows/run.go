@@ -944,13 +944,27 @@ func (r *pipelineRun) drainGuidance() string {
 		strings.Join(parts, "\n- ")
 }
 
+// heartbeatStamp is the stamp the hourly exhaustion heartbeat applies:
+// starved once the starved-run-status marker lands, waiting before it —
+// matching whatever history a pre-marker replay recorded.
+func (r *pipelineRun) heartbeatStamp() RunStatus {
+	if r.starvedStatus {
+		return StatusStarved
+	}
+	return StatusWaiting
+}
+
 // heartbeat absorbs one API-exhaustion hit: sleep quotaHeartbeatInterval
 // and retry the same round, up to maxQuotaHeartbeats times, then give up
 // into a park. Any completed round resets the streak, so a later
 // exhaustion gets a fresh budget. The sleep ends early on the "wakeup"
 // signal (`wings worker wakeup`) — the operator's lever for resuming
 // the round the moment the provider has actually recovered.
-func (r *pipelineRun) heartbeat(err error, stage string) error {
+// stamp is the visibility stamp applied for the sleep: starved for a pool
+// shown dry (once the marker lands), waiting otherwise — including unknown
+// pool state, where no pool was ever shown to be dry and stamping starved
+// would be a bogus verdict.
+func (r *pipelineRun) heartbeat(err error, stage string, stamp RunStatus) error {
 	r.quotaHeartbeats++
 	if r.quotaHeartbeats > maxQuotaHeartbeats {
 		return r.park(fmt.Sprintf("agent API still exhausted after %d hourly heartbeats (stage %q): %v",
@@ -958,14 +972,14 @@ func (r *pipelineRun) heartbeat(err error, stage string) error {
 	}
 	r.logger.Warn("Agent API exhausted; sleeping one hour before retrying the round",
 		"Stage", stage, "Heartbeat", r.quotaHeartbeats, "Of", maxQuotaHeartbeats)
-	// Starved, not merely waiting: the quota heartbeat's crawl is the
-	// provider-starved state `wings report` distinguishes from a wedge.
-	// Pre-marker replays keep the waiting stamp their history recorded.
-	if r.starvedStatus {
-		r.setStatus(StatusStarved)
-	} else {
-		r.setStatus(StatusWaiting)
-	}
+	// The tri-state dispatch the caller's stamp selects: a dry pool starves
+	// (StatusStarved) once the starved-run-status marker lands and waits
+	// (StatusWaiting) before it; unknown pool state (unenrolled worker,
+	// unreachable relay) is evidence of nothing and waits instead of
+	// stamping a bogus starved verdict — waiting-dry pre-marker,
+	// waiting-unknown, starved post-marker. Pre-marker replays keep the
+	// waiting stamp their history recorded.
+	r.setStatus(stamp)
 	// The sleep races the "wakeup" signal (`wings worker wakeup`): the
 	// timer branch resumes the round when the hour is out, the signal branch
 	// the moment the operator — who has verified the provider recovered —
@@ -1014,14 +1028,21 @@ func (r *pipelineRun) relayPoolLiveness() relayPoolState {
 	if !r.relayPoolProbe {
 		return relayPoolUnknown
 	}
-	var live bool
+	var live activities.RelayPoolLiveness
 	if err := workflow.ExecuteActivity(r.ctx, activities.RelayPoolLivenessActivity).Get(r.ctx, &live); err != nil {
 		return relayPoolUnknown
 	}
-	if live {
+	switch live {
+	case activities.RelayPoolLive:
 		return relayPoolLive
+	case activities.RelayPoolDry:
+		return relayPoolDry
+	default:
+		// Unknown (unenrolled worker, unreachable relay): evidence of
+		// nothing, not a failed activity — the workflow maps it to the
+		// waiting face, never starved.
+		return relayPoolUnknown
 	}
-	return relayPoolDry
 }
 
 // apiBackoff absorbs one agent-API failure per its taxonomy kind — the
@@ -1069,10 +1090,22 @@ func (r *pipelineRun) apiBackoff(err error, stage string) error {
 		return r.park(fmt.Sprintf("agent local integration failed (stage %q): %v", stage, err))
 	case typed && kind == activities.APIGenerationArtifact:
 		return r.artifactBackoff(err, stage)
-	case typed && kind == activities.APIExhausted && r.relayPoolLiveness() == relayPoolLive:
-		return r.poolLiveBackoff(stage)
+	case typed && kind == activities.APIExhausted:
+		pool := r.relayPoolLiveness()
+		if pool == relayPoolLive {
+			return r.poolLiveBackoff(stage)
+		}
+		// Dry → starved stamp (per the starved-run-status marker);
+		// unknown → waiting: the pool was never shown to be dry, so
+		// stamping starved would be a bogus verdict. Same cadence, same
+		// budget, same wakeup race — only the visible stamp changes.
+		stamp := r.heartbeatStamp()
+		if pool == relayPoolUnknown {
+			stamp = StatusWaiting
+		}
+		return r.heartbeat(err, stage, stamp)
 	}
-	return r.heartbeat(err, stage)
+	return r.heartbeat(err, stage, r.heartbeatStamp())
 }
 
 // artifactBackoff absorbs one generation-artifact failure: sleep
