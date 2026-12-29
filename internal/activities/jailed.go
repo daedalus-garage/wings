@@ -1115,49 +1115,71 @@ func runJailedKindFolders(ctx context.Context, role SessionRole, agent, worktree
 		return res, err
 	}
 	logger := activityLogger(ctx)
-	// The generation-artifact face joins the exhaustion family only so the
-	// failover below runs — its own kind says the provider is not dry (the
-	// model's turn came back broken, not the wire), and holding it here
-	// would make the kind's own short re-run (workflow artifactBackoff)
-	// find every provider benched and park through the hourly crawl under a
-	// false exhaustion label, with the capped short retries never spent.
-	// Only real exhaustion holds a provider.
-	if kind, _ := apiErrorKind(err); kind != APIGenerationArtifact {
-		until := markProviderDry(side, err.Error())
-		logger.Info("provider api exhausted", "side", side, "dryUntil", until.Format(time.RFC3339))
+	// A reviewer round configured with provider.reviewer attempts it
+	// first; on exhaustion it falls back to the managed pool — the round
+	// re-runs on the serving path without the provider.reviewer override,
+	// which the relay's managed path serves from the pool when the worker
+	// is enrolled. Every other role retries on the other provider's env.
+	// The reviewer provider is not a benchable side, so nothing is marked
+	// dry on the reviewer's first attempt.
+	poolFallback := reviewRole(role) && reviewerConfigured(env)
+	var retry []string
+	retrySide := sideReviewerPool
+	benchFirst := true
+	if poolFallback {
+		retry = os.Environ()
+		benchFirst = false
+	} else if other, otherSide := otherProviderEnv(side); other != nil {
+		retry = other
+		retrySide = otherSide
 	} else {
-		logger.Info("provider api generation artifact; provider stays up", "side", side)
+		return res, err
 	}
-	if other, otherSide := otherProviderEnv(side); other != nil {
-		// Only spend the retry when the activity budget can fit another
-		// full round: a fallback round truncated at the deadline would die
-		// to our own context kill and masquerade as ErrAgentKilled.
-		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < fallbackRetryFloor {
-			logger.Info("skipping fallback retry: activity budget nearly spent", "side", otherSide)
-			return res, err
-		}
-		logger.Info("failing round over to fallback provider", "side", otherSide)
-		res2, err2 := runJailedRoundFolders(ctx, other, role, agent, worktreePath, prompt, folders, extraArgs, "-fb", resumeSession, agentArgs...)
-		if err2 == nil {
-			return res2, nil
-		}
-		if !errors.Is(err2, ErrAPIExhausted) {
-			// A fallback round that died any other way (killed, slots
-			// busy) must not overwrite the primary's exhaustion
-			// classification: the workflow answers those differently
-			// (continuation prompts, re-queues), and the fact that
-			// matters downstream is that the primary is dry.
-			return res, err
-		}
-		if kind2, _ := apiErrorKind(err2); kind2 != APIGenerationArtifact {
-			until2 := markProviderDry(otherSide, err2.Error())
-			logger.Info("fallback provider api exhausted too", "side", otherSide, "dryUntil", until2.Format(time.RFC3339))
+	if benchFirst {
+		// The generation-artifact face joins the exhaustion family only so
+		// the failover below runs — its own kind says the provider is not
+		// dry (the model's turn came back broken, not the wire), and
+		// holding it here would make the kind's own short re-run
+		// (workflow artifactBackoff) find every provider benched and park
+		// through the hourly crawl under a false exhaustion label, with
+		// the capped short retries never spent. Only real exhaustion
+		// holds a provider.
+		if kind, _ := apiErrorKind(err); kind != APIGenerationArtifact {
+			until := markProviderDry(side, err.Error())
+			logger.Info("provider api exhausted", "side", side, "dryUntil", until.Format(time.RFC3339))
 		} else {
-			logger.Info("fallback provider api generation artifact; provider stays up", "side", otherSide)
+			logger.Info("provider api generation artifact; provider stays up", "side", side)
 		}
-		return res2, err2
 	}
-	return res, err
+	// Only spend the retry when the activity budget can fit another full
+	// round: a fallback round truncated at the deadline would die to our
+	// own context kill and masquerade as ErrAgentKilled.
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < fallbackRetryFloor {
+		logger.Info("skipping fallback retry: activity budget nearly spent", "side", retrySide)
+		return res, err
+	}
+	logger.Info("failing round over to fallback", "side", retrySide)
+	res2, err2 := runJailedRoundFolders(ctx, retry, role, agent, worktreePath, prompt, folders, extraArgs, "-fb", resumeSession, agentArgs...)
+	if err2 == nil {
+		return res2, nil
+	}
+	if !errors.Is(err2, ErrAPIExhausted) {
+		// A fallback round that died any other way (killed, slots busy)
+		// must not overwrite the primary's exhaustion classification: the
+		// workflow answers those differently (continuation prompts,
+		// re-queues), and the fact that matters downstream is that the
+		// primary is dry.
+		return res, err
+	}
+	if benchFirst {
+		if kind2, _ := apiErrorKind(err2); kind2 != APIGenerationArtifact {
+			until2 := markProviderDry(retrySide, err2.Error())
+			logger.Info("fallback provider api exhausted too", "side", retrySide, "dryUntil", until2.Format(time.RFC3339))
+		} else {
+			logger.Info("fallback provider api generation artifact; provider stays up", "side", retrySide)
+		}
+	}
+	return res2, err2
 }
 
 // windowPreflightReserve is the output headroom the round-start window
@@ -1589,9 +1611,16 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 	// configured (see reviewerEnv); dev rounds dial the dev section's (see
 	// devEnv); planner rounds dial the tiny.planner chain (see plannerEnv);
 	// every other role keeps the serving provider's environment untouched.
-	// All applied before anything reads the round env — pi's provider
-	// staging included.
-	env = reviewerEnv(env, role)
+	// Failover retries ("-fb") re-run on the failover target's environment:
+	// for a reviewer round the failover target is the managed pool, so the
+	// provider.reviewer override must not be re-applied — the round lands on
+	// the serving path (the relay's managed path, i.e. the pool, when the
+	// worker is enrolled). Non-reviewer roles are unaffected because
+	// reviewerEnv is a no-op for them. All applied before anything reads the
+	// round env — pi's provider staging included.
+	if roundTag != "-fb" {
+		env = reviewerEnv(env, role)
+	}
 	env = devEnv(env, role)
 	env = tinyDevEnv(env, role)
 	env = plannerEnv(env, role)

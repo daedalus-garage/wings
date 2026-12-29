@@ -1726,3 +1726,248 @@ func TestKeysDecisionAPIRow(t *testing.T) {
 		}
 	})
 }
+
+// TestPoolOverviewStrip pins the pool-health summary strip at the top of the
+// Keys tab's polled region: per wire × class cells with eligible / dry /
+// expired counts, the hold-queue depth with its per-tier hover title, the
+// serving model the entry-info surface stages for the class, the reviewer
+// → dev fallback badge, and the strip's faces (empty pool, degraded,
+// not wired, locked). The strip is read-only: nothing in it is a form or a
+// focus target, so the pins are view-model and rendered-text pins only.
+func TestPoolOverviewStrip(t *testing.T) {
+	t.Run("counts, model, badge, and tier title per wire and class", func(t *testing.T) {
+		h := newKeysHarness(t)
+		now := time.Now()
+		past := now.Add(-time.Hour)
+
+		// openai dev: one eligible, one dry, one expired — aliases sort
+		// ascending, so the eligible entry is scanned last and still wins.
+		enrollKey(t, h, "od-dry", func(k *metricsrelay.ManagedKey) {
+			k.Wire = metricsrelay.WireOpenAI
+			k.Models = []string{"m-dry"}
+			k.DryKind = metricsrelay.DryTransient
+			k.Tier = 2
+		})
+		enrollKey(t, h, "od-exp", func(k *metricsrelay.ManagedKey) {
+			k.Wire = metricsrelay.WireOpenAI
+			k.Models = []string{"m-exp"}
+			k.ExpiresAt = &past
+			k.Tier = 3
+		})
+		enrollKey(t, h, "od-live", func(k *metricsrelay.ManagedKey) {
+			k.Wire = metricsrelay.WireOpenAI
+			k.Models = []string{"m-open"}
+			k.Tier = 1
+		})
+		// openai reviewer: one eligible entry of its own class.
+		enrollKey(t, h, "or-live", func(k *metricsrelay.ManagedKey) {
+			k.Wire = metricsrelay.WireOpenAI
+			k.RoleClass = metricsrelay.ClassReviewer
+			k.Models = []string{"m-rev"}
+			k.Tier = 1
+		})
+		// anthropic: nothing enrolled — both cells slate, zero counts.
+
+		v := h.s.keysView()
+		if len(v.Overview.Sections) != 2 {
+			t.Fatalf("Overview.Sections = %d, want openai then anthropic", len(v.Overview.Sections))
+		}
+		if v.Overview.Sections[0].Wire != metricsrelay.WireOpenAI ||
+			v.Overview.Sections[1].Wire != metricsrelay.WireAnthropic {
+			t.Errorf("wire order = %q, want [%q %q]",
+				[]string{v.Overview.Sections[0].Wire, v.Overview.Sections[1].Wire},
+				metricsrelay.WireOpenAI, metricsrelay.WireAnthropic)
+		}
+		if v.Overview.Stopped != 0 {
+			t.Errorf("Stopped = %d, want 0", v.Overview.Stopped)
+		}
+
+		dev := v.Overview.Sections[0].Dev
+		if dev.Class != metricsrelay.ClassDev || dev.Eligible != 1 || dev.Dry != 1 || dev.Expired != 1 || dev.Waiting != 0 {
+			t.Errorf("openai dev = %+v, want 1 eligible · 1 dry · 1 expired, 0 waiting", dev)
+		}
+		if dev.Model != "m-open" || dev.Fallback || dev.Badge != "b-run" || dev.WaitingTip != "tier1: 0 · tier2: 0 · tier3: 0" {
+			t.Errorf("openai dev model/badge/tip = (%q, %v, %q, %q), want (m-open, false, b-run, tier1: 0 · tier2: 0 · tier3: 0)",
+				dev.Model, dev.Fallback, dev.Badge, dev.WaitingTip)
+		}
+		rev := v.Overview.Sections[0].Reviewer
+		if rev.Class != metricsrelay.ClassReviewer || rev.Eligible != 1 || rev.Dry != 0 || rev.Expired != 0 || rev.Waiting != 0 {
+			t.Errorf("openai reviewer = %+v, want 1 eligible", rev)
+		}
+		if rev.Model != "m-rev" || rev.Fallback || rev.Badge != "b-run" {
+			t.Errorf("openai reviewer model/badge = (%q, %v, %q), want (m-rev, false, b-run)", rev.Model, rev.Fallback, rev.Badge)
+		}
+		for _, cell := range []uiPoolClassView{v.Overview.Sections[1].Dev, v.Overview.Sections[1].Reviewer} {
+			if cell.Eligible != 0 || cell.Dry != 0 || cell.Expired != 0 || cell.Waiting != 0 {
+				t.Errorf("anthropic %s cell = %+v, want all zero", cell.Class, cell)
+			}
+			wantFallback := cell.Class == metricsrelay.ClassReviewer
+			if cell.Model != "" || cell.Fallback != wantFallback || cell.Badge != "b-idle" {
+				t.Errorf("anthropic %s = (%q, %v, %q), want (—, %v, b-idle): an empty reviewer scan falls to dev even with no entries", cell.Class, cell.Model, cell.Fallback, cell.Badge, wantFallback)
+			}
+		}
+	})
+
+	t.Run("a class listing models but serving none keeps its model and the fail badge", func(t *testing.T) {
+		h := newKeysHarness(t)
+		enrollKey(t, h, "kd", func(k *metricsrelay.ManagedKey) {
+			k.Wire = metricsrelay.WireOpenAI
+			k.Models = []string{"m-dry"}
+			k.DryKind = metricsrelay.DryTransient
+		})
+		enrollKey(t, h, "ke", func(k *metricsrelay.ManagedKey) {
+			k.Wire = metricsrelay.WireOpenAI
+			k.Models = []string{"m-exp"}
+			exp := time.Now().Add(-time.Hour)
+			k.ExpiresAt = &exp
+		})
+		v := h.s.keysView()
+		dev := v.Overview.Sections[0].Dev
+		if dev.Eligible != 0 || dev.Dry != 1 || dev.Expired != 1 {
+			t.Errorf("dev = %+v, want 0 eligible · 1 dry · 1 expired", dev)
+		}
+		if dev.Model != "m-dry" || dev.Fallback || dev.Badge != "b-fail" {
+			t.Errorf("dev = (%q, %v, %q), want (m-dry, false, b-fail): a class listing models pins its model while its badge shows the waiting face", dev.Model, dev.Fallback, dev.Badge)
+		}
+	})
+
+	t.Run("the reviewer class that commits to no model falls to dev", func(t *testing.T) {
+		h := newKeysHarness(t)
+		enrollKey(t, h, "or-empty", func(k *metricsrelay.ManagedKey) {
+			k.Wire = metricsrelay.WireOpenAI
+			k.RoleClass = metricsrelay.ClassReviewer
+			// eligible (serves everything) but commits to no model.
+		})
+		enrollKey(t, h, "od-model", func(k *metricsrelay.ManagedKey) {
+			k.Wire = metricsrelay.WireOpenAI
+			k.Models = []string{"m-dev"}
+		})
+		v := h.s.keysView()
+		rev := v.Overview.Sections[0].Reviewer
+		if rev.Eligible != 1 || rev.Model != "m-dev" || !rev.Fallback || rev.Badge != "b-run" {
+			t.Errorf("reviewer = %+v, want 1 eligible, the dev class's model, the → dev fallback, b-run", rev)
+		}
+		dev := v.Overview.Sections[0].Dev
+		if dev.Fallback || dev.Model != "m-dev" {
+			t.Errorf("dev = %+v, want no fallback and its own model", dev)
+		}
+	})
+
+	t.Run("the hold depth and per-tier title aggregate synthetically", func(t *testing.T) {
+		h := newKeysHarness(t)
+		rows := []uiKeyRow{
+			{Wire: metricsrelay.WireOpenAI, Class: metricsrelay.ClassDev, Tier: 1, HoldCount: 4},
+			{Wire: metricsrelay.WireOpenAI, Class: metricsrelay.ClassDev, Tier: 2, HoldCount: 2},
+			{Wire: metricsrelay.WireOpenAI, Class: metricsrelay.ClassDev, Tier: 3, HoldCount: 1},
+			{Wire: metricsrelay.WireOpenAI, Class: metricsrelay.ClassReviewer, Tier: 1, HoldCount: 9},
+		}
+		dev := poolClassView(h.s, rows, metricsrelay.WireOpenAI, metricsrelay.ClassDev, time.Now())
+		if dev.Waiting != 7 || dev.WaitingTip != "tier1: 4 · tier2: 2 · tier3: 1" {
+			t.Errorf("dev = %+v, want waiting 7 and tip tier1: 4 · tier2: 2 · tier3: 1", dev)
+		}
+		rev := poolClassView(h.s, rows, metricsrelay.WireOpenAI, metricsrelay.ClassReviewer, time.Now())
+		if rev.Waiting != 9 || rev.WaitingTip != "tier1: 9 · tier2: 0 · tier3: 0" {
+			t.Errorf("reviewer = %+v, want waiting 9 and tip tier1: 9 · tier2: 0 · tier3: 0", rev)
+		}
+	})
+
+	t.Run("badge faces: all dry or expired fails, an empty class idles", func(t *testing.T) {
+		h := newKeysHarness(t)
+		rows := []uiKeyRow{
+			{Wire: metricsrelay.WireAnthropic, Class: metricsrelay.ClassDev, DryKind: metricsrelay.DryTransient},
+			{Wire: metricsrelay.WireAnthropic, Class: metricsrelay.ClassDev, Expired: true},
+		}
+		dry := poolClassView(h.s, rows, metricsrelay.WireAnthropic, metricsrelay.ClassDev, time.Now())
+		if dry.Eligible != 0 || dry.Dry != 1 || dry.Expired != 1 || dry.Badge != "b-fail" {
+			t.Errorf("dry = %+v, want 0 eligible · 1 dry · 1 expired, b-fail", dry)
+		}
+		empty := poolClassView(h.s, rows, metricsrelay.WireAnthropic, metricsrelay.ClassReviewer, time.Now())
+		if empty.Eligible != 0 || empty.Dry != 0 || empty.Expired != 0 || empty.Waiting != 0 ||
+			empty.Model != "" || !empty.Fallback || empty.Badge != "b-idle" {
+			t.Errorf("empty reviewer = %+v, want all zero, b-idle, no model, the → dev fallback", empty)
+		}
+	})
+
+	t.Run("the rendered strip carries the cells and the stopped footer", func(t *testing.T) {
+		h := newKeysHarness(t)
+		enrollKey(t, h, "od-live", func(k *metricsrelay.ManagedKey) {
+			k.Wire = metricsrelay.WireOpenAI
+			k.Models = []string{"m-open"}
+		})
+		enrollKey(t, h, "or-none", func(k *metricsrelay.ManagedKey) {
+			k.Wire = metricsrelay.WireOpenAI
+			k.RoleClass = metricsrelay.ClassReviewer
+		})
+		page := h.get(t, "/keys")
+		for _, want := range []string{
+			"openai", "anthropic", "dev", "reviewer",
+			"m-open", "—",
+			"0 eligible · 0 dry · 0 expired",
+			"stopped: 0",
+			"title=\"tier1: 0 · tier2: 0 · tier3: 0\"",
+		} {
+			if !strings.Contains(page, want) {
+				t.Errorf("the strip lost %q:\n%s", want, page)
+			}
+		}
+	})
+
+	t.Run("the not-wired face omits the strip", func(t *testing.T) {
+		bare := bareKeysHarness(t)
+		if got := bare.s.keysView(); !got.NotWired || len(got.Overview.Sections) != 0 {
+			t.Errorf("keysView(memory mode) = %+v, want NotWired and no sections", got)
+		}
+		page := bare.get(t, "/keys")
+		if strings.Contains(page, "tier1:") || strings.Contains(page, "eligible") {
+			t.Errorf("the not-wired page rendered the strip:\n%s", page)
+		}
+		if !strings.Contains(page, "not wired") {
+			t.Errorf("the not-wired face is missing:\n%s", page)
+		}
+	})
+
+	t.Run("degraded renders the waiting cells as dashes", func(t *testing.T) {
+		h := newKeysHarness(t)
+		enrollKey(t, h, "od-live", func(k *metricsrelay.ManagedKey) {
+			k.Wire = metricsrelay.WireOpenAI
+			k.Models = []string{"m-open"}
+		})
+		h.s.pool = nil // relay runtime down: the store renders alone
+		v := h.s.keysView()
+		if !v.Degraded || len(v.Overview.Sections) != 2 {
+			t.Errorf("keysView(degraded) = %+v, want degraded with both wire sections", v)
+		}
+		if v.Overview.Sections[0].Dev.Model != "m-open" {
+			t.Errorf("degraded dev model = %q, want m-open — the model read is store-backed and survives", v.Overview.Sections[0].Dev.Model)
+		}
+		page := h.get(t, "/keys")
+		if !strings.Contains(page, "— waiting") {
+			t.Errorf("the degraded strip did not dash the waiting cells:\n%s", page)
+		}
+	})
+
+	t.Run("the locked face keeps the banner above the strip", func(t *testing.T) {
+		// SetPassword on the live handle re-unlocks it (store.go:271-274);
+		// Locked() is the boot face, reached only by reopening a sealed db
+		// without the password — newAuthKeysHarness(t, "") does exactly that.
+		h := newAuthKeysHarness(t, "")
+		v := h.s.keysView()
+		if !v.Locked || len(v.Overview.Sections) != 2 {
+			t.Errorf("keysView(locked) = %+v, want Locked with both wire sections", v)
+		}
+		for _, w := range v.Overview.Sections {
+			for _, cell := range []uiPoolClassView{w.Dev, w.Reviewer} {
+				if cell.Model != "" || cell.Badge != "b-idle" || cell.Eligible != 0 || cell.Dry != 0 || cell.Expired != 0 || cell.Waiting != 0 {
+					t.Errorf("locked %s %s cell = %+v, want zero counts, b-idle, no model", w.Wire, cell.Class, cell)
+				}
+			}
+		}
+		page := h.get(t, "/keys")
+		if !strings.Contains(page, "tier1:") {
+			t.Errorf("the locked page dropped the strip:\n%s", page)
+		}
+		if !strings.Contains(page, "Key store locked") {
+			t.Errorf("the locked banner is missing:\n%s", page)
+		}
+	})
+}

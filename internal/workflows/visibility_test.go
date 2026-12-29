@@ -280,6 +280,124 @@ func TestQuotaHeartbeatStampsStarved(t *testing.T) {
 	env.AssertExpectations(t)
 }
 
+// TestQuotaHeartbeatUnknownPoolStampsWaiting pins the absorbed fix: an
+// exhaustion hit whose pool state is unknown (the worker never enrolled in
+// the relay pool, or no relay root answers OK and decodable) runs the same
+// hourly heartbeat but stamps StatusWaiting — stamping starved would be a
+// bogus verdict on evidence of nothing. Same cadence, same budget, same
+// wakeup race; only the visible stamp changes. The pool-liveness activity
+// itself is not an error on the unknown face, so it returns unknown with a
+// nil error instead of failing the task.
+func TestQuotaHeartbeatUnknownPoolStampsWaiting(t *testing.T) {
+	env := newTestEnv(t)
+	stubWorktree(t, env)
+
+	env.RegisterActivity(activities.RelayPoolLivenessActivity)
+	env.OnActivity(activities.RelayPoolLivenessActivity, mock.Anything, mock.Anything).
+		Return(activities.RelayPoolUnknown, nil)
+
+	var calls int
+	env.OnActivity(activities.RunJailedAgentActivity, mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) { calls++ }).
+		Return(func(ctx context.Context, in activities.AgentRunInput) (activities.AgentRunResult, error) {
+			if calls == 1 {
+				return activities.AgentRunResult{}, errTypedExhaustedStub
+			}
+			return activities.AgentRunResult{Text: "done"}, nil
+		})
+
+	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{{Approved: true}}}
+	rev.record()
+	stubTestPhase(env)
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("wings/issue-42-1", nil).Once()
+
+	// The first agent round exhausts the API and the run enters its hourly
+	// sleep; read the attributes mid-sleep, then wake it 45 minutes in.
+	var mid visSnapshot
+	env.RegisterDelayedCallback(func() {
+		val, err := env.QueryWorkflow("vis")
+		if err != nil {
+			t.Errorf("mid-heartbeat vis query: %v", err)
+		} else if err := val.Get(&mid); err != nil {
+			t.Errorf("decode mid-heartbeat vis snapshot: %v", err)
+		}
+	}, 30*time.Minute)
+	env.RegisterDelayedCallback(func() { env.SignalWorkflow("wakeup", "") }, 45*time.Minute)
+
+	final := runVisProbe(t, env, baseInput(), FeatureDevWorkflow)
+
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	if mid.Status != string(StatusWaiting) {
+		t.Errorf("mid-heartbeat WingsStatus = %q, want %q — unknown pool state waits, it never starves", mid.Status, StatusWaiting)
+	}
+	if !mid.HasLast {
+		t.Error("mid-heartbeat LastActivityAt absent, want the run-start stamp")
+	}
+	if final.Status != string(StatusRunning) {
+		t.Errorf("final WingsStatus = %q, want %q after the wakeup", final.Status, StatusRunning)
+	}
+	if !final.LastAt.After(mid.LastAt) {
+		t.Errorf("final LastActivityAt %v not after the mid-heartbeat stamp %v — the resumed round must refresh it", final.LastAt, mid.LastAt)
+	}
+	env.AssertExpectations(t)
+}
+
+// TestQuotaHeartbeatDryPoolStampsStarved pins that the dry face is
+// unchanged: a decoded /status showing a managed wire at live == 0 still
+// stamps StatusStarved on the hourly heartbeat — only the unknown face
+// stopped stamping starved.
+func TestQuotaHeartbeatDryPoolStampsStarved(t *testing.T) {
+	env := newTestEnv(t)
+	stubWorktree(t, env)
+
+	env.RegisterActivity(activities.RelayPoolLivenessActivity)
+	env.OnActivity(activities.RelayPoolLivenessActivity, mock.Anything, mock.Anything).
+		Return(activities.RelayPoolDry, nil)
+
+	var calls int
+	env.OnActivity(activities.RunJailedAgentActivity, mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) { calls++ }).
+		Return(func(ctx context.Context, in activities.AgentRunInput) (activities.AgentRunResult, error) {
+			if calls == 1 {
+				return activities.AgentRunResult{}, errTypedExhaustedStub
+			}
+			return activities.AgentRunResult{Text: "done"}, nil
+		})
+
+	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{{Approved: true}}}
+	rev.record()
+	stubTestPhase(env)
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("wings/issue-42-1", nil).Once()
+
+	var mid visSnapshot
+	env.RegisterDelayedCallback(func() {
+		val, err := env.QueryWorkflow("vis")
+		if err != nil {
+			t.Errorf("mid-heartbeat vis query: %v", err)
+		} else if err := val.Get(&mid); err != nil {
+			t.Errorf("decode mid-heartbeat vis snapshot: %v", err)
+		}
+	}, 30*time.Minute)
+	env.RegisterDelayedCallback(func() { env.SignalWorkflow("wakeup", "") }, 45*time.Minute)
+
+	final := runVisProbe(t, env, baseInput(), FeatureDevWorkflow)
+
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	if mid.Status != string(StatusStarved) {
+		t.Errorf("mid-heartbeat WingsStatus = %q, want %q — a dry pool still starves", mid.Status, StatusStarved)
+	}
+	if final.Status != string(StatusRunning) {
+		t.Errorf("final WingsStatus = %q, want %q after the wakeup", final.Status, StatusRunning)
+	}
+	env.AssertExpectations(t)
+}
+
 // TestCotProgressSignalName pins the wire name: the worker's jailed rounds
 // and the run workflow are separate deployables, and the signal name is
 // their contract — the same way searchattrs_test pins the attribute names.

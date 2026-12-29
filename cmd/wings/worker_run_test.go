@@ -405,24 +405,27 @@ func TestRunWorkerManagedBootShadowsReviewerEndpoint(t *testing.T) {
 		Metrics: config.MetricsConfig{Enabled: boolPtr(true), RelayPort: port},
 	}
 
-	// The shadowed boot: the alert prints and both endpoint exports are
-	// gone — the model export rides (it keeps the relay path usable).
+	// The managed boot: reviewer env stays exported (url/key/model ride
+	// from config's provider.reviewer) and no reviewer shadow ALERT prints
+	// — reviewer rounds try provider.reviewer first and fall back to the
+	// pool on failure; runWorker does not shadow the endpoint.
 	out := captureStdout(t, func() {
 		if err := runWorker(managed, ""); err == nil {
 			t.Fatal("runWorker with an empty task queue should fail worktree preflight, got nil")
 		}
 	})
-	if !strings.Contains(out, "ALERT") || !strings.Contains(out, "provider.reviewer.url/key") ||
-		!strings.Contains(out, "dev-class keys serve review rounds") {
-		t.Errorf("boot output %q, want the alert naming the shadowed config and the fallback rule", out)
+	if strings.Contains(out, "ALERT") {
+		t.Errorf("managed boot output %q, want no reviewer shadow alert", out)
 	}
-	for _, name := range []string{config.ProviderReviewerURLEnv, config.ProviderReviewerKeyEnv} {
-		if got := os.Getenv(name); got != "" {
-			t.Errorf("%s = %q after a managed boot, want the shadowed export omitted", name, got)
+	want := map[string]string{
+		config.ProviderReviewerURLEnv:   "https://reviewer.example",
+		config.ProviderReviewerKeyEnv:   "sk-reviewer",
+		config.ProviderReviewerModelEnv: "qwen3-review",
+	}
+	for name, wantVal := range want {
+		if got := os.Getenv(name); got != wantVal {
+			t.Errorf("%s = %q after a managed boot, want %q", name, got, wantVal)
 		}
-	}
-	if got := os.Getenv(config.ProviderReviewerModelEnv); got != "qwen3-review" {
-		t.Errorf("%s = %q after a managed boot, want the model export riding", config.ProviderReviewerModelEnv, got)
 	}
 
 	// A model-only reviewer override is no shadow: silent, and the export

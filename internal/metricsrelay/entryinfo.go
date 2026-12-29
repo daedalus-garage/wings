@@ -84,7 +84,7 @@ func (r *Relay) serveEntryInfo(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	now := time.Now()
-	model := classEntryModel(keys, class, now)
+	model := ClassEntryModel(keys, class, now)
 	if model == "" && class == ClassReviewer {
 		// The reviewer class pinned nothing: no entry of it lists a
 		// model — the models-based, availability-blind cannot-serve
@@ -94,35 +94,78 @@ func (r *Relay) serveEntryInfo(w http.ResponseWriter, req *http.Request) {
 		// scan answers instead — exactly the entries acquire's fallback
 		// widens to; dev never falls the other way.
 		log.Printf("metricsrelay: pool: reviewer class on wire %s cannot serve any model — the dev class's model stages for review rounds", wire)
-		model = classEntryModel(keys, ClassDev, now)
+		model = ClassEntryModel(keys, ClassDev, now)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{"model": model})
 }
 
-// classEntryModel pins one class's model off the wire's entries (alias
+// ClassEntryModel pins one class's model off the wire's entries (alias
 // order): the first entry of the class that is eligible (the acquire
 // pre-flight's availability half — enabled, not dry, not expired) and
-// lists models answers that list's first model. When no entry of the
-// class is eligible but some list models, the first listing entry's
-// model answers anyway: the class owns the model even while all of its
-// entries are temporarily unavailable, and staging it hands the round to
-// acquire's D18 waiting face rather than silently re-routing the round
-// onto another class's models. An entry with an empty models list serves
-// everything and commits to no model, so it passes (its model would be
-// the empty string, which stages nothing anyway). "" when the class
-// commits to no model at all — the fallback trigger's shape.
-func classEntryModel(keys []ManagedKey, class string, now time.Time) string {
-	listing := ""
+// lists models answers that list's first model. It mirrors acquire's
+// dry-fallback trigger through the shared classDryFallback helper: when
+// the class lists a model and every serving entry is dry (DryKind != ""),
+// staging answers the fallback class's model so it matches the class
+// acquire serves — unless the fallback class commits to no model itself
+// (an empty scan), in which case this class's own listing model pins and
+// the round waits on this class's face. Disabled or expired entries that
+// list the model keep the class scoped and hand the round to acquire's D18
+// waiting face rather than silently re-routing onto another class's models.
+// An entry with an empty models list serves everything and commits to no
+// model, so it passes (its model would be the empty string, which stages
+// nothing anyway). "" when the class commits to no model at all — the
+// fallback trigger's shape.
+func ClassEntryModel(keys []ManagedKey, class string, now time.Time) string {
+	return classEntryModel(keys, class, "", now)
+}
+
+// classEntryModel is the shared model scan behind /pool/entry-info staging.
+// class is the class to scan; fallback is the class the scan already fell
+// back from, which prevents ping-ponging when both classes are dry. When
+// the class lists a model and every serving entry is dry, staging answers
+// the fallback class's model so it matches acquire — unless the other
+// class commits to no model itself (its scan is empty), in which case this
+// class's own listing model stands and the round waits on this class's
+// face — and unless the fallback class's model is one this class does not
+// serve itself: a staged model the requesting class cannot serve parks fast
+// on acquire's model-miss face (the cannot-serve widen is reviewer-only,
+// and classServes(classed, m) is exactly the shape the dry widen pays off
+// on), so adoption is gated and this class's listing model stands instead.
+// Otherwise it answers this class's model (the eligible entry first, then
+// the first listing entry when none is eligible right now).
+func classEntryModel(keys []ManagedKey, class, fallback string, now time.Time) string {
+	classed := make([]*ManagedKey, 0, len(keys))
 	for i := range keys {
-		if !classMatches(&keys[i], class) || len(keys[i].Models) == 0 {
-			continue
+		if classMatches(&keys[i], class) && len(keys[i].Models) > 0 {
+			classed = append(classed, &keys[i])
 		}
-		if entryEligible(&keys[i], keys[i].Models[0], now) {
-			return keys[i].Models[0]
+	}
+	if len(classed) == 0 {
+		return ""
+	}
+	for _, k := range classed {
+		if entryEligible(k, k.Models[0], now) {
+			return k.Models[0]
 		}
-		if listing == "" {
-			listing = keys[i].Models[0]
+	}
+	listing := classed[0].Models[0]
+	if other, dry := classDryFallback(classed, listing, class); dry && other != fallback {
+		// The other class may itself commit to no model (empty scan → ""):
+		// then this class's own listing model is the answer. Acquire ends on
+		// this class's waiting face, so staging must pin its listing model
+		// rather than stage "" and send the round to the loud provider
+		// refusal. The other != fallback guard above still prevents
+		// ping-pong when both classes are dry.
+		//
+		// Adopt the other class's model only when this class serves it too:
+		// a staged model the requested class cannot serve parks fast on
+		// acquire's model-miss face — the cannot-serve widen is reviewer-
+		// only, so a dev ask has no backstop — and classServes(classed, m)
+		// is exactly the shape the dry widen pays off on. Staged models stay
+		// servable for the class acquire stages them for (pool.go:853-855).
+		if m := classEntryModel(keys, other, class, now); m != "" && classServes(classed, m) {
+			return m
 		}
 	}
 	return listing

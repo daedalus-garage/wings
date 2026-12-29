@@ -50,11 +50,26 @@ import (
 	"go.temporal.io/sdk/activity"
 )
 
-// RelayPoolLivenessActivity reads the relay's replay-safe pool summary. It
-// deliberately fails closed: an unavailable or pre-pool relay means the
-// workflow keeps its hourly exhaustion heartbeat rather than guessing that
-// capacity exists.
-func RelayPoolLivenessActivity(ctx context.Context) (bool, error) {
+// RelayPoolLiveness is the tri-state RelayPoolLivenessActivity answers:
+// live, dry, or unknown. Unknown is a result value — the worker is not
+// enrolled in the pool (no WINGS_MANAGED_WIRES) or the relay's /status is
+// unreachable, non-200, or undecodable — not an activity failure, so it
+// must not surface as ACTIVITY_TASK_FAILED history noise.
+type RelayPoolLiveness string
+
+const (
+	RelayPoolLive    RelayPoolLiveness = "live"
+	RelayPoolDry     RelayPoolLiveness = "dry"
+	RelayPoolUnknown RelayPoolLiveness = "unknown"
+)
+
+// RelayPoolLivenessActivity reads the relay's replay-safe pool summary and
+// answers the tri-state: live when every managed wire's pool reports live
+// capacity, dry when a decoded /status shows a managed wire at live == 0,
+// and unknown when the worker is not pool-enrolled or no relay root answers
+// OK and decodable. Unknown is a result value, not an activity error: a
+// missing enrollment or an unreachable relay is not a failed activity.
+func RelayPoolLivenessActivity(ctx context.Context) (RelayPoolLiveness, error) {
 	type poolState struct {
 		Live int `json:"live"`
 	}
@@ -68,7 +83,7 @@ func RelayPoolLivenessActivity(ctx context.Context) (bool, error) {
 		}
 	}
 	if len(managed) == 0 {
-		return false, nil
+		return RelayPoolUnknown, nil
 	}
 	client := &http.Client{Timeout: 5 * time.Second}
 	for _, root := range []string{envLookup(os.Environ(), config.MetricsRelayAnthropicEnv), envLookup(os.Environ(), config.MetricsRelayOpenAIEnv)} {
@@ -95,6 +110,8 @@ func RelayPoolLivenessActivity(ctx context.Context) (bool, error) {
 		if resp.StatusCode != http.StatusOK || decodeErr != nil {
 			continue
 		}
+		// A decoded /status is decision-relevant: every managed wire live
+		// → live; any managed wire at live == 0 → dry.
 		allLive := true
 		for _, wire := range managed {
 			if doc.Pools[wire].Live == 0 {
@@ -103,10 +120,11 @@ func RelayPoolLivenessActivity(ctx context.Context) (bool, error) {
 			}
 		}
 		if allLive {
-			return true, nil
+			return RelayPoolLive, nil
 		}
+		return RelayPoolDry, nil
 	}
-	return false, nil
+	return RelayPoolUnknown, nil
 }
 
 // metricsRoundEnv selects and stages the round's capture path: the

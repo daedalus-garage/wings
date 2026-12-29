@@ -51,6 +51,12 @@ type uiKeysView struct {
 	// face: no box exists, and the set-password affordance renders.
 	Locked     bool
 	NoPassword bool
+	// Overview is the pool-health summary strip at the top of the polled
+	// region: per wire × class sections plus the stopped-FIFO count. Built
+	// from Rows alone — eligible/dry/expired/waiting counts, the per-tier
+	// hover title, the health badge, and the serving model the entry-info
+	// surface stages for the class — with zero new store or pool reads.
+	Overview uiPoolOverview
 }
 
 // uiKeyAuth is the Keys tab's password face, rendered outside the polled
@@ -122,6 +128,34 @@ type uiStopRow struct {
 	At       string
 }
 
+// uiPoolClassView is one wire×class cell of the pool-health overview strip.
+type uiPoolClassView struct {
+	Class      string // "dev" or "reviewer"
+	Model      string // serving model the entry-info surface stages, or "" when none
+	Fallback   bool   // → dev: the reviewer's own scan committed to no model
+	Badge      string // b-run / b-fail / b-idle
+	Eligible   int
+	Dry        int
+	Expired    int
+	Waiting    int    // hold-queue depth, summed across the class's entries
+	WaitingTip string // hover title: tier1: N · tier2: N · tier3: N
+}
+
+// uiPoolWireView is one wire's section of the strip: dev and reviewer
+// cells side by side (single column below sm).
+type uiPoolWireView struct {
+	Wire     string
+	Dev      uiPoolClassView
+	Reviewer uiPoolClassView
+}
+
+// uiPoolOverview is the pool-health summary strip's view model: the wire
+// sections and the right-aligned stopped-FIFO count.
+type uiPoolOverview struct {
+	Sections []uiPoolWireView
+	Stopped  int
+}
+
 // keyUsageFold is one consumer's ledger fold: calls, tokens, and the
 // render-time cost of the priced models (Priced gates the cost cell — an
 // unpriced consumer renders the dash, never a zero).
@@ -152,9 +186,19 @@ func (s *uiServer) keysView() uiKeysView {
 	// The locked face: every credential read refuses (the master key is
 	// wrapped away in the box), so the tables have nothing to fold — the
 	// banner explains and the unlock field (frag_key_auth, outside the
-	// poll) is the way back in.
+	// poll) is the way back in. The strip still renders (banner above
+	// strip): its sections build from zero rows, so on a sealed store they
+	// read model "—", badges idle, and zero holds.
 	if s.mstore.Locked() {
-		return uiKeysView{Locked: true}
+		v := uiKeysView{Locked: true, Degraded: s.pool == nil, NoPassword: !s.mstore.HasPassword()}
+		v.Overview = uiPoolOverview{Stopped: len(v.Stops)}
+		for _, wire := range []string{metricsrelay.WireOpenAI, metricsrelay.WireAnthropic} {
+			w := uiPoolWireView{Wire: wire}
+			w.Dev = uiPoolClassView{Class: metricsrelay.ClassDev, Badge: "b-idle", WaitingTip: "tier1: 0 · tier2: 0 · tier3: 0"}
+			w.Reviewer = uiPoolClassView{Class: metricsrelay.ClassReviewer, Badge: "b-idle", WaitingTip: "tier1: 0 · tier2: 0 · tier3: 0"}
+			v.Overview.Sections = append(v.Overview.Sections, w)
+		}
+		return v
 	}
 	now := time.Now()
 	v := uiKeysView{Degraded: s.pool == nil, NoPassword: !s.mstore.HasPassword()}
@@ -286,6 +330,19 @@ func (s *uiServer) keysView() uiKeysView {
 		}
 		v.Seats = append(v.Seats, row)
 	}
+	// Pool-health overview strip: per wire × class, aggregated from the
+	// rows already built (eligible/dry/expired/waiting counts, per-tier
+	// hover title, health badge) plus the serving model the entry-info
+	// surface stages for the class — one ClassEntryModel call per cell,
+	// reusing the exact staging semantics instead of duplicating them.
+	overview := uiPoolOverview{Stopped: len(v.Stops)}
+	for _, wire := range []string{metricsrelay.WireOpenAI, metricsrelay.WireAnthropic} {
+		w := uiPoolWireView{Wire: wire}
+		w.Dev = poolClassView(s, v.Rows, wire, metricsrelay.ClassDev, now)
+		w.Reviewer = poolClassView(s, v.Rows, wire, metricsrelay.ClassReviewer, now)
+		overview.Sections = append(overview.Sections, w)
+	}
+	v.Overview = overview
 	return v
 }
 
@@ -332,6 +389,82 @@ func keyStatusNote(k *metricsrelay.ManagedKey, now time.Time) string {
 		return "expires " + k.ExpiresAt.Local().Format("2006-01-02 15:04")
 	}
 	return ""
+}
+
+// poolClassView aggregates one wire×class cell of the pool-health overview
+// strip from the rows already built: eligible/dry/expired counts (the
+// acquire pre-flight's availability half — enabled, not dry, not expired),
+// the hold-queue depth with its per-tier hover title, the health badge, and
+// the serving model the entry-info surface stages for the class.
+func poolClassView(s *uiServer, rows []uiKeyRow, wire, class string, now time.Time) uiPoolClassView {
+	c := uiPoolClassView{Class: class}
+	hasEntry := false
+	allDryOrExpired := false
+	var eligible, dry, expired, waiting, tier1, tier2, tier3 int
+	for i := range rows {
+		r := &rows[i]
+		if r.Wire != wire || r.Class != class {
+			continue
+		}
+		if !hasEntry {
+			allDryOrExpired = true // tentatively: every entry so far is dry or expired
+			hasEntry = true
+		}
+		if r.DryKind == "" && !r.Expired {
+			allDryOrExpired = false // neither dry nor expired defeats "all dry or expired"
+		}
+		if r.Enabled && r.DryKind == "" && !r.Expired {
+			eligible++
+		} else if r.DryKind != "" {
+			dry++
+		} else if r.Expired {
+			expired++
+		}
+		waiting += r.HoldCount
+		switch r.Tier {
+		case 1:
+			tier1 += r.HoldCount
+		case 2:
+			tier2 += r.HoldCount
+		case 3:
+			tier3 += r.HoldCount
+		}
+	}
+	c.Eligible = eligible
+	c.Dry = dry
+	c.Expired = expired
+	c.Waiting = waiting
+	c.WaitingTip = fmt.Sprintf("tier1: %d · tier2: %d · tier3: %d", tier1, tier2, tier3)
+	switch {
+	case eligible > 0:
+		c.Badge = "b-run"
+	case hasEntry && allDryOrExpired:
+		c.Badge = "b-fail"
+	default:
+		c.Badge = "b-idle"
+	}
+	c.Model, c.Fallback = classServingModel(s, wire, class, now)
+	return c
+}
+
+// classServingModel returns the serving model the /pool/entry-info surface
+// stages for one wire×class, mirroring serveEntryInfo's reviewer→dev
+// fallback: a reviewer class that commits to no model stages the dev
+// class's model instead and is flagged as a fallback.
+func classServingModel(s *uiServer, wire, class string, now time.Time) (string, bool) {
+	keys, err := s.mstore.KeysForWire(wire)
+	if err != nil {
+		return "", false
+	}
+	model := metricsrelay.ClassEntryModel(keys, class, now)
+	if class == metricsrelay.ClassReviewer && model == "" {
+		// serveEntryInfo applies the fallback unconditionally on an empty
+		// reviewer scan (staging "" when dev is also empty): the badge
+		// renders on the same trigger, even when the dev scan commits no
+		// model.
+		return metricsrelay.ClassEntryModel(keys, metricsrelay.ClassDev, now), true
+	}
+	return model, false
 }
 
 // humanizeIn renders a wait until a stated boundary the way the status
