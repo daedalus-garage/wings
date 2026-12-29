@@ -5438,15 +5438,19 @@ func TestFeatureDevWorkflowNoDeliveryStrikeRetries(t *testing.T) {
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("workflow error: %v", err)
 	}
-	// Strike one (the bare no-delivery kill) retried the review; the
-	// retried round's marker-less verdict drove one fix round, and the
-	// next review approved — three reviewer dispatches in all, and the
-	// strike never reached the park bound.
-	if len(rev.inputs) != 3 {
-		t.Errorf("reviewer ran %d times, want 3 (bare no-delivery strike, the retried marker-less round, the approving round)", len(rev.inputs))
+	// Strike one (the bare no-delivery kill) retried the review inside
+	// codeReviewLoop; the retried round's marker-less verdict drove one
+	// fix round, then codeReviewLoop's approving round broke out, and the
+	// test-phase suite review approved again — four reviewer dispatches
+	// in all (the green branch gates the implementation review before the
+	// suite review), and three agent rounds (implement, tests, one fix
+	// round; no second tests round because the suite review approves on
+	// its first look).
+	if len(rev.inputs) != 4 {
+		t.Errorf("reviewer ran %d times, want 4 (bare no-delivery strike, the retried marker-less round, the codeReviewLoop approval, the suite review approval)", len(rev.inputs))
 	}
-	if len(rec.inputs) != 4 {
-		t.Errorf("agent ran %d times, want 4 (implement, tests, one fix round, tests again)", len(rec.inputs))
+	if len(rec.inputs) != 3 {
+		t.Errorf("agent ran %d times, want 3 (implement, tests, one fix round)", len(rec.inputs))
 	}
 	var branch string
 	if err := env.GetWorkflowResult(&branch); err != nil {

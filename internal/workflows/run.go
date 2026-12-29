@@ -1809,11 +1809,20 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 			return result, r.park(fmt.Sprintf("reviewer round stuck (focus %q): %v", focus, err))
 		}
 		if !killed && isAgentNoDelivery(err) {
-			// An un-salvageable no-delivery kill counts a verdictless
-			// strike like any other marker-less round: the activity's
-			// salvage (parse → repair) already ran and produced nothing,
-			// so this round is marker-less. The existing three-strike
-			// park bounds the retry instead of a fresh loop forming.
+			// Split the two no-delivery kill faces on what the activity's
+			// salvage captured: a kill whose envelope carries stranded
+			// prose (NoDeliveryCapturedText != "") parks now and is never
+			// re-run — on this path there is no salvage seat, so the
+			// envelope is inert and the round parks exactly as the
+			// unarmed path would have (fail-open, TINY.md §37). A bare
+			// kill (captured text == "") counts a verdictless strike and
+			// re-dispatches the reviewer, parking at
+			// maxVerdictlessReviews like any other marker-less round —
+			// the strike path TestFeatureDevWorkflowNoDeliveryStrikePark
+			// pins, so it must not regress.
+			if text := activities.NoDeliveryCapturedText(err); text != "" {
+				return result, r.park(fmt.Sprintf("reviewer round killed on a no-delivery watchdog (focus %q): %v", focus, err))
+			}
 			r.verdictlessReviews++
 			r.logger.Warn("Reviewer round killed on a no-delivery watchdog; counting a verdictless strike",
 				"Focus", focus, "ConsecutiveVerdictless", r.verdictlessReviews, "Of", maxVerdictlessReviews)
