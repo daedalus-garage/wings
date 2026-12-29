@@ -105,7 +105,14 @@ CREATE TABLE IF NOT EXISTS managed_keys (
     -- files (-1 reads as the triple's "unknown" percentage).
     quota_window_type TEXT,
     quota_used_percentage REAL NOT NULL DEFAULT -1,
-    quota_reset_timestamp INTEGER
+    quota_reset_timestamp INTEGER,
+    -- The validate verdict (Q1): the row validate action's persisted
+    -- outcome — '' not attempted / 'valid' / 'invalid', with the verdict's
+    -- moment. Postdates the table like the quota triple above: the DEFAULT
+    -- keeps this face fresh-loadable while migrate's guarded ALTERs cover
+    -- standing files.
+    validity TEXT NOT NULL DEFAULT '',
+    validated_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_managed_keys_wire ON managed_keys(wire);
 CREATE TABLE IF NOT EXISTS key_assignments (
@@ -484,6 +491,7 @@ func (s *Store) migrate() error {
 		return err
 	}
 	var hasQwt, hasQup, hasQrt, hasQf, hasSub, hasQw, hasQwa, hasQw2, hasQwa2 bool
+	var hasValidity, hasValidatedAt bool
 	for rows.Next() {
 		var (
 			cid         int
@@ -514,6 +522,10 @@ func (s *Store) migrate() error {
 			hasQw2 = true
 		case "quota_window_anchor_2":
 			hasQwa2 = true
+		case "validity":
+			hasValidity = true
+		case "validated_at":
+			hasValidatedAt = true
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -568,6 +580,16 @@ func (s *Store) migrate() error {
 	}
 	if !hasQwa2 {
 		if _, err := s.db.Exec(`ALTER TABLE managed_keys ADD COLUMN quota_window_anchor_2 TEXT`); err != nil {
+			return err
+		}
+	}
+	if !hasValidity {
+		if _, err := s.db.Exec(`ALTER TABLE managed_keys ADD COLUMN validity TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	if !hasValidatedAt {
+		if _, err := s.db.Exec(`ALTER TABLE managed_keys ADD COLUMN validated_at INTEGER`); err != nil {
 			return err
 		}
 	}
@@ -992,6 +1014,13 @@ type ManagedKey struct {
 	QuotaWindowType     string    // "" = unlimited / no declared window; inferred kind defaults
 	QuotaUsedPercentage float64   // 0–100, -1 when unknown
 	QuotaResetTimestamp time.Time // zero when absent; refreshes only when dry event had none
+	// Validity is the row validate action's persisted verdict (Q1): ""
+	// not attempted, "valid", or "invalid" — written by the keys screen's
+	// validate button, read by the row render on every page load, so the
+	// verdict survives refresh and restart where the pool's in-memory
+	// probe journal does not. ValidatedAt is that verdict's moment.
+	Validity    string
+	ValidatedAt time.Time
 }
 
 // Expired reports whether the entry's D23 expiry has passed — an expired
@@ -1019,7 +1048,7 @@ const managedKeyCols = `alias, wire, role_class, url, key, models, tier, max_wor
 	max_runs, enabled, dry_until, dry_kind, dry_since, last_used, expires_at,
 	created_at, updated_at, quota_format, subscription, quota_window,
 	quota_window_anchor, quota_window_type, quota_used_percentage, quota_reset_timestamp,
-	quota_window_2, quota_window_anchor_2`
+	quota_window_2, quota_window_anchor_2, validity, validated_at`
 
 // NormalizeEntryURL stores what the operator pasted as the base the
 // composition dials (BP-D): one trailing "/" stripped, then — the smart
@@ -1152,6 +1181,17 @@ func (s *Store) PutKey(k ManagedKey) error {
 		}
 		k.QuotaWindowAnchor2 = a
 	}
+	// The validate verdict (Q1): empty is not attempted; the verdict only
+	// ever stores valid/invalid, and an empty verdict never carries a
+	// moment — the same derived coherence the subscription flag keeps.
+	switch k.Validity {
+	case "", "valid", "invalid":
+	default:
+		return fmt.Errorf("managed key %q: validity %q is \"valid\" or \"invalid\" — empty for not attempted", k.Alias, k.Validity)
+	}
+	if k.Validity == "" {
+		k.ValidatedAt = time.Time{}
+	}
 	models, err := json.Marshal(k.Models)
 	if err != nil { // unreachable: []string always marshals
 		return err
@@ -1171,12 +1211,16 @@ func (s *Store) PutKey(k ManagedKey) error {
 	if !k.QuotaResetTimestamp.IsZero() {
 		reset = k.QuotaResetTimestamp.UnixNano()
 	}
+	var validatedAt any
+	if !k.ValidatedAt.IsZero() {
+		validatedAt = k.ValidatedAt.UnixNano()
+	}
 	key, err := s.seal(k.Key)
 	if err != nil {
 		return fmt.Errorf("metricsrelay: managed key %q: %w", k.Alias, err)
 	}
 	_, err = s.db.Exec(`INSERT INTO managed_keys (`+managedKeyCols+`) VALUES
-		(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(alias) DO UPDATE SET
 			wire = excluded.wire, role_class = excluded.role_class, url = excluded.url, key = excluded.key,
 			models = excluded.models, tier = excluded.tier,
@@ -1193,7 +1237,9 @@ func (s *Store) PutKey(k ManagedKey) error {
 			quota_used_percentage = excluded.quota_used_percentage,
 			quota_reset_timestamp = excluded.quota_reset_timestamp,
 			quota_window_2 = excluded.quota_window_2,
-			quota_window_anchor_2 = excluded.quota_window_anchor_2`,
+			quota_window_anchor_2 = excluded.quota_window_anchor_2,
+			validity = excluded.validity,
+			validated_at = excluded.validated_at`,
 		k.Alias, k.Wire, k.RoleClass, k.URL, key, string(models), k.Tier,
 		k.MaxWorkers, k.MaxRuns, boolInt(k.Enabled), unixNano(k.DryUntil),
 		k.DryKind, unixNano(k.DrySince), unixNano(k.LastUsed), exp,
@@ -1201,7 +1247,8 @@ func (s *Store) PutKey(k ManagedKey) error {
 		k.QuotaFormat, boolInt(k.Subscription), k.QuotaWindow,
 		k.QuotaWindowAnchor,
 		k.QuotaWindowType, k.QuotaUsedPercentage, reset,
-		k.QuotaWindow2, k.QuotaWindowAnchor2)
+		k.QuotaWindow2, k.QuotaWindowAnchor2,
+		k.Validity, validatedAt)
 	if err != nil {
 		return fmt.Errorf("metricsrelay: managed key upsert %q: %w", k.Alias, err)
 	}
@@ -1277,11 +1324,12 @@ func (s *Store) scanManagedKey(rows *sql.Rows) (ManagedKey, error) {
 	var qrt sql.NullInt64
 	var qw2 sql.NullString
 	var qwa2 sql.NullString
+	var vAt sql.NullInt64
 	var roleClass string
 	if err := rows.Scan(&k.Alias, &k.Wire, &roleClass, &k.URL, &k.Key, &models, &k.Tier,
 		&k.MaxWorkers, &k.MaxRuns, &enabled, &dryUntil, &k.DryKind,
 		&drySince, &lastUsed, &exp, &created, &updated, &qf, &sub, &qw,
-		&qwa, &qwt, &qup, &qrt, &qw2, &qwa2); err != nil {
+		&qwa, &qwt, &qup, &qrt, &qw2, &qwa2, &k.Validity, &vAt); err != nil {
 		return ManagedKey{}, fmt.Errorf("metricsrelay: managed key scan: %w", err)
 	}
 	k.RoleClass = roleClass
@@ -1312,6 +1360,9 @@ func (s *Store) scanManagedKey(rows *sql.Rows) (ManagedKey, error) {
 		k.QuotaResetTimestamp = time.Unix(0, qrt.Int64)
 	} else {
 		k.QuotaResetTimestamp = time.Time{}
+	}
+	if vAt.Valid {
+		k.ValidatedAt = time.Unix(0, vAt.Int64)
 	}
 	key, err := s.unseal(k.Key)
 	if err != nil {

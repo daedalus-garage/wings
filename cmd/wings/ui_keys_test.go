@@ -690,8 +690,11 @@ func TestKeysTabRenders(t *testing.T) {
 		if !strings.Contains(page, "Relay runtime state unavailable") {
 			t.Errorf("the degraded page lost its note:\n%s", page)
 		}
-		if !strings.Contains(page, "probe: —") {
-			t.Errorf("the degraded probe cell is not the dash:\n%s", page)
+		// The probe journal's status line retired with the validate brief:
+		// no attempt payload renders, degraded or not — the row's validate
+		// button carries the store's verdict instead.
+		if strings.Contains(page, "probe: ") {
+			t.Errorf("the degraded page still renders the retired probe line:\n%s", page)
 		}
 		if strings.Contains(page, "Stopped FIFO") {
 			t.Errorf("the degraded page rendered a runtime FIFO:\n%s", page)
@@ -1054,16 +1057,9 @@ func TestKeysDeleteReenableAndTest(t *testing.T) {
 		}
 	})
 
-	t.Run("the test button answers the verdict fragment", func(t *testing.T) {
-		// The stub answers the probe POST with status and the models GET
-		// with a listing — the two origins the Test button dials.
+	t.Run("the validate button persists the verdict into the row", func(t *testing.T) {
 		newStub := func(status int) string {
 			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/v1/models" {
-					w.Header().Set("Content-Type", "application/json")
-					w.Write([]byte(`{"data":[{"id":"m-a"},{"id":"m-b"}]}`))
-					return
-				}
 				w.WriteHeader(status)
 				w.Write([]byte(`{}`))
 			}))
@@ -1073,30 +1069,74 @@ func TestKeysDeleteReenableAndTest(t *testing.T) {
 		h := newKeysHarness(t)
 		enrollKey(t, h, "k-live", func(k *metricsrelay.ManagedKey) { k.URL = newStub(http.StatusOK) })
 
+		// Not attempted yet: the button renders the plain [validate] copy.
 		page := h.get(t, "/keys")
 		for _, want := range []string{
 			`hx-post="/keys/k-live/test"`,
 			`hx-target="#key-test"`,
+			`>[validate]</button>`,
 		} {
 			if !strings.Contains(page, want) {
-				t.Errorf("the Test button lost its wiring:\n%s", page)
+				t.Errorf("the not-attempted row lost its validate wiring:\n%s", page)
 			}
 		}
-		_, _, body := h.postForm(t, "/keys/k-live/test", url.Values{})
-		if !strings.Contains(body, "key accepted — status <span class=\"mono\">200</span>") ||
-			!strings.Contains(body, `models listing: <span class="mono">m-a, m-b</span>`) {
-			t.Errorf("the test fragment lost its verdict: %s", body)
-		}
 
-		enrollKey(t, h, "k-refused", func(k *metricsrelay.ManagedKey) { k.URL = newStub(http.StatusTooManyRequests) })
-		_, _, body = h.postForm(t, "/keys/k-refused/test", url.Values{})
-		if !strings.Contains(body, "key refused — status <span class=\"mono\">429</span>") ||
-			!strings.Contains(body, "the standing dry state is untouched") {
-			t.Errorf("the refused fragment lost its diagnostic-only wording: %s", body)
+		_, _, body := h.postForm(t, "/keys/k-live/test", url.Values{})
+		if !strings.Contains(body, "validated k-live — valid at ") {
+			t.Errorf("the valid verdict lost its face: %s", body)
 		}
-		// Diagnostic only: the manual 429 never stood the entry down.
-		if got, _, _ := h.store.Key("k-refused"); got.DryKind != "" {
-			t.Errorf("the manual test marked k-refused %q — the dry state is the reprobe loop's", got.DryKind)
+		// No attempt payload: the answer names the verdict alone — the
+		// status stamp and the models listing never print.
+		if strings.Contains(body, "status") || strings.Contains(body, "models listing") {
+			t.Errorf("the verdict fragment still prints the attempt payload: %s", body)
+		}
+		stored, found, err := h.store.Key("k-live")
+		if err != nil || !found {
+			t.Fatalf("read k-live: found %v, err %v", found, err)
+		}
+		if stored.Validity != "valid" || stored.ValidatedAt.IsZero() || !stored.Enabled {
+			t.Errorf("stored verdict = (%q, %v, enabled %v), want valid with its moment and the toggle untouched",
+				stored.Validity, stored.ValidatedAt, stored.Enabled)
+		}
+		// The button reads the stored verdict back on the next page load.
+		page = h.get(t, "/keys")
+		if !strings.Contains(page, `class="btn !px-2 !py-1 text-xs text-emerald-700 dark:text-emerald-400"`) ||
+			!strings.Contains(page, ">[valid]</button>") {
+			t.Errorf("the stored valid verdict's button lost its green face:\n%s", page)
+		}
+	})
+
+	t.Run("an invalid verdict persists, disables, and renders red", func(t *testing.T) {
+		newStub := func(status int) string {
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(status)
+				w.Write([]byte(`{}`))
+			}))
+			t.Cleanup(up.Close)
+			return up.URL
+		}
+		h := newKeysHarness(t)
+		enrollKey(t, h, "k-refused", func(k *metricsrelay.ManagedKey) { k.URL = newStub(http.StatusTooManyRequests) })
+		_, _, body := h.postForm(t, "/keys/k-refused/test", url.Values{})
+		if !strings.Contains(body, "validated k-refused — invalid at ") || !strings.Contains(body, "the standing dry state is untouched") {
+			t.Errorf("the invalid verdict lost its face: %s", body)
+		}
+		stored, found, _ := h.store.Key("k-refused")
+		if !found {
+			t.Fatal("the refused verdict stored nothing")
+		}
+		// Q2: invalid disables only — reversible by edit; the standing dry
+		// state is the reprobe loop's, never the validate's to write.
+		if stored.Validity != "invalid" || stored.Enabled {
+			t.Errorf("stored verdict = (%q, enabled %v), want invalid and disabled", stored.Validity, stored.Enabled)
+		}
+		if stored.DryKind != "" {
+			t.Errorf("the validate marked k-refused %q — the dry state is the reprobe loop's", stored.DryKind)
+		}
+		page := h.get(t, "/keys")
+		if !strings.Contains(page, `class="btn !px-2 !py-1 text-xs text-red-600 dark:text-red-400"`) ||
+			!strings.Contains(page, ">[invalid]</button>") {
+			t.Errorf("the stored invalid verdict's button lost its red face:\n%s", page)
 		}
 	})
 
@@ -1110,7 +1150,51 @@ func TestKeysDeleteReenableAndTest(t *testing.T) {
 		if _, _, body := bare.postForm(t, "/keys/k1/test", url.Values{}); !strings.Contains(body, "probe of k1 failed — the managed pool is not wired") {
 			t.Errorf("pool-less test = %q", body)
 		}
+
+		// A dial that never reached an HTTP answer stores nothing: the
+		// verdict is unknown, never invalid, never a disable.
+		h2 := newKeysHarness(t)
+		enrollKey(t, h2, "k-dead", func(k *metricsrelay.ManagedKey) { k.URL = "http://127.0.0.1:1" })
+		if _, _, body := h2.postForm(t, "/keys/k-dead/test", url.Values{}); !strings.Contains(body, "probe of k-dead failed") {
+			t.Errorf("dead-url test = %q, want the transport face", body)
+		}
+		if got, _, _ := h2.store.Key("k-dead"); got.Validity != "" || !got.Enabled {
+			t.Errorf("the dead-url validate moved the row (validity %q, enabled %v), want it untouched", got.Validity, got.Enabled)
+		}
 	})
+}
+
+// TestKeysValidateFaceRendersFromStore pins the render half of the
+// persisted verdict (Q1/Q5): the row button's copy and color derive from
+// the store's validity on every page load — [validate] not attempted (no
+// color), green [valid], red [invalid] — so a verdict seeded into the
+// store (a prior validate, or a restart, where the pool's in-memory probe
+// journal dies) drives the render with no runtime state behind it.
+func TestKeysValidateFaceRendersFromStore(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		validity string
+		label    string
+		cls      string
+	}{
+		{"not attempted", "", "[validate]", `class="btn !px-2 !py-1 text-xs "`},
+		{"valid", "valid", "[valid]", `class="btn !px-2 !py-1 text-xs text-emerald-700 dark:text-emerald-400"`},
+		{"invalid", "invalid", "[invalid]", `class="btn !px-2 !py-1 text-xs text-red-600 dark:text-red-400"`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newKeysHarness(t)
+			enrollKey(t, h, "k-face", func(k *metricsrelay.ManagedKey) {
+				k.Validity = c.validity
+				if c.validity != "" {
+					k.ValidatedAt = time.Now()
+				}
+			})
+			page := h.get(t, "/keys")
+			if !strings.Contains(page, `>`+c.label+`</button>`) || !strings.Contains(page, c.cls) {
+				t.Errorf("%s: the row button lost its store-driven face (want %s with %s):\n%s", c.name, c.label, c.cls, page)
+			}
+		})
+	}
 }
 
 func TestSeatsSaveAndDelete(t *testing.T) {

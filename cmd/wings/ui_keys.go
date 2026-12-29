@@ -87,7 +87,7 @@ type uiKeyRow struct {
 	Status           string
 	Badge            string
 	Note             string
-	Probe            string
+	Probe            string // retired — the probe journal's status line was the attempt payload the validate brief drops; the row's validate button carries the store's verdict instead. Unset everywhere; the degraded-empty pin holds until the test phase retires the field.
 	Workers          []string
 	Seats            []string
 	HoldCount        int
@@ -99,6 +99,8 @@ type uiKeyRow struct {
 	DryKind          string
 	Expired          bool
 	DeleteConfirm    string
+	ValidateLabel    string // [validate] / [valid] / [invalid] — the stored validity's button copy (Q5)
+	ValidateCls      string // the verdict's color face: green valid, red invalid, plain not attempted
 	QuotaWindowType  string // "" = unlimited / no declared window
 	QuotaUsedPercent string // "—" when unknown, else "NN%""
 	QuotaReset       string // humanized reset timestamp or "—"
@@ -233,13 +235,9 @@ func (s *uiServer) keysView() uiKeysView {
 	// Runtime overlay: the pool's own face. Degraded, the maps stay empty
 	// and every runtime cell answers the dash.
 	holding := map[string][]string{}
-	probe := map[string]metricsrelay.ProbeResult{}
 	if s.pool != nil {
 		for _, ks := range s.pool.Snapshot() {
 			holding[ks.Alias] = ks.Holding
-			if ks.LastProbe != nil {
-				probe[ks.Alias] = *ks.LastProbe
-			}
 		}
 		for _, st := range s.pool.Stops() {
 			v.Stops = append(v.Stops, uiStopRow{
@@ -296,13 +294,10 @@ func (s *uiServer) keysView() uiKeysView {
 			QuotaNext:        quotaNextCell(k, now),
 			DeleteConfirm:    keyDeleteConfirm(k.Alias, workers, bound),
 		}
-		if pr, ok := probe[k.Alias]; ok {
-			verdict := "refused"
-			if pr.Live {
-				verdict = "live"
-			}
-			row.Probe = fmt.Sprintf("%s · status %d · %s", verdict, pr.Status, relTime(pr.At, now))
-		}
+		// The validate face (Q5): the stored verdict's button copy and
+		// color, re-derived from the row on every render — the store's
+		// word, not the probe journal's.
+		row.ValidateLabel, row.ValidateCls = validateFace(k.Validity)
 		if u, ok := usage[k.Alias]; ok {
 			row.Calls, row.In, row.Out, row.Cost = u.Calls, u.In, u.Out, u.renderCost()
 		}
@@ -344,6 +339,19 @@ func (s *uiServer) keysView() uiKeysView {
 	}
 	v.Overview = overview
 	return v
+}
+
+// validateFace derives the row validate button's copy and color from the
+// stored validity (Q5): [validate] not attempted, green [valid], red
+// [invalid] — the store's word, re-read on every render.
+func validateFace(validity string) (label, cls string) {
+	switch validity {
+	case "valid":
+		return "[valid]", "text-emerald-700 dark:text-emerald-400"
+	case "invalid":
+		return "[invalid]", "text-red-600 dark:text-red-400"
+	}
+	return "[validate]", ""
 }
 
 // keyStatusOf names an entry's pool face: expired first (D23 — an expired
@@ -688,16 +696,16 @@ type uiSeatForm struct {
 	Err        string
 }
 
-// uiKeyTest is the Test button's result fragment (D18): the probe's
-// verdict plus the optional models listing.
+// uiKeyTest is the row validate button's answer fragment (D18, rephrased
+// by the validate brief): the persisted verdict's one-line face. No
+// attempt payload rides it — the status/models diagnostics are gone; the
+// row's button is the store's word, re-rendered from the row on the next
+// page load or poll round.
 type uiKeyTest struct {
-	Alias     string
-	Live      bool
-	Status    int
-	Err       string
-	Models    []string
-	ModelsErr string
-	At        string
+	Alias string
+	Err   string
+	Valid bool // the verdict that was persisted: valid (true) / invalid (false)
+	At    string
 }
 
 // keysPageData is the Keys tab page's whole payload: the polled view, the
@@ -1724,9 +1732,15 @@ func (s *uiServer) deleteKey(w http.ResponseWriter, req *http.Request) {
 	flash(msg)
 }
 
-// testKey runs the probe machinery on demand (D18): key acceptance, url
-// reachability, wire match, and the optional models listing. Diagnostic
-// only — the standing dry state is the reprobe loop's to write.
+// testKey runs the probe machinery on demand (D18) and persists the
+// verdict into the row (the validate brief): Validity valid/invalid with
+// its moment — the row render reads it back on every page load, so the
+// state survives refresh and restart. An invalid verdict disables the
+// entry (Q2) — reversible by edit; the standing dry state is untouched
+// either way (the reprobe loop owns it, the check now owns the refill).
+// A probe that never reached an HTTP answer stores nothing — a dial
+// failure names the url, not the key. No attempt payload is printed: the
+// answer names the verdict alone.
 func (s *uiServer) testKey(w http.ResponseWriter, req *http.Request) {
 	alias := req.PathValue("alias")
 	// The Decision API row (wire decision) is not pool-operable (D12) —
@@ -1744,17 +1758,45 @@ func (s *uiServer) testKey(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	rep, err := s.pool.ProbeKey(alias)
-	out := uiKeyTest{
-		Alias:     alias,
-		Live:      rep.Live,
-		Status:    rep.Status,
-		Err:       rep.Err,
-		Models:    rep.Models,
-		ModelsErr: rep.ModelsErr,
-		At:        rep.At.Format("15:04:05"),
-	}
 	if err != nil {
-		out.Err = err.Error()
+		s.render(w, http.StatusOK, "frag_key_test", uiKeyTest{Alias: alias, Err: err.Error(), At: rep.At.Format("15:04:05")})
+		return
+	}
+	out := uiKeyTest{Alias: alias, Valid: rep.Live, At: rep.At.Format("15:04:05")}
+	if rep.Err != "" {
+		// Transport face: the attempt stored nothing and the verdict is
+		// unknown — never render it as invalid.
+		out.Valid, out.Err = false, rep.Err
+		s.render(w, http.StatusOK, "frag_key_test", out)
+		return
+	}
+	verdict := "invalid"
+	if rep.Live {
+		verdict = "valid"
+	}
+	if s.mstore != nil {
+		k, found, kerr := s.mstore.Key(alias)
+		if kerr != nil {
+			out.Err = "read key: " + kerr.Error()
+			s.render(w, http.StatusOK, "frag_key_test", out)
+			return
+		}
+		if !found {
+			// The row was deleted while the probe's round trip was in
+			// flight — nothing was stored, so the success face's
+			// "verdict is stored" claim would be false.
+			out.Err = "read key: no such key " + alias
+			s.render(w, http.StatusOK, "frag_key_test", out)
+			return
+		}
+		k.Validity, k.ValidatedAt = verdict, rep.At
+		if !rep.Live {
+			k.Enabled = false // Q2: an invalid key is not pooled — disabled, reversible by edit
+		}
+		k.UpdatedAt = time.Now()
+		if perr := s.mstore.PutKey(k); perr != nil {
+			out.Err = "store the verdict: " + perr.Error()
+		}
 	}
 	s.render(w, http.StatusOK, "frag_key_test", out)
 }
@@ -1852,13 +1894,19 @@ func (s *uiServer) checkKeyForm(w http.ResponseWriter, req *http.Request) {
 // the check-only marked variant (frag_flash_check) so the page's
 // round-anchored fade retires it after 2 refresh rounds; the action
 // family's other flashes (delete, re-enable, seat delete) stay unmarked.
-// Not-wired, unknown-alias, and expired reuse the row family's loud
-// answers — an expired entry runs no provider traffic (D23, the same
-// edit-only rule ProbeKey refuses on).
+// The Q3 refill half: a dried entry whose check reads refilled returns to
+// the pool (QuotaCheckRevive clears the dry state and re-enables), and
+// the answer carries the toast message — the page's bottom toast lifts it
+// out of the flash slot, untied to the fade. Not-wired, unknown-alias,
+// and expired reuse the row family's loud answers — an expired entry runs
+// no provider traffic (D23, the same edit-only rule ProbeKey refuses on).
 func (s *uiServer) checkKeyRow(w http.ResponseWriter, req *http.Request) {
 	alias := req.PathValue("alias")
 	flash := func(msg string) {
-		s.render(w, http.StatusOK, "frag_flash_check", msg)
+		s.render(w, http.StatusOK, "frag_flash_check", uiFlashCheck{Msg: msg})
+	}
+	flashToast := func(msg, toast string) {
+		s.render(w, http.StatusOK, "frag_flash_check", uiFlashCheck{Msg: msg, Toast: toast})
 	}
 	if s.pool == nil || s.mstore == nil {
 		flash("the managed pool is not wired")
@@ -1888,7 +1936,8 @@ func (s *uiServer) checkKeyRow(w http.ResponseWriter, req *http.Request) {
 		flash("no quota provider declared for " + alias + " — pick one on the entry to enable checks")
 		return
 	}
-	if err := s.pool.QuotaCheck(&k); err != nil {
+	refilled, err := s.pool.QuotaCheckRevive(&k)
+	if err != nil {
 		flash("quota check " + alias + " failed — " + err.Error())
 		return
 	}
@@ -1896,7 +1945,28 @@ func (s *uiServer) checkKeyRow(w http.ResponseWriter, req *http.Request) {
 	if face := quotaFaceText(k.QuotaWindowType, k.QuotaUsedPercentage, k.QuotaResetTimestamp); face != "" {
 		msg += " — " + face
 	}
-	flash(msg)
+	if !refilled {
+		flash(msg)
+		return
+	}
+	// Refilled: the entry went back to the pool for its role — the toast
+	// says so where the operator reads (the flash card carries the
+	// message for the fade; data-toast drives the bottom toast).
+	class := k.RoleClass
+	if class != metricsrelay.ClassReviewer {
+		class = metricsrelay.ClassDev
+	}
+	msg += " — quota refilled: re-enabled for " + class + " rounds"
+	flashToast(msg, "quota refilled — "+alias+" is serving "+class+" rounds again")
+}
+
+// uiFlashCheck is the row Check Now flash's payload: the message card the
+// fade retires, plus the optional toast message (Q4) the page lifts into
+// the bottom toast when the check re-enabled a refilled key — empty on
+// every loud gate and plain check.
+type uiFlashCheck struct {
+	Msg   string
+	Toast string // non-empty rides data-toast — the page's toast surface keys off it
 }
 
 // quotaFaceText renders the quota triple's plain text face — used
