@@ -725,6 +725,11 @@ func TestKeysSaveCreateAndEdit(t *testing.T) {
 		if !strings.Contains(page, "saved key k1.") {
 			t.Errorf("the saved flash is missing:\n%s", page)
 		}
+		// The saved flash is the page's marked card: the round-anchored
+		// fade arms on it at load and retires it like any keys message.
+		if !strings.Contains(page, `<div class="card p-3 text-sm" data-check-flash="1">`) {
+			t.Errorf("the saved flash lost its temporary marker:\n%s", page)
+		}
 	})
 
 	t.Run("an htmx create answers its re-render on a field error", func(t *testing.T) {
@@ -880,10 +885,11 @@ func TestKeysTableModelsColumn(t *testing.T) {
 		if !strings.Contains(page, `<span class="text-slate-500" title="an empty models list serves every model">all models</span>`) {
 			t.Errorf("the empty-list entry lost the all-models face:\n%s", page)
 		}
-		// The wrapping actions cell: the buttons container flexes and
-		// wraps, scoped to this one cell — the old nowrap cell is gone.
-		if !strings.Contains(page, `<td class="p-3"><div class="flex flex-wrap gap-1 max-w-[240px]">`) {
-			t.Errorf("the actions cell lost its wrapping container:\n%s", page)
+		// The actions cell: the actions render as the dropdown, scoped to
+		// this one cell — the row keeps its height whatever the action
+		// count.
+		if !strings.Contains(page, `<td class="p-3"><details class="key-actions relative inline-block text-left">`) {
+			t.Errorf("the actions cell lost its dropdown:\n%s", page)
 		}
 	})
 
@@ -1069,12 +1075,14 @@ func TestKeysDeleteReenableAndTest(t *testing.T) {
 		h := newKeysHarness(t)
 		enrollKey(t, h, "k-live", func(k *metricsrelay.ManagedKey) { k.URL = newStub(http.StatusOK) })
 
-		// Not attempted yet: the button renders the plain [validate] copy.
+		// Not attempted yet: the actions render the dropdown, whose
+		// validate item carries the plain Validate copy.
 		page := h.get(t, "/keys")
 		for _, want := range []string{
+			`<details class="key-actions relative inline-block text-left">`,
 			`hx-post="/keys/k-live/test"`,
 			`hx-target="#key-test"`,
-			`>[validate]</button>`,
+			`>Validate</button>`,
 		} {
 			if !strings.Contains(page, want) {
 				t.Errorf("the not-attempted row lost its validate wiring:\n%s", page)
@@ -1100,9 +1108,9 @@ func TestKeysDeleteReenableAndTest(t *testing.T) {
 		}
 		// The button reads the stored verdict back on the next page load.
 		page = h.get(t, "/keys")
-		if !strings.Contains(page, `class="btn !px-2 !py-1 text-xs text-emerald-700 dark:text-emerald-400"`) ||
-			!strings.Contains(page, ">[valid]</button>") {
-			t.Errorf("the stored valid verdict's button lost its green face:\n%s", page)
+		if !strings.Contains(page, `class="block w-full text-left px-3 py-1.5 text-xs hover:bg-slate-100 dark:hover:bg-slate-800 text-emerald-700 dark:text-emerald-400"`) ||
+			!strings.Contains(page, ">Valid</button>") {
+			t.Errorf("the stored valid verdict's menu item lost its green face:\n%s", page)
 		}
 	})
 
@@ -1134,9 +1142,9 @@ func TestKeysDeleteReenableAndTest(t *testing.T) {
 			t.Errorf("the validate marked k-refused %q — the dry state is the reprobe loop's", stored.DryKind)
 		}
 		page := h.get(t, "/keys")
-		if !strings.Contains(page, `class="btn !px-2 !py-1 text-xs text-red-600 dark:text-red-400"`) ||
-			!strings.Contains(page, ">[invalid]</button>") {
-			t.Errorf("the stored invalid verdict's button lost its red face:\n%s", page)
+		if !strings.Contains(page, `class="block w-full text-left px-3 py-1.5 text-xs hover:bg-slate-100 dark:hover:bg-slate-800 text-red-600 dark:text-red-400"`) ||
+			!strings.Contains(page, ">Invalid</button>") {
+			t.Errorf("the stored invalid verdict's menu item lost its red face:\n%s", page)
 		}
 	})
 
@@ -1166,8 +1174,8 @@ func TestKeysDeleteReenableAndTest(t *testing.T) {
 
 // TestKeysValidateFaceRendersFromStore pins the render half of the
 // persisted verdict (Q1/Q5): the row button's copy and color derive from
-// the store's validity on every page load — [validate] not attempted (no
-// color), green [valid], red [invalid] — so a verdict seeded into the
+// the store's validity on every page load — Validate not attempted (no
+// color), green Valid, red Invalid — so a verdict seeded into the
 // store (a prior validate, or a restart, where the pool's in-memory probe
 // journal dies) drives the render with no runtime state behind it.
 func TestKeysValidateFaceRendersFromStore(t *testing.T) {
@@ -1177,9 +1185,9 @@ func TestKeysValidateFaceRendersFromStore(t *testing.T) {
 		label    string
 		cls      string
 	}{
-		{"not attempted", "", "[validate]", `class="btn !px-2 !py-1 text-xs "`},
-		{"valid", "valid", "[valid]", `class="btn !px-2 !py-1 text-xs text-emerald-700 dark:text-emerald-400"`},
-		{"invalid", "invalid", "[invalid]", `class="btn !px-2 !py-1 text-xs text-red-600 dark:text-red-400"`},
+		{"not attempted", "", "Validate", `class="block w-full text-left px-3 py-1.5 text-xs hover:bg-slate-100 dark:hover:bg-slate-800 "`},
+		{"valid", "valid", "Valid", `class="block w-full text-left px-3 py-1.5 text-xs hover:bg-slate-100 dark:hover:bg-slate-800 text-emerald-700 dark:text-emerald-400"`},
+		{"invalid", "invalid", "Invalid", `class="block w-full text-left px-3 py-1.5 text-xs hover:bg-slate-100 dark:hover:bg-slate-800 text-red-600 dark:text-red-400"`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := newKeysHarness(t)

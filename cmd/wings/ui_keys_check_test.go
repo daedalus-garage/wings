@@ -50,7 +50,7 @@ func TestKeysCheckFormFaces(t *testing.T) {
 			t.Errorf("POST /keys/check in memory mode = (%d, %q), want the refusal", code, body)
 		}
 		if strings.Contains(body, "data-check-flash") {
-			t.Errorf("verdict = %q, want no data-check-flash — the marker is the row flash's alone", body)
+			t.Errorf("verdict = %q, want no data-check-flash — the marker is the flash cards' alone", body)
 		}
 	})
 
@@ -193,15 +193,16 @@ func TestKeysCheckFormFaces(t *testing.T) {
 		}
 	})
 
-	t.Run("no form verdict face carries the row flash's marker", func(t *testing.T) {
+	t.Run("no form verdict face carries the flash cards' marker", func(t *testing.T) {
 		// The form's inline verdict renders the compact frag_key_check
-		// beside the submit — never the row flash's marked card. The
-		// data-check-flash marker is the fade's handle on the #keys-flash
-		// card alone, so sweeping every face the form answers — each loud
-		// gate, the green live, the refused red, the failed check, the
-		// failed quota read, the skip, and the quota refresh — pins the
-		// whole fragment to the marker-free verdict. The not-wired face
-		// (pool nil) is pinned in the memory-mode run above.
+		// beside the submit — never the flash card. The data-check-flash
+		// marker is the fade's handle on the #keys-flash card and the
+		// page's saved flash alone, so sweeping every face the form
+		// answers — each loud gate, the green live, the refused red, the
+		// failed check, the failed quota read, the skip, and the quota
+		// refresh — pins the whole fragment to the marker-free verdict.
+		// The not-wired face (pool nil) is pinned in the memory-mode run
+		// above.
 		bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusUnauthorized)
 			w.Write([]byte(`{"error":{}}`))
@@ -320,12 +321,12 @@ func TestKeysCheckRowFaces(t *testing.T) {
 	})
 }
 
-// TestKeysActionFlashStaysUnmarked pins the fade's exclusivity: the
-// action family's other flashes — delete, re-enable, seat delete — render
-// the plain frag_flash with no data-check-flash, so the page's
-// round-anchored fade never retires them; only the row check's flash is
-// marked for the fade.
-func TestKeysActionFlashStaysUnmarked(t *testing.T) {
+// TestKeysActionFlashIsTemporary pins the temporary-messages posture:
+// every keys flash is the marked card the page's round-anchored fade
+// retires — delete, re-enable, and seat delete carry data-check-flash
+// exactly like the row check's, so no keys message outlives two refresh
+// rounds.
+func TestKeysActionFlashIsTemporary(t *testing.T) {
 	h := newKeysHarness(t)
 	enrollKey(t, h, "k-act", nil)
 	if err := h.store.SetKeyDry("k-act", metricsrelay.DryTransient, time.Now().Add(5*time.Minute), time.Now().Add(-time.Hour)); err != nil {
@@ -347,17 +348,18 @@ func TestKeysActionFlashStaysUnmarked(t *testing.T) {
 		if !strings.Contains(body, c.want) {
 			t.Errorf("%s flash = %q, want the action's answer", c.name, body)
 		}
-		if strings.Contains(body, "data-check-flash") {
-			t.Errorf("%s flash = %q, want the plain card — the fade never touches this family", c.name, body)
+		if !strings.Contains(body, `class="card p-3 text-sm" data-check-flash="1"`) {
+			t.Errorf("%s flash = %q, want the marked card — every keys flash is temporary", c.name, body)
 		}
 	}
 }
 
-// TestKeysCheckFadeScript pins the keys page's round-anchored fade as the
-// shells ship it (the TestUIPolledPageFaces posture): the script keys off
-// the #keys-flash slot and the /keys/body poll region — the poll's
-// after-swap is the round boundary — arms on the check-only
-// data-check-flash marker, and retires the card once two rounds complete.
+// TestKeysCheckFadeScript pins the keys page's message retirement as the
+// shell ships it (the TestUIPolledPageFaces posture): every flash card
+// carries the data-check-flash marker, the arm resets the 10-second
+// timer on every flash swap (a new card restarts the clock), and the
+// firing timer fades every marked card still standing and removes it —
+// no poll coupling, the retirement runs on stable content too.
 // The scripts ship inside the shell; this pin holds the fade's decision
 // lines so a template refactor cannot silently drop them.
 func TestKeysCheckFadeScript(t *testing.T) {
@@ -365,13 +367,40 @@ func TestKeysCheckFadeScript(t *testing.T) {
 	page := h.get(t, "/keys")
 	for _, want := range []string{
 		`document.getElementById('keys-flash')`,
-		`document.querySelector('div[hx-get="/keys/body"]')`,
-		`poll.addEventListener('htmx:afterSwap', function(){`,
-		`flash.querySelector('[data-check-flash]')`,
-		`if (++rounds < 2) return;`,
+		`function fade(el){`,
+		`el.classList.add('transition-opacity','duration-700','opacity-0');`,
+		`document.querySelectorAll('[data-check-flash]').forEach(fade);`,
+		`}, 10000);`,
+		`flash.addEventListener('htmx:afterSwap', arm);`,
+		`arm();`,
 	} {
 		if !strings.Contains(page, want) {
 			t.Errorf("the keys page lacks the check fade's %q:\n%s", want, page)
+		}
+	}
+}
+
+// TestKeysMenuScript pins the row-actions dropdown's decision lines: the
+// open menu lifts to position:fixed (it lives inside the table card's
+// overflow scroll container — absolute there would clip at the card's
+// edges and grow the card a scrollbar), the fixed coords come from the
+// summary's viewport rect with a flip above the trigger near the viewport
+// bottom, and any scroll or resize closes the menus. toggle does not
+// bubble, so the capture listener on the poll div is the pin's shape too.
+func TestKeysMenuScript(t *testing.T) {
+	h := newKeysHarness(t)
+	page := h.get(t, "/keys")
+	for _, want := range []string{
+		`function closeMenus(){`,
+		`poll.querySelectorAll('details.key-actions[open]')`,
+		`poll.addEventListener('toggle', function(e){`,
+		`menu.style.position = 'fixed';`,
+		`r.bottom + menu.offsetHeight + 8 > window.innerHeight`,
+		`window.addEventListener('scroll', closeMenus, true);`,
+		`window.addEventListener('resize', closeMenus);`,
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("the keys page lacks the actions menu's %q:\n%s", want, page)
 		}
 	}
 }

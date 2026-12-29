@@ -99,7 +99,7 @@ type uiKeyRow struct {
 	DryKind          string
 	Expired          bool
 	DeleteConfirm    string
-	ValidateLabel    string // [validate] / [valid] / [invalid] — the stored validity's button copy (Q5)
+	ValidateLabel    string // Validate / Valid / Invalid — the stored validity's button copy (Q5)
 	ValidateCls      string // the verdict's color face: green valid, red invalid, plain not attempted
 	QuotaWindowType  string // "" = unlimited / no declared window
 	QuotaUsedPercent string // "—" when unknown, else "NN%""
@@ -342,16 +342,16 @@ func (s *uiServer) keysView() uiKeysView {
 }
 
 // validateFace derives the row validate button's copy and color from the
-// stored validity (Q5): [validate] not attempted, green [valid], red
-// [invalid] — the store's word, re-read on every render.
+// stored validity (Q5): Validate not attempted, green Valid, red
+// Invalid — the store's word, re-read on every render.
 func validateFace(validity string) (label, cls string) {
 	switch validity {
 	case "valid":
-		return "[valid]", "text-emerald-700 dark:text-emerald-400"
+		return "Valid", "text-emerald-700 dark:text-emerald-400"
 	case "invalid":
-		return "[invalid]", "text-red-600 dark:text-red-400"
+		return "Invalid", "text-red-600 dark:text-red-400"
 	}
-	return "[validate]", ""
+	return "Validate", ""
 }
 
 // keyStatusOf names an entry's pool face: expired first (D23 — an expired
@@ -1890,10 +1890,9 @@ func (s *uiServer) checkKeyForm(w http.ResponseWriter, req *http.Request) {
 // (CK-G), joined to the per-row action family: the stored entry's quota
 // check through the standing QuotaCheck — persistence intended, the
 // triple and recheck schedule refresh exactly the QA1 save-time posture —
-// with the refreshed triple flashed into #keys-flash. The flash renders
-// the check-only marked variant (frag_flash_check) so the page's
-// round-anchored fade retires it after 2 refresh rounds; the action
-// family's other flashes (delete, re-enable, seat delete) stay unmarked.
+// with the refreshed triple flashed into #keys-flash. Every keys flash
+// (this one included) renders the marked card the page's round-anchored
+// fade retires after 2 refresh rounds.
 // The Q3 refill half: a dried entry whose check reads refilled returns to
 // the pool (QuotaCheckRevive clears the dry state and re-enables), and
 // the answer carries the toast message — the page's bottom toast lifts it
