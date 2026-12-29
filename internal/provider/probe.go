@@ -228,8 +228,31 @@ func Probe(ctx context.Context, spec Spec) Result {
 
 // probeGen is HeartbeatGen's implementation — the request every config's
 // probe made before formats existed, preserved verbatim: a real (tiny)
-// generation through the Style-named wire.
+// generation through the Style-named wire. It applies ProbeTimeout both as
+// a context deadline and through probeClient's own client-level timeout.
 func probeGen(ctx context.Context, spec Spec) Result {
+	ctx, cancel := context.WithTimeout(ctx, ProbeTimeout)
+	defer cancel()
+	return probeGenClient(ctx, probeClient, spec, false)
+}
+
+// probeGenClient is probeGen's request body parameterized by the HTTP
+// client and the probe shape: probeGen passes probeClient (10s cap) with
+// the full, bounded generation body so a landed probe cannot hold a
+// serving slot for hours past this client's timeout; PreheatModel passes
+// an unbounded client with the single-character shape so a cold model's
+// first generation can complete instead of dying to a short deadline.
+// The caller owns any context deadline — PreheatModel passes the original
+// context untouched.
+func probeGenClient(ctx context.Context, client *http.Client, spec Spec, preheat bool) Result {
+	content := "hi"
+	anthropicMaxTokens := 8
+	openaiMaxTokens := 16
+	if preheat {
+		content = "h"
+		anthropicMaxTokens = 1
+		openaiMaxTokens = 1
+	}
 	var (
 		url     string
 		authKey string
@@ -243,29 +266,23 @@ func probeGen(ctx context.Context, spec Spec) Result {
 		authKey, authVal = "x-api-key", spec.Key
 		body, err = json.Marshal(map[string]any{
 			"model":      spec.Model,
-			"max_tokens": 8,
-			"messages":   []map[string]string{{"role": "user", "content": "hi"}},
+			"max_tokens": anthropicMaxTokens,
+			"messages":   []map[string]string{{"role": "user", "content": content}},
 		})
 	case StyleOpenAI:
 		url = strings.TrimSuffix(spec.URL, "/") + "/chat/completions"
 		authKey, authVal = "Authorization", "Bearer "+spec.Key
-		// max_tokens bounds the generation: without it the server applies
-		// its own --ngen ceiling, and a probe that lands becomes a legal
-		// hours-long generation holding a serving slot past this client's
-		// timeout (the Anthropic shape below has always pinned one).
 		body, err = json.Marshal(map[string]any{
 			"model":      spec.Model,
-			"max_tokens": 16,
+			"max_tokens": openaiMaxTokens,
 			"thinking":   map[string]string{"type": "disabled"},
-			"messages":   []map[string]string{{"role": "user", "content": "hi"}},
+			"messages":   []map[string]string{{"role": "user", "content": content}},
 		})
 	}
 	if err != nil {
 		return Result{Detail: "build request: " + err.Error()}
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, ProbeTimeout)
-	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(string(body)))
 	if err != nil {
 		return Result{Detail: "unreachable: " + err.Error()}
@@ -275,12 +292,40 @@ func probeGen(ctx context.Context, spec Spec) Result {
 	if spec.Style == StyleAnthropic {
 		req.Header.Set("anthropic-version", "2023-06-01")
 	}
-	resp, err := probeClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return Result{Detail: "unreachable: " + err.Error()}
 	}
 	defer resp.Body.Close()
 	return classify(resp.StatusCode, drain(resp), true)
+}
+
+// PreheatModel sends single-character generation probes to spec until an
+// HTTP 2xx is observed, up to attempts total. Each attempt waits
+// unboundedly for a response (no ProbeTimeout cap) so a slow-loading model
+// can answer instead of timing out. On non-2xx the next attempt follows
+// immediately. Returns the first successful result, or an error if no
+// attempt succeeded within the budget — fail-closed, the caller parks the
+// round.
+func PreheatModel(ctx context.Context, spec Spec, attempts int) (Result, error) {
+	if attempts < 1 {
+		return Result{}, fmt.Errorf("preheat attempts must be >= 1, got %d", attempts)
+	}
+	var last Result
+	for i := 0; i < attempts; i++ {
+		// Unbounded client: no deadline on the request, so a cold model's
+		// first generation can complete instead of timing out to
+		// ProbeTimeout. rootPool reuses the probe's TLS root pool.
+		client := &http.Client{
+			Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: rootPool()}},
+		}
+		res := probeGenClient(ctx, client, spec, true)
+		if res.OK {
+			return res, nil
+		}
+		last = res
+	}
+	return last, fmt.Errorf("model not ready after %d attempts (last: %s)", attempts, last.Detail)
 }
 
 // rootURL strips a trailing slash and /v1 suffix, giving the server root
