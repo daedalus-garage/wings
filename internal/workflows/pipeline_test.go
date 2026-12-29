@@ -140,17 +140,17 @@ func (r *discoveryRecorder) record() {
 	// Maybe: discovery errors legitimately leave the suite (and, in the
 	// case tests, either activity) uncalled; round-count assertions in the
 	// tests pin how often each actually runs.
-	r.env.OnActivity(activities.ResolveTestCommandActivity, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Maybe().
+	r.env.OnActivity(activities.ResolveTestCommandActivity, mock.Anything, mock.Anything).Maybe().
 		Run(func(args mock.Arguments) {
-			// argv shape: (ctx, worktreePath, agent, testCmd) — the agent
-			// is the second-to-last string, testCmd the trailing one.
-			if n := len(args); n > 1 {
-				if agent, ok := args.Get(n - 2).(string); ok {
-					r.agents = append(r.agents, agent)
+			// payload shape: (ctx, ResolveTestCommandInput) — the agent
+			// override rides the struct.
+			for _, a := range args {
+				if in, ok := a.(activities.ResolveTestCommandInput); ok {
+					r.agents = append(r.agents, in.Agent)
 				}
 			}
 		}).
-		Return(func(ctx context.Context, path, agent, testCmd string) (string, error) {
+		Return(func(ctx context.Context, in activities.ResolveTestCommandInput) (string, error) {
 			if len(r.script) > 0 {
 				step := r.script[0]
 				r.script = r.script[1:]
@@ -211,7 +211,7 @@ func stubTestPhase(env *testsuite.TestWorkflowEnvironment) (*discoveryRecorder, 
 type agentStep struct {
 	result activities.AgentRunResult
 	err    error
-	// artifact, when set, is written to PLAN.md in the stub worktree as
+	// artifact, when set, is written to TINY-PLAN.md in the stub worktree as
 	// the round's delivery — the plan-artifact face reads the file, never
 	// the round's terminal reply, so a step whose scenario revises the
 	// plan (a re-plan lap) delivers the revision here.
@@ -224,7 +224,7 @@ type agentRecorder struct {
 	inputs []activities.AgentRunInput
 	// worktree is the stubbed worktree dir the run was handed — a real
 	// per-test directory, so tests staging on-disk artifacts (the plan
-	// artifact face's PLAN.md) write where the workflow reads.
+	// artifact face's TINY-PLAN.md) write where the workflow reads.
 	worktree string
 	// result is the default outcome once script (if any) is exhausted.
 	result  activities.AgentRunResult
@@ -251,7 +251,7 @@ func (r *agentRecorder) record() {
 				step := r.script[0]
 				r.script = r.script[1:]
 				if step.artifact != "" && r.worktree != "" {
-					if werr := os.WriteFile(filepath.Join(r.worktree, "PLAN.md"), []byte(step.artifact), 0o600); werr != nil {
+					if werr := os.WriteFile(filepath.Join(r.worktree, "TINY-PLAN.md"), []byte(step.artifact), 0o600); werr != nil {
 						panic("agentStep artifact write: " + werr.Error())
 					}
 				}
@@ -6878,7 +6878,7 @@ func TestSuiteQueueRouting(t *testing.T) {
 			// routing is under test, and its stub reads the queue each
 			// execution was actually scheduled on — the queue rides the
 			// activity's scheduling options, not any input struct.
-			env.OnActivity(activities.ResolveTestCommandActivity, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+			env.OnActivity(activities.ResolveTestCommandActivity, mock.Anything, mock.Anything).
 				Return("go test ./...", nil)
 			var queues []string
 			env.OnActivity(activities.RunTestSuiteActivity, mock.Anything, mock.Anything).

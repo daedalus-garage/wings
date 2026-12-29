@@ -4515,7 +4515,7 @@ func TestResolveTestCommandActivityQuotesCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	command, err := ResolveTestCommandActivity(context.Background(), wt, "", "")
+	command, err := ResolveTestCommandActivity(context.Background(), ResolveTestCommandInput{WorktreePath: wt})
 	if err != nil {
 		t.Fatalf("ResolveTestCommandActivity: %v", err)
 	}
@@ -4535,6 +4535,37 @@ func TestResolveTestCommandActivityQuotesCommand(t *testing.T) {
 	assertArgs(t, pnpm.Args, []string{"test", "--filter", "ui suite"}, "inner command words")
 	if !samePath(pnpm.Cwd, wt) {
 		t.Errorf("inner command cwd = %q, want %q", pnpm.Cwd, wt)
+	}
+}
+
+// TestResolveTestCommandActivityStructInput pins the struct payload: the
+// activity takes one ResolveTestCommandInput and its worktree and test_cmd
+// fields reach the resolver — the test_cmd override wins outright over the
+// repo's .wings.yaml declaration (the operator's explicit word outranks
+// even the repo's own declaration), and an empty override falls through to
+// the declaration the worktree declares.
+func TestResolveTestCommandActivityStructInput(t *testing.T) {
+	newStubLog(t)
+	wt := t.TempDir()
+	if err := os.WriteFile(filepath.Join(wt, ".wings.yaml"),
+		[]byte("tests: declared-cmd\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	command, err := ResolveTestCommandActivity(context.Background(), ResolveTestCommandInput{WorktreePath: wt, TestCmd: "override-cmd"})
+	if err != nil {
+		t.Fatalf("ResolveTestCommandActivity: %v", err)
+	}
+	if command != `'sh' '-c' 'override-cmd'` {
+		t.Errorf("command with a test_cmd override = %q, want the override wrapped for the outer shell", command)
+	}
+
+	command, err = ResolveTestCommandActivity(context.Background(), ResolveTestCommandInput{WorktreePath: wt})
+	if err != nil {
+		t.Fatalf("ResolveTestCommandActivity: %v", err)
+	}
+	if command != `'sh' '-c' 'declared-cmd'` {
+		t.Errorf("command without an override = %q, want the worktree's .wings.yaml declaration", command)
 	}
 }
 

@@ -952,7 +952,7 @@ const examplePromptBlock = `
 # instructing the
 # parse round to emit the raw TinySubtask JSON array the plan parser reads
 # (unvalidated — check it by hand); tiny_plan's replacement must keep
-# instructing the planner round to write the plan to PLAN.md at the
+# instructing the planner round to write the plan to TINY-PLAN.md at the
 # worktree root with the write tool — that file is the plan's only
 # delivery, the workflow reads it from disk, and the round's prose is
 # narration (unvalidated — check it by hand; a prose-only replacement

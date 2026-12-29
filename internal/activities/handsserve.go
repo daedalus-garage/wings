@@ -511,7 +511,9 @@ func handsServeGrants(ctx context.Context, worktreePath string, env []string, ca
 	var hosts, privateHosts []string
 	var ports []int
 	addEgress := func(e []string) error {
-		hs, phs, ps, err := jailEgressHosts(e, "hands", captureEndpoint)
+		// false: hands never serves a cli-auth reviewer round (rejected at
+		// load), so no ambient-login grants ride the serve daemon.
+		hs, phs, ps, err := jailEgressHosts(e, "hands", captureEndpoint, false)
 		if err != nil {
 			return err
 		}

@@ -129,7 +129,10 @@ func branchResolves(ctx context.Context, repoPath, branch string) bool {
 //     work landed survives under the preserved prefix;
 //   - the preserve rename: a run whose round produced nothing (a clean-tree
 //     finalize publishes the in-flight name unchanged) has that name swept
-//     to aborted/<tail minus its timestamp tail> at cleanup.
+//     to aborted/<tail minus its timestamp tail> at cleanup — or, when that
+//     name is checked out in another worktree, to its first free suffixed
+//     variant (aborted/<seg>-2, -3, …; freeAbortedName), so the battery
+//     probes upward and continues from the newest surviving snapshot.
 //
 // A result outside the in-flight feat/ namespace (a preserved branch from a
 // real landing, a config fallback branch) is only ever verified: neither
@@ -153,7 +156,24 @@ func resolveDependencyBase(ctx context.Context, repoPath, prefix, workflowID, re
 	if branchResolves(ctx, repoPath, aborted) {
 		return aborted, nil
 	}
-	return "", fmt.Errorf("dependency %s completed with base branch %q, which no longer resolves in %s, and none of wings' renamed forms of it resolve either (tried %s and %s) — the chain is broken at the dependency gate", workflowID, result, repoPath, preserved, aborted)
+	// The preserve rename lands on the base aborted name only when no
+	// worktree holds it checked out; otherwise freeAbortedName sweeps the
+	// snapshot to the first free suffixed variant (aborted/<seg>-2, -3,
+	// …). The dependency's own cleanup wrote the newest one, so probe
+	// upward — the same unbounded-until-miss shape freeAbortedName loops
+	// with — and continue from the highest surviving variant.
+	suffixed := ""
+	for n := 2; ; n++ {
+		name := fmt.Sprintf("%s-%d", aborted, n)
+		if !branchResolves(ctx, repoPath, name) {
+			break
+		}
+		suffixed = name
+	}
+	if suffixed != "" {
+		return suffixed, nil
+	}
+	return "", fmt.Errorf("dependency %s completed with base branch %q, which no longer resolves in %s, and none of wings' renamed forms of it resolve either (tried %s, %s, and its -2, -3, … suffixed variants) — the chain is broken at the dependency gate", workflowID, result, repoPath, preserved, aborted)
 }
 
 // NewCheckDependencyActivity builds the dependency probe over the worker's

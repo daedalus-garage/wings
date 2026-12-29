@@ -399,14 +399,69 @@ func TestPoolPlacements(t *testing.T) {
 	})
 
 	t.Run("the derivation is stable across restarts", func(t *testing.T) {
-		first := poolPlacements([]string{"w1", "w2", "w3"}, eligible, map[string]int{"a2": 1})
-		second := poolPlacements([]string{"w1", "w2", "w3"}, eligible, map[string]int{"a2": 1})
-		if len(first) != len(second) {
-			t.Fatalf("two derivations disagreed on shape: %v vs %v", first, second)
+		// The real derivation inputs are the ledger's own rows, not an
+		// in-memory map: the eligible entries and the placement budget
+		// (every existing row of the class) are re-read from the store on
+		// a dash restart. So both derivations here run through a real
+		// store — the second from a reopened file — with one pre-existing
+		// row spending a2's seat, and the expected shape differs from the
+		// no-budget fill (w2 would ride a2 first), proving the persisted
+		// budget actually shaped the answer.
+		db := filepath.Join(t.TempDir(), "metrics.db")
+		s, err := metricsrelay.OpenStore(db, 0)
+		if err != nil {
+			t.Fatalf("OpenStore: %v", err)
+		}
+		t.Cleanup(func() { s.Close() })
+		for _, k := range []metricsrelay.ManagedKey{
+			poolTestKey("b1", 1, 1, 4), // tier 1: one worker seat
+			poolTestKey("a2", 2, 2, 4), // tier 2: two worker seats
+			poolTestKey("c2", 2, 2, 4), // tier 2: two worker seats
+		} {
+			mustPutPoolKey(t, s, k)
+		}
+		if err := s.SetAssignment("w-held", metricsrelay.WireAnthropic, metricsrelay.ClassDev, "a2"); err != nil {
+			t.Fatal(err)
+		}
+		derive := func(s *metricsrelay.Store) map[string]string {
+			// The tick's budget: every existing row of the wire and class
+			// counts against its alias's capacity.
+			assigned := map[string]int{}
+			for _, a := range poolAssignments(t, s) {
+				if a.Wire == metricsrelay.WireAnthropic && a.Class == metricsrelay.ClassDev {
+					assigned[a.Alias]++
+				}
+			}
+			return poolPlacements([]string{"w1", "w2", "w3"}, classedEntries(poolKeys(t, s), metricsrelay.ClassDev), assigned)
+		}
+		first := derive(s)
+		want := map[string]string{"w1": "b1", "w2": "c2", "w3": "a2"}
+		if len(first) != len(want) {
+			t.Fatalf("placements = %v, want %v", first, want)
+		}
+		for m, alias := range want {
+			if first[m] != alias {
+				t.Errorf("%s placed on %q, want %q — the spent a2 seat must push the tier-2 fill to c2 first", m, first[m], alias)
+			}
+		}
+		// The restart: the same ledger file, reopened the way a fresh dash
+		// process opens it, and the derivation must land where the first
+		// one did.
+		if err := s.Close(); err != nil {
+			t.Fatalf("close the store: %v", err)
+		}
+		s2, err := metricsrelay.OpenStore(db, 0)
+		if err != nil {
+			t.Fatalf("reopen the store: %v", err)
+		}
+		t.Cleanup(func() { s2.Close() })
+		second := derive(s2)
+		if len(second) != len(first) {
+			t.Fatalf("reopened derivation = %v, want %v", second, first)
 		}
 		for m, alias := range first {
 			if second[m] != alias {
-				t.Errorf("%s placed on %q then %q — a dash restart must re-derive the same hint", m, alias, second[m])
+				t.Errorf("%s placed on %q after the restart, want %q — a dash restart must re-derive the same hint from the persisted rows", m, second[m], alias)
 			}
 		}
 	})

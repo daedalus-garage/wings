@@ -445,6 +445,27 @@ func TestCheckDependencyActivityResolvesBaseBranch(t *testing.T) {
 		}
 	})
 
+	t.Run("suffixed aborted variants resolve upward, highest first", func(t *testing.T) {
+		// The preserve rename lands on the base aborted name only when no
+		// worktree holds it checked out; otherwise freeAbortedName sweeps
+		// the snapshot to the first free suffixed variant (aborted/<seg>-2,
+		// -3, …). A checked-out base plus two aborted runs of the same
+		// issue leaves the suffixed snapshots standing: the probe walks
+		// upward the same unbounded-until-miss way freeAbortedName loops
+		// and continues from the newest surviving snapshot — the highest
+		// variant — not the first.
+		repo := gitRepoWithCommit(t, map[string]string{"README.md": "base\n"})
+		fixtureGit(t, repo, "branch", "aborted/issue-surface-preflight-2")
+		fixtureGit(t, repo, "branch", "aborted/issue-surface-preflight-3")
+		p, err := probe(t, repo, "", "feat/issue-surface-preflight-20261223-1300")
+		if err != nil {
+			t.Fatalf("probe(suffixed aborted variants): %v", err)
+		}
+		if p.Result != "aborted/issue-surface-preflight-3" {
+			t.Errorf("probe.Result = %q, want the highest surviving suffixed variant — the newest snapshot", p.Result)
+		}
+	})
+
 	t.Run("the preserve rename handles a flow-scoped name", func(t *testing.T) {
 		repo := gitRepoWithCommit(t, map[string]string{"README.md": "base\n"})
 		fixtureGit(t, repo, "branch", "aborted/labyrinth-issue-264")
@@ -494,7 +515,7 @@ func TestCheckDependencyActivityResolvesBaseBranch(t *testing.T) {
 		if err == nil {
 			t.Fatal("probe(dead base, nothing resolves) = nil error, want the gate to fail fast")
 		}
-		for _, want := range []string{depID, "feat/issue-41-20261223-1300"} {
+		for _, want := range []string{depID, "feat/issue-41-20261223-1300", "and its -2, -3, … suffixed variants"} {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("error = %v, want it to name %q", err, want)
 			}

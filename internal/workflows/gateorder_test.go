@@ -57,9 +57,9 @@ func (o *orderRecorder) record() {
 			}
 			return out, nil
 		})
-	o.env.OnActivity(activities.ResolveTestCommandActivity, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+	o.env.OnActivity(activities.ResolveTestCommandActivity, mock.Anything, mock.Anything).
 		Run(func(args mock.Arguments) { o.events = append(o.events, "disc") }).
-		Return(func(ctx context.Context, path, agent, testCmd string) (string, error) {
+		Return(func(ctx context.Context, in activities.ResolveTestCommandInput) (string, error) {
 			return "go test ./...", nil
 		})
 	o.env.OnActivity(activities.RunTestSuiteActivity, mock.Anything, mock.Anything).

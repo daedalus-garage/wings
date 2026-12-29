@@ -557,15 +557,18 @@ parse:
 	if f.yes && len(rest) > 0 && rest[0] != "wipe" && rest[0] != "melt" {
 		return f, nil, errors.New("--yes only applies to wings wipe <workflow-id>")
 	}
-	// And --rotate-keys is the dash boot's switch: it shapes the managed
+	// And --rotate-keys is the daemon boot's switch: it shapes the managed
 	// key pool's serving order inside the daemon process, so every other
 	// subcommand could only parse it to drop it — reject it instead of
 	// accepting a silent no-op (the same posture as -t/--type's sweeps
 	// above; the record-driven dash actions take the daemon's own argv
 	// face and no flags of their own, so dash status, stop, and list
 	// reject it here via the same isMetricsRecordRead sweep -c uses).
-	if f.rotateKeys && (len(rest) == 0 || rest[0] != "dash" && rest[0] != "tower" || isMetricsRecordRead(rest)) {
-		return f, nil, errors.New("--rotate-keys only applies to wings dash")
+	// dash, tower, and metrics are three spellings of the same boot — the
+	// dispatch takes all three — and are accepted in parity; only the
+	// record-driven read faces stay rejected.
+	if f.rotateKeys && (len(rest) == 0 || rest[0] != "dash" && rest[0] != "tower" && rest[0] != "metrics" || isMetricsRecordRead(rest)) {
+		return f, nil, errors.New("--rotate-keys only applies to wings dash, tower, and metrics")
 	}
 	return f, rest, nil
 }

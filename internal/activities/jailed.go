@@ -1300,7 +1300,13 @@ func agentServingChannel(agent string) string {
 // wings-staged contract), and a loopback URL without a port is
 // likewise skipped when their scheme names no derivable port (a portless
 // http/https loopback URL forwards its scheme-default port instead).
-func jailEgressHosts(env []string, agent string, captureEndpoint string) (hosts []string, privateHosts []string, ports []int, err error) {
+//
+// cliReviewer marks a provider.reviewer.auth: cli round (a review role
+// under the cli posture): stripReviewerWire removed every staged wire, so
+// the ambient login dials the CLI's own hosts and the channel default
+// covers only the channel-matched posture (claude). The recorded per-CLI
+// ambient hosts then ride beside the default; see the gate below.
+func jailEgressHosts(env []string, agent string, captureEndpoint string, cliReviewer bool) (hosts []string, privateHosts []string, ports []int, err error) {
 	var portSeen map[int]bool
 	seen := map[string]bool{}
 	addHost := func(h string) {
@@ -1449,6 +1455,30 @@ func jailEgressHosts(env []string, agent string, captureEndpoint string) (hosts 
 			if openaiRaw == "" && openaiCredentialStaged(env) {
 				addHost("api.openai.com")
 			}
+		}
+	}
+	// provider.reviewer.auth: cli puts reviewer rounds on the CLI's own
+	// host config and login state — the wire strip above left no staged
+	// URL for the derivation to grant — so the channel default covers only
+	// the channel-matched posture (claude). The per-CLI ambient hosts
+	// below carry the login shapes observed live in failing rounds:
+	// codex logged in with a ChatGPT account dials chatgpt.com, and pi
+	// configured with an anthropic provider dials api.anthropic.com from
+	// an openai-channel round (an api-key codex login and pi's openai
+	// shape stay on the channel default). opencode and aider follow their
+	// own configured providers (an opencode auth-login target, aider's
+	// litellm layer) — no static host set covers them, so their channel
+	// default stands and off-provider ambient logins remain the
+	// documented limit. ponytail: the set is the recorded dial evidence,
+	// not a verified binary inventory — a CLI may dial further hosts
+	// (codex's token-refresh endpoint) that binary verification would
+	// name; verification stays the record's open unblocking action.
+	if cliReviewer {
+		switch agent {
+		case "codex":
+			addHost("chatgpt.com")
+		case "pi":
+			addHost("api.anthropic.com")
 		}
 	}
 	// The capture endpoint classifies the same way, from the resolved
@@ -1768,7 +1798,13 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 	// same rationale windowPreflight's comment carries. otelArgs carries
 	// codex's -c overrides for the argv build below.
 	env, otelArgs, captureEndpoint := metricsRoundEnv(ctx, env, role, selected)
-	hosts, privateHosts, ports, egressErr := jailEgressHosts(env, selected, captureEndpoint)
+	// A cli-auth reviewer round (review role under provider.reviewer.auth:
+	// cli) grants its CLI's ambient login hosts beside the channel
+	// default — the round dials nothing wings staged. hands never serves
+	// one (rejected at load), and this derivation runs before the hands
+	// diversion with the same value.
+	cliReviewer := reviewRole(role) && os.Getenv(config.ProviderReviewerAuthEnv) == config.ReviewerAuthCLI
+	hosts, privateHosts, ports, egressErr := jailEgressHosts(env, selected, captureEndpoint, cliReviewer)
 	if egressErr != nil {
 		return jailResult{}, egressErr
 	}
@@ -3215,7 +3251,7 @@ var ErrAgentStuck = errors.New("jailed agent round stuck")
 // reply. The workflow routes it like ErrAgentStuck — park, work preserved
 // on the aborted/ branch, operator restarts via `wings continue` —
 // with two exceptions: the tiny planner seat salvages instead of parking —
-// the capture is stamped on the run memo, and under the PLAN.md artifact
+// the capture is stamped on the run memo, and under the TINY-PLAN.md artifact
 // face it is narration the face discards (the file wins or the one re-ask
 // runs; only the pre-marker ungated face feeds it to the parse round);
 // and the reviewer seat likewise — its captured prose rides

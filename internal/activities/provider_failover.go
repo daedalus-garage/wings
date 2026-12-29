@@ -378,7 +378,10 @@ func stripReviewerCredentials(env []string) []string {
 // ~/.codex, ~/.pi, opencode data home), which is the posture's
 // definition. The per-CLI staging sees no openai exports and stages
 // nothing, and jailEgressHosts grants the agent's serving channel its
-// public default host, so the login round stays reachable inside the jail.
+// public default host — beside the per-CLI ambient login hosts for the
+// recorded login shapes (codex's ChatGPT-account backend, pi's anthropic
+// provider) on these cli-authenticated rounds — so the login round stays
+// reachable inside the jail.
 func stripReviewerWire(env []string) []string {
 	for _, name := range []string{
 		"ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL",

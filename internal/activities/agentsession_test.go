@@ -236,6 +236,51 @@ func TestRecordSessionCollisionResets(t *testing.T) {
 	}
 }
 
+// TestRecordSessionScopesWritesPerRun pins the per-run re-key on the write
+// path: a run's recording into one worktree's session record touches only
+// its own run's slot set under the Runs map (st.Runs[runID]), never the
+// record as a whole — another run's slots already on record survive
+// untouched, so a later (or interleaved) run's write cannot clobber another
+// run's recorded sessions. (The pin rides one real activity call: the SDK
+// test environment stamps a constant workflow identity — default-test-run-id
+// — on every activity it runs, so two probes can never carry distinct run
+// ids; the foreign run is seeded into the record beforehand instead.)
+func TestRecordSessionScopesWritesPerRun(t *testing.T) {
+	fakeHome(t)
+	wt := t.TempDir()
+
+	// Another run's slots are already on record: the seeded foreign run
+	// holds the dev conversation this run's write must leave alone.
+	path, err := sessionStatePath(wt)
+	if err != nil {
+		t.Fatalf("sessionStatePath: %v", err)
+	}
+	writeSessionState(path, sessionState{Worktree: wt, Runs: map[string]runRecord{
+		"seed-run-id": {Dev: "dev-session-a"},
+	}})
+
+	var runID string
+	inActivityEnv(t, func(ctx context.Context) error {
+		_, runID = taskLogIdentity(ctx)
+		recordSession(ctx, wt, RoleTest, "test-session-b")
+		return nil
+	})
+	if runID == "" {
+		t.Fatalf("probe run id = %q, want the activity's real run id", runID)
+	}
+
+	st, _ := readSessionState(wt)
+	if got := st.Runs[runID].Test; got != "test-session-b" {
+		t.Errorf("this run's test slot = %q, want test-session-b — the write must land in its own run's slots", got)
+	}
+	if got := st.Runs["seed-run-id"]; got.Dev != "dev-session-a" || got.Test != "" {
+		t.Errorf("seeded foreign run's slots = %+v, want dev-session-a kept and no test slot — another run's record must survive this run's write", got)
+	}
+	if len(st.Runs) != 2 {
+		t.Errorf("record holds %d runs, want both %q and %q side by side", len(st.Runs), "seed-run-id", runID)
+	}
+}
+
 // TestTranscriptIDs pins the snapshot: jsonl transcripts are listed, other
 // entries ignored, a missing project dir is a valid empty snapshot (claude
 // creates it itself), and an unreadable one disables detection rather than
