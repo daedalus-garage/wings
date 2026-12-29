@@ -397,6 +397,165 @@ func TestManagedKeyQuotaRoundTrip(t *testing.T) {
 	}
 }
 
+// TestManagedKeyValidityRoundTrip pins the validity columns' round-trip
+// (Q1): the row validate action's persisted verdict — Validity "" (not
+// attempted) / "valid" / "invalid", with its ValidatedAt moment — stores
+// and reads back faithfully, an unknown member is refused loud (the render
+// and the acquire paths read the column raw, no junk word can land), and
+// PutKey keeps the pair coherent: an empty verdict never carries a moment.
+func TestManagedKeyValidityRoundTrip(t *testing.T) {
+	s := openTempStore(t, 0)
+	at := time.Unix(1700000000, 123456789)
+
+	for _, validity := range []string{"valid", "invalid"} {
+		k := poolKey("k-verdict", WireOpenAI, "http://127.0.0.1:9001")
+		k.Validity, k.ValidatedAt = validity, at
+		mustPutKey(t, s, k)
+		got, found, err := s.Key("k-verdict")
+		if err != nil || !found {
+			t.Fatalf("Key(k-verdict) after %q: found %v, err %v", validity, found, err)
+		}
+		if got.Validity != validity {
+			t.Errorf("Validity = %q, want %q carried", got.Validity, validity)
+		}
+		if !got.ValidatedAt.Equal(time.Unix(0, at.UnixNano())) {
+			t.Errorf("ValidatedAt = %v, want the nanosecond-precision moment back", got.ValidatedAt)
+		}
+	}
+
+	// Not attempted: the fresh face — empty verdict, no moment.
+	mustPutKey(t, s, poolKey("k-plain", WireOpenAI, "http://127.0.0.1:9002"))
+	if got, found, _ := s.Key("k-plain"); !found || got.Validity != "" || !got.ValidatedAt.IsZero() {
+		t.Errorf("fresh entry = (validity %q, at %v), want the not-attempted face", got.Validity, got.ValidatedAt)
+	}
+
+	// The pair's coherence is PutKey's, not the caller's: an empty
+	// verdict strips a stray moment, the same derived shape the
+	// subscription flag keeps.
+	stray := poolKey("k-stray", WireOpenAI, "http://127.0.0.1:9003")
+	stray.Validity, stray.ValidatedAt = "", at
+	mustPutKey(t, s, stray)
+	if got, _, _ := s.Key("k-stray"); got.Validity != "" || !got.ValidatedAt.IsZero() {
+		t.Errorf("empty verdict = (validity %q, at %v), want the moment stripped", got.Validity, got.ValidatedAt)
+	}
+
+	// An unknown member is refused loud before any write.
+	bad := poolKey("k-junk", WireOpenAI, "http://127.0.0.1:9004")
+	bad.Validity = "maybe"
+	if err := s.PutKey(bad); err == nil || !strings.Contains(err.Error(), `validity "maybe"`) {
+		t.Errorf("PutKey(validity maybe) = %v, want the member refused naming the word", err)
+	}
+	if _, found, _ := s.Key("k-junk"); found {
+		t.Error("the refused verdict stored anyway")
+	}
+}
+
+// TestOpenStoreMigratesLegacyKeyValidity pins the standing-file migration
+// on managed_keys' validity pair (Q1): a table written before the validate
+// brief — columns ending at the quota triple — opens clean under the
+// guarded ALTERs, the legacy row carries across reading the
+// not-attempted face, a verdict written on the migrated table round-trips,
+// and the whole thing survives the reopen a restarted daemon performs.
+func TestOpenStoreMigratesLegacyKeyValidity(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "metrics.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open legacy db: %v", err)
+	}
+	// The pre-validity managed_keys: every column through the quota
+	// triple, role_class included (it predates the validity pair), no
+	// validity or validated_at — the shape this change's ALTERs upgrade.
+	if _, err := db.Exec(`CREATE TABLE managed_keys (
+		alias TEXT PRIMARY KEY,
+		wire TEXT NOT NULL,
+		url TEXT NOT NULL,
+		key TEXT NOT NULL,
+		models TEXT NOT NULL,
+		tier INTEGER NOT NULL,
+		max_workers INTEGER NOT NULL,
+		max_runs INTEGER NOT NULL,
+		enabled INTEGER NOT NULL,
+		dry_until INTEGER NOT NULL,
+		dry_kind TEXT NOT NULL,
+		dry_since INTEGER NOT NULL,
+		last_used INTEGER NOT NULL,
+		expires_at INTEGER,
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL,
+		quota_format TEXT,
+		subscription INTEGER NOT NULL DEFAULT 0,
+		quota_window TEXT,
+		quota_window_anchor TEXT,
+		quota_window_2 TEXT,
+		quota_window_anchor_2 TEXT,
+		quota_window_type TEXT,
+		quota_used_percentage REAL NOT NULL DEFAULT -1,
+		quota_reset_timestamp INTEGER,
+		role_class TEXT NOT NULL DEFAULT ''
+	)`); err != nil {
+		t.Fatalf("legacy schema: %v", err)
+	}
+	ts := time.Unix(1700000000, 0).UnixNano()
+	if _, err := db.Exec(`INSERT INTO managed_keys
+		(alias, wire, url, key, models, tier, max_workers, max_runs, enabled,
+		 dry_until, dry_kind, dry_since, last_used, created_at, updated_at)
+		VALUES ('k-legacy', 'openai', 'http://127.0.0.1:9001', 'sk-legacy-material', '[]', 2, 0, 0, 1, 0, '', 0, 0, ?, ?)`,
+		ts, ts); err != nil {
+		t.Fatalf("legacy row: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close legacy db: %v", err)
+	}
+
+	s := openStoreAt(t, path, 0) // migrates on open
+
+	// The migrated table carries both columns, validity NOT NULL DEFAULT ''
+	// — the declaration the fresh schema states, ALTER'd onto the file.
+	var notnull int
+	var dflt string
+	if err := s.db.QueryRow(`SELECT "notnull", "dflt_value" FROM pragma_table_info('managed_keys')
+		WHERE name = 'validity'`).Scan(&notnull, &dflt); err != nil {
+		t.Fatalf("pragma after migrate: %v", err)
+	}
+	if notnull != 1 || dflt != "''" {
+		t.Errorf("validity column = (notnull %d, default %v), want NOT NULL DEFAULT ''", notnull, dflt)
+	}
+	var cols int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('managed_keys')
+		WHERE name IN ('validity', 'validated_at')`).Scan(&cols); err != nil {
+		t.Fatalf("pragma count after migrate: %v", err)
+	}
+	if cols != 2 {
+		t.Errorf("managed_keys carries %d validity columns, want both", cols)
+	}
+
+	// The legacy row survives, reading the not-attempted face.
+	got, found, err := s.Key("k-legacy")
+	if err != nil || !found {
+		t.Fatalf("Key(k-legacy): found %v, err %v", found, err)
+	}
+	if got.URL != "http://127.0.0.1:9001" || got.Key != "sk-legacy-material" || !got.Enabled || got.Tier != 2 {
+		t.Errorf("legacy row = %+v, want the carried fields", got)
+	}
+	if got.Validity != "" || !got.ValidatedAt.IsZero() {
+		t.Errorf("legacy validity = (%q, %v), want the not-attempted face", got.Validity, got.ValidatedAt)
+	}
+
+	// A verdict written on the migrated table lands — and survives the
+	// reopen, the restarted daemon's read.
+	got.Validity, got.ValidatedAt = "valid", time.Unix(1800000000, 0)
+	if err := s.PutKey(got); err != nil {
+		t.Fatalf("PutKey on the migrated table: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("close migrated store: %v", err)
+	}
+	s = openStoreAt(t, path, 0)
+	if got, found, _ := s.Key("k-legacy"); !found || got.Validity != "valid" || got.ValidatedAt.IsZero() {
+		t.Errorf("reopened verdict = (%q, %v, found %v), want it carried across the reopen", got.Validity, got.ValidatedAt, found)
+	}
+}
+
 // TestPutKeyDerivesSubscription pins the D1 derivation: the subscription
 // flag is not an input — PutKey writes it true iff a quota provider is
 // declared, so no row can carry the two out of step, whichever way the

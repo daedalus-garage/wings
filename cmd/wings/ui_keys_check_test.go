@@ -450,3 +450,198 @@ func TestQuotaFaceText(t *testing.T) {
 		t.Errorf("quotaFaceText(nothing stated) = %q, want the empty face", got)
 	}
 }
+
+// TestKeysCheckRowRevival pins the Check Now refill half (Q3/Q4): a dried
+// entry whose check reads refilled returns to the pool — the dry state
+// cleared and the toggle back on — and the answer carries the toast
+// message naming the refill and the role, riding the same marked flash
+// card the fade retires. The refusals stand: a reactive 429 reads dry
+// however low the carried percentage sits, a dry-permanent entry never
+// revives through a check, and a full window is not a refill — none of
+// them toast, none of them touch the row.
+func TestKeysCheckRowRevival(t *testing.T) {
+	h := newKeysHarness(t)
+
+	// dryAndDown seeds the stood-down dried shape the check revives from.
+	dryAndDown := func(t *testing.T, alias, kind string) {
+		t.Helper()
+		until := time.Now().Add(5 * time.Minute)
+		if kind == metricsrelay.DryPermanent {
+			until = time.Time{}
+		}
+		if err := h.store.SetKeyDry(alias, kind, until, time.Now().Add(-time.Hour)); err != nil {
+			t.Fatalf("SetKeyDry(%s): %v", alias, err)
+		}
+		if err := h.store.SetKeyEnabled(alias, false); err != nil {
+			t.Fatalf("SetKeyEnabled(%s): %v", alias, err)
+		}
+	}
+
+	t.Run("a refilled reactive key re-enables with the toast", func(t *testing.T) {
+		var hits int32
+		up := checkStub(t, &hits)
+		enrollKey(t, h, "k-dry", func(k *metricsrelay.ManagedKey) {
+			k.URL = up.URL
+			k.QuotaFormat = metricsrelay.QuotaFormatClaude
+		})
+		dryAndDown(t, "k-dry", metricsrelay.DryTransient)
+
+		_, _, body := h.postForm(t, "/keys/k-dry/check", url.Values{})
+		if !strings.Contains(body, `data-toast="quota refilled — k-dry is serving dev rounds again"`) {
+			t.Errorf("refill flash = %q, want the toast message naming the refill and the role", body)
+		}
+		if !strings.Contains(body, "quota refilled: re-enabled for dev rounds") {
+			t.Errorf("refill flash = %q, want the re-enable named on the card", body)
+		}
+		if !strings.Contains(body, `data-check-flash="1"`) {
+			t.Errorf("refill flash = %q, want the marked card the fade retires", body)
+		}
+		stored, found, err := h.store.Key("k-dry")
+		if err != nil || !found {
+			t.Fatalf("read k-dry: found %v, err %v", found, err)
+		}
+		if stored.DryKind != "" || !stored.DryUntil.IsZero() || !stored.Enabled {
+			t.Errorf("revived row = (dry %q, until %v, enabled %v), want the dry state cleared and the toggle on",
+				stored.DryKind, stored.DryUntil, stored.Enabled)
+		}
+	})
+
+	t.Run("the toast names the reviewer class for a reviewer key", func(t *testing.T) {
+		var hits int32
+		up := checkStub(t, &hits)
+		enrollKey(t, h, "k-rev", func(k *metricsrelay.ManagedKey) {
+			k.URL = up.URL
+			k.QuotaFormat = metricsrelay.QuotaFormatClaude
+			k.RoleClass = metricsrelay.ClassReviewer
+		})
+		dryAndDown(t, "k-rev", metricsrelay.DryTransient)
+		_, _, body := h.postForm(t, "/keys/k-rev/check", url.Values{})
+		if !strings.Contains(body, `data-toast="quota refilled — k-rev is serving reviewer rounds again"`) {
+			t.Errorf("reviewer refill flash = %q, want the toast naming the reviewer role", body)
+		}
+	})
+
+	t.Run("a reactive refusal reads dry however low the percentage sits", func(t *testing.T) {
+		// The 429 carries quota headers stating 8 of 10 — the triple
+		// refreshes to 20% — but the refill word for the reactive
+		// providers is the probe's own live verdict, and a 429 is not
+		// live: the entry stays out of the pool, no toast.
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hdr := w.Header()
+			hdr.Set("anthropic-ratelimit-tokens-remaining", "8")
+			hdr.Set("anthropic-ratelimit-tokens-limit", "10")
+			hdr.Set("anthropic-ratelimit-tokens-reset", time.Now().Add(2*time.Hour).UTC().Format(time.RFC3339))
+			w.WriteHeader(http.StatusTooManyRequests)
+			w.Write([]byte(`{"error":{"type":"rate_limit_error"}}`))
+		}))
+		defer up.Close()
+		enrollKey(t, h, "k-still", func(k *metricsrelay.ManagedKey) {
+			k.URL = up.URL
+			k.QuotaFormat = metricsrelay.QuotaFormatClaude
+		})
+		dryAndDown(t, "k-still", metricsrelay.DryTransient)
+
+		_, _, body := h.postForm(t, "/keys/k-still/check", url.Values{})
+		if strings.Contains(body, "data-toast") || strings.Contains(body, "quota refilled") {
+			t.Errorf("still-dry flash = %q, want no revive and no toast", body)
+		}
+		if !strings.Contains(body, "quota checked k-still") || !strings.Contains(body, "20%") {
+			t.Errorf("still-dry flash = %q, want the plain checked face carrying the refreshed 20%%", body)
+		}
+		stored, _, _ := h.store.Key("k-still")
+		if stored.DryKind != metricsrelay.DryTransient || stored.Enabled {
+			t.Errorf("still-dry row = (dry %q, enabled %v), want the dried stood-down shape untouched", stored.DryKind, stored.Enabled)
+		}
+	})
+
+	t.Run("a dry-permanent entry never revives through a check", func(t *testing.T) {
+		var hits int32
+		up := checkStub(t, &hits)
+		enrollKey(t, h, "k-perm", func(k *metricsrelay.ManagedKey) {
+			k.URL = up.URL
+			k.QuotaFormat = metricsrelay.QuotaFormatClaude
+		})
+		dryAndDown(t, "k-perm", metricsrelay.DryPermanent)
+
+		_, _, body := h.postForm(t, "/keys/k-perm/check", url.Values{})
+		if strings.Contains(body, "data-toast") || strings.Contains(body, "quota refilled") {
+			t.Errorf("permanent-dry flash = %q, want no revive and no toast — the billing face's revival is the edit's", body)
+		}
+		stored, _, _ := h.store.Key("k-perm")
+		if stored.DryKind != metricsrelay.DryPermanent || stored.Enabled {
+			t.Errorf("permanent-dry row = (dry %q, enabled %v), want it untouched", stored.DryKind, stored.Enabled)
+		}
+	})
+
+	t.Run("a refilled endpoint key re-enables off its percentage", func(t *testing.T) {
+		// The endpoint formats' refill word is the persisted triple's
+		// percentage below full — the plan-quota monitor read answering
+		// 42% is a refill even though no probe ran.
+		var hits int32
+		up := checkStub(t, &hits)
+		enrollKey(t, h, "k-pq", func(k *metricsrelay.ManagedKey) {
+			k.Wire = metricsrelay.WireOpenAI
+			k.URL = up.URL
+			k.QuotaFormat = metricsrelay.QuotaFormatPlanQuota
+		})
+		dryAndDown(t, "k-pq", metricsrelay.DryTransient)
+
+		_, _, body := h.postForm(t, "/keys/k-pq/check", url.Values{})
+		if !strings.Contains(body, `data-toast="quota refilled — k-pq is serving dev rounds again"`) {
+			t.Errorf("endpoint refill flash = %q, want the toast", body)
+		}
+		if !strings.Contains(body, "42%") {
+			t.Errorf("endpoint refill flash = %q, want the refreshed percentage on the card", body)
+		}
+		stored, _, _ := h.store.Key("k-pq")
+		if stored.DryKind != "" || !stored.Enabled {
+			t.Errorf("endpoint revived row = (dry %q, enabled %v), want the revive", stored.DryKind, stored.Enabled)
+		}
+	})
+
+	t.Run("a full window is not a refill", func(t *testing.T) {
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Write([]byte(`{"limits":[{"type":"TOKENS_LIMIT","percentage":100}]}`))
+		}))
+		defer up.Close()
+		enrollKey(t, h, "k-full", func(k *metricsrelay.ManagedKey) {
+			k.Wire = metricsrelay.WireOpenAI
+			k.URL = up.URL
+			k.QuotaFormat = metricsrelay.QuotaFormatPlanQuota
+		})
+		dryAndDown(t, "k-full", metricsrelay.DryTransient)
+
+		_, _, body := h.postForm(t, "/keys/k-full/check", url.Values{})
+		if strings.Contains(body, "data-toast") || strings.Contains(body, "quota refilled") {
+			t.Errorf("full-window flash = %q, want no revive — 100%% is not a refill", body)
+		}
+		stored, _, _ := h.store.Key("k-full")
+		if stored.DryKind != metricsrelay.DryTransient || stored.Enabled {
+			t.Errorf("full-window row = (dry %q, enabled %v), want it untouched", stored.DryKind, stored.Enabled)
+		}
+	})
+}
+
+// TestKeysCheckToastScript pins the keys page's dedicated toast surface
+// (Q4): the hidden bottom toast ships in the shell with its lift — the
+// after-swap listener on #keys-flash (the slot the row check's answer
+// swaps into) reads the check answer's data-toast attribute into the
+// element, shows it, and auto-hides it — while no poll swap owns the
+// slot. The scripts ship inside the shell; this pin holds the toast's
+// decision lines so a template refactor cannot silently drop them.
+func TestKeysCheckToastScript(t *testing.T) {
+	h := newKeysHarness(t)
+	page := h.get(t, "/keys")
+	for _, want := range []string{
+		`id="keys-toast"`,
+		`flash.addEventListener('htmx:afterSwap', function(e){`,
+		`e.target.querySelector('[data-toast]')`,
+		`t.classList.remove('hidden');`,
+		`setTimeout(function(){ t.classList.add('hidden'); }, 6000);`,
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("the keys page lacks the toast surface's %q:\n%s", want, page)
+		}
+	}
+}

@@ -955,6 +955,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
  <h1 class="text-lg font-semibold mb-1">Keys</h1>
  <p class="text-sm text-slate-500 mb-4">Managed key pool · desktop view · runtime state read in-process from the relay</p>
  <div id="keys-flash" class="mb-3"></div>
+ <div id="keys-toast" class="hidden fixed bottom-4 right-4 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2 text-sm text-emerald-700 dark:text-emerald-400 shadow-lg" role="status" aria-live="polite"></div>
  {{if .Flash}}
  <div class="card p-3 text-sm">
   {{.Flash}}
@@ -996,6 +997,27 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
     el.classList.add('transition-opacity','duration-700','opacity-0');
     el.addEventListener('transitionend', function(){ el.remove(); });
     setTimeout(function(){ if (el.isConnected) el.remove(); }, 800);
+   });
+  })();
+  /* the check-now refill toast (Q4): a check that re-enabled a refilled
+     key answers the marked flash card carrying data-toast; the page lifts
+     the message into the bottom toast — colored, temporary, untied to the
+     flash's round fade. The listener rides #keys-flash, the slot the
+     boost swap replaces — this script re-runs on every boosted swap, and
+     a body-level listener would pile one per navigation onto the
+     document; on the slot its listener dies with the swap, and only the
+     flash's own swap (the row check's answer) fires it — other swaps
+     (the poll round, the forms) never reach it. */
+  (function(){
+   var t = document.getElementById('keys-toast'), flash = document.getElementById('keys-flash');
+   if (!t || !flash) return;
+   flash.addEventListener('htmx:afterSwap', function(e){
+    var m = e.target && e.target.querySelector ? e.target.querySelector('[data-toast]') : null;
+    if (!m) return;
+    t.textContent = m.getAttribute('data-toast');
+    t.classList.remove('hidden');
+    clearTimeout(t._hide);
+    t._hide = setTimeout(function(){ t.classList.add('hidden'); }, 6000);
    });
   })();
   </script>
@@ -1104,7 +1126,6 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
     <td class="pt-3">
      <span class="badge {{.Badge}}">{{.Status}}</span>
      {{if .Note}}<div class="text-xs text-slate-500 mt-0.5">{{.Note}}</div>{{end}}
-     {{if .Probe}}<div class="text-xs text-slate-500">probe: {{.Probe}}</div>{{else if $.Degraded}}<div class="text-xs text-slate-500">probe: —</div>{{end}}
     </td>
     <td class="text-xs pt-3">
      {{if .Workers}}{{range $i, $w := .Workers}}{{if $i}}, {{end}}<span class="mono">{{$w}}</span>{{end}}{{else}}<span class="text-slate-500">no workers assigned</span>{{end}}
@@ -1117,7 +1138,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
     <td class="p-3"><div class="flex flex-wrap gap-1 max-w-[240px]">
      <a class="btn !px-2 !py-1 text-xs" href="/keys?edit={{.Alias}}">Edit</a>
      <a class="btn !px-2 !py-1 text-xs" href="/keys?replicate={{.Alias}}">Replicate</a>
-     <button type="button" class="btn !px-2 !py-1 text-xs" hx-post="/keys/{{pathseg .Alias}}/test" hx-target="#key-test" hx-swap="innerHTML">Test</button>
+     <button type="button" class="btn !px-2 !py-1 text-xs {{.ValidateCls}}" hx-post="/keys/{{pathseg .Alias}}/test" hx-target="#key-test" hx-swap="innerHTML">{{.ValidateLabel}}</button>
      {{if .Dryable}}<button type="button" class="btn !px-2 !py-1 text-xs" hx-post="/keys/{{pathseg .Alias}}/reenable" hx-target="#keys-flash" hx-swap="innerHTML">Re-enable</button>{{end}}
      <button type="button" class="btn !px-2 !py-1 text-xs" hx-post="/keys/{{pathseg .Alias}}/delete" hx-confirm="{{.DeleteConfirm}}" hx-target="#keys-flash" hx-swap="innerHTML">Delete</button>
      {{if and (not .Expired) (ne .DryKind "dry-permanent")}}
@@ -1454,16 +1475,13 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 </div>
 {{end}}
 
-{{define "frag_key_test"}}{{/* the Test button's answer (D18): the probe's verdict plus the optional models listing. Diagnostic only — the standing dry state is the reprobe loop's to write. */}}
+{{define "frag_key_test"}}{{/* the row validate button's answer (D18, rephrased by the validate brief): the persisted verdict's one line. The attempt's payload — status, models listing — is never printed; the verdict lives in the store row and the row's button re-renders it on the next page load or poll round. */}}
 {{if .Err}}
 <div class="card p-3 text-sm text-red-600 dark:text-red-400">probe of {{.Alias}} failed — {{.Err}}</div>
-{{else if .Live}}
-<div class="card p-3 text-sm">key accepted — status <span class="mono">{{.Status}}</span> at {{.At}}; url reachable, wire matches.
- {{if .Models}}<div class="text-xs text-slate-500 mt-1">models listing: <span class="mono">{{range $i, $m := .Models}}{{if $i}}, {{end}}{{$m}}{{end}}</span></div>{{end}}
- {{if .ModelsErr}}<div class="text-xs text-amber-700 dark:text-amber-400 mt-1">models listing unavailable: {{.ModelsErr}}</div>{{end}}
-</div>
+{{else if .Valid}}
+<div class="card p-3 text-sm text-emerald-700 dark:text-emerald-400">validated {{.Alias}} — valid at {{.At}}. The verdict is stored — the row's button reads it back on refresh.</div>
 {{else}}
-<div class="card p-3 text-sm text-amber-700 dark:text-amber-400">key refused — status <span class="mono">{{.Status}}</span> at {{.At}}. Diagnostic only: the standing dry state is untouched — the reprobe loop owns it.</div>
+<div class="card p-3 text-sm text-red-600 dark:text-red-400">validated {{.Alias}} — invalid at {{.At}}. The key is disabled (reversible by edit); the standing dry state is untouched — the reprobe loop owns it.</div>
 {{end}}
 {{end}}
 
@@ -1480,8 +1498,8 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 <div class="card p-3 text-sm">{{.}}</div>
 {{end}}
 
-{{define "frag_flash_check"}}{{/* the row Check Now flash's marked variant (the check fade): the same card carrying the check-only marker the page's round-anchored fade keys off — delete, re-enable, and seat delete render the plain frag_flash and never fade. */}}
-<div class="card p-3 text-sm" data-check-flash="1">{{.}}</div>
+{{define "frag_flash_check"}}{{/* the row Check Now flash's marked variant (the check fade): the same card carrying the check-only marker the page's round-anchored fade keys off — delete, re-enable, and seat delete render the plain frag_flash and never fade. A refill answer additionally carries data-toast — the page's bottom toast lifts the message out of this slot, untied to the fade. */}}
+<div class="card p-3 text-sm" data-check-flash="1"{{if .Toast}} data-toast="{{.Toast}}"{{end}}>{{.Msg}}</div>
 {{end}}
 
 {{define "frag_decision_form"}}{{/* the Decision API entry's inline form (D6/D10): url and model required — the repair layer's own on-rule — and the key write-only optional. The Probe button dials the entered endpoint once (the systemone classify contract) without persisting anything; the save rides POST /keys on the kind field (D11). */}}

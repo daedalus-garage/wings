@@ -473,7 +473,8 @@ func (p *Pool) QuotaCheck(k *ManagedKey) error {
 	case QuotaFormatOpenRouterKey:
 		return p.openRouterKeyCheck(k)
 	case QuotaFormatClaude, QuotaFormatOpenAI:
-		return p.reactiveQuotaCheck(k)
+		_, err := p.reactiveQuotaCheck(k)
+		return err
 	case "":
 		// Gated off — no declared provider, no quota traffic. The
 		// percentage normalizes to the triple's unknown face: a fresh
@@ -486,6 +487,49 @@ func (p *Pool) QuotaCheck(k *ManagedKey) error {
 	}
 }
 
+// QuotaCheckRevive is the row Check Now's engine (CK-G with the Q3 refill
+// half): the standing QuotaCheck — the triple refreshed and persisted
+// exactly the save-time posture — and, when the entry stands dried with a
+// revivable kind, a check that reads refilled returns it to the pool: the
+// dry state cleared and the toggle back on. Admission is store-side — the
+// acquire path reads the rows fresh per request, so the two writes are
+// the re-add. Refilled is read per format: the reactive providers' minimal
+// probe answering live (the admission word, the same probeLive the
+// reprobe loop revives on), the endpoint formats' percentage reading below
+// full — an unknown face never reads refilled (absent fields are never
+// guessed), and a reactive refusal (a 429 still) reads dry however low the
+// carried percentage sits. Still-dry, expired (D23), and dry-permanent
+// (D19) entries never revive here — no false re-add; their revival stays
+// the reprobe loop's and the edit's. The automatic probe-pass/recheck
+// paths keep their silent revival untouched — this is the operator-facing
+// half. The bool is the refill verdict for the caller's message.
+func (p *Pool) QuotaCheckRevive(k *ManagedKey) (bool, error) {
+	var refilled bool
+	var err error
+	switch k.QuotaFormat {
+	case QuotaFormatClaude, QuotaFormatOpenAI:
+		refilled, err = p.reactiveQuotaCheck(k)
+	default:
+		// The endpoint formats (and the gated-off entry the caller should
+		// have refused) ride QuotaCheck's dispatch — the unknown member's
+		// loud error included; their refill word is the persisted triple's
+		// percentage, an unknown face never reading refilled.
+		err = p.QuotaCheck(k)
+		refilled = err == nil && k.QuotaUsedPercentage >= 0 && k.QuotaUsedPercentage < 100
+	}
+	if err != nil || !refilled || k.DryKind == "" || k.DryKind == DryPermanent || k.Expired(p.now()) {
+		return false, err
+	}
+	if err := p.store.ClearKeyDry(k.Alias); err != nil {
+		return false, fmt.Errorf("metricsrelay: quota refill revive %s: %w", k.Alias, err)
+	}
+	if err := p.store.SetKeyEnabled(k.Alias, true); err != nil {
+		return false, fmt.Errorf("metricsrelay: quota refill revive %s: %w", k.Alias, err)
+	}
+	log.Printf("metricsrelay: managed key %s quota check reads refilled — re-admitted", k.Alias)
+	return true, nil
+}
+
 // reactiveQuotaCheck is the subscription providers' status fetch (D3):
 // Claude and OpenAI state quota on their generation responses' headers,
 // never on an endpoint — the minimal probe is the check. Its header
@@ -494,25 +538,27 @@ func (p *Pool) QuotaCheck(k *ManagedKey) error {
 // known value; a probe that never reached an HTTP answer is a refresh
 // miss the next trigger retries, the struct's percentage normalized to
 // the unknown face. Nothing here classifies or re-marks dry — a check is
-// a refresh, never a verdict.
+// a refresh, never a verdict. The returned bool is the probe's own
+// probeLive verdict — the admission word QuotaCheckRevive reads as the
+// refill answer; QuotaCheck proper discards it.
 //
 // ponytail: on the probe-path trigger (quotaCheckIfGated after a probe)
 // this doubles the minimal probe — the probe's own header observation
 // already persisted the triple, so the second probe refreshes nothing
 // new. One extra 1-token request per probe pass per reactive-format
 // entry; not worth a freshness cache.
-func (p *Pool) reactiveQuotaCheck(k *ManagedKey) error {
+func (p *Pool) reactiveQuotaCheck(k *ManagedKey) (bool, error) {
 	if !k.Subscription || k.QuotaFormat == "" {
 		k.QuotaUsedPercentage = -1
-		return nil // no quota traffic for unchecked entries
+		return false, nil // no quota traffic for unchecked entries
 	}
-	_, _, _, headers, perr := p.probeOnce(k)
+	status, _, _, headers, perr := p.probeOnce(k)
 	if perr != nil {
 		k.QuotaUsedPercentage = -1
-		return perr // the refresh miss: unknown face, stored row untouched
+		return false, perr // the refresh miss: unknown face, stored row untouched
 	}
 	p.observeQuotaHeadersFromResponse(k, headers)
-	return nil
+	return probeLive(status), nil
 }
 
 // AdHocCheck is the dash's add-form check outcome (CK-B/CK-D): the live
