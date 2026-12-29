@@ -223,6 +223,22 @@ func runWorker(cfg config.Config, workerType string) error {
 	} else if err := os.Unsetenv("WINGS_TINY"); err != nil {
 		return fmt.Errorf("unset WINGS_TINY: %w", err)
 	}
+	// The tiny provider switch delay rides the same channel: activities
+	// read WINGS_TINY_PROVIDER_SWITCH_DELAY when a tiny role round's
+	// resolved provider host:port changes — sleep, then pre-heat the new
+	// model; unset means immediate switch with no pre-heat. Set only when
+	// configured, unset symmetrically (in the daemon spawn scrub,
+	// config.ProviderEnvVars), so a stale shell export cannot arm a
+	// config that says nothing. The name rides a literal here (this
+	// package's convention for export sites outside AgentEnv's loop);
+	// the scrub-list scan resolves it against config.AllWorkerEnvVars.
+	if cfg.Tiny.ProviderSwitchDelay != nil {
+		if err := os.Setenv("WINGS_TINY_PROVIDER_SWITCH_DELAY", cfg.Tiny.ProviderSwitchDelay.String()); err != nil {
+			return fmt.Errorf("set WINGS_TINY_PROVIDER_SWITCH_DELAY: %w", err)
+		}
+	} else if err := os.Unsetenv("WINGS_TINY_PROVIDER_SWITCH_DELAY"); err != nil {
+		return fmt.Errorf("unset WINGS_TINY_PROVIDER_SWITCH_DELAY: %w", err)
+	}
 	// The tiny parser seat rides the same channel: the parse-salvage
 	// activity reads WINGS_TINY_PARSER_URL/KEY/MODEL when it
 	// transcribes a no-delivery parse round's captured prose (tiny.parser;

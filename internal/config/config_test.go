@@ -508,6 +508,41 @@ func TestLoadTinyParseSalvageTimeout(t *testing.T) {
 	}
 }
 
+// TestLoadTinyProviderSwitchDelay pins tiny.provider_switch_delay load
+// validation: unset resolves to nil (delay disabled), a Go duration string
+// loads verbatim, and a negative value is a load error naming the key.
+func TestLoadTinyProviderSwitchDelay(t *testing.T) {
+	// Unset: nil, delay disabled.
+	cfg, err := Load(writeConfig(t, ""))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Tiny.ProviderSwitchDelay != nil {
+		t.Errorf("tiny ProviderSwitchDelay = %v, want nil (unset)", cfg.Tiny.ProviderSwitchDelay)
+	}
+
+	// A Go duration string is accepted verbatim.
+	cfg, err = Load(writeConfig(t, "tiny:\n  provider_switch_delay: 500ms\n"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Tiny.ProviderSwitchDelay == nil || *cfg.Tiny.ProviderSwitchDelay != 500*time.Millisecond {
+		t.Errorf("tiny ProviderSwitchDelay = %v, want 500ms", cfg.Tiny.ProviderSwitchDelay)
+	}
+
+	// A negative value is a load error naming the key.
+	_, err = Load(writeConfig(t, "tiny:\n  provider_switch_delay: -1s\n"))
+	if err == nil || !strings.Contains(err.Error(), "tiny.provider_switch_delay") || !strings.Contains(err.Error(), "must not be negative") {
+		t.Errorf("Load(negative provider_switch_delay) error = %v, want the tiny.provider_switch_delay rejection", err)
+	}
+
+	// A typo'd key is rejected at strict decode.
+	_, err = Load(writeConfig(t, "tiny:\n  provider_switch_deplay: 500ms\n"))
+	if err == nil || !strings.Contains(err.Error(), "field provider_switch_deplay not found") {
+		t.Errorf("Load(typo'd provider_switch_deplay) error = %v, want the field-not-found rejection", err)
+	}
+}
+
 // TestLoadTinySamplerKnobs pins the tiny sampler knob surface end to end.
 // TinySamplerNames is the hands `--sampler` schema verbatim — the single
 // list the strict unmarshal, SamplerArgs, and the jailed-round builder's

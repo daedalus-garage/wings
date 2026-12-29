@@ -17,6 +17,7 @@ tiny:
     model: ""
   final_review: true           # optional; unset/true = provider.reviewer → serving chain; false = serving only
   max_input_tokens: 4098       # optional; 0/unset = the 4098 default (DefaultTinyMaxInputTokens), negative fails the load
+  provider_switch_delay: "0s"    # optional; unset/0s = disabled (immediate switch, no pre-heat), e.g. "5s", "30s"
 ```
 
 - **Flow gating:** `tiny.enabled: true` reroutes a defaulted `-w` to the tiny flow; `max_concurrent_agent_runs` is clamped to 1 under tiny (a cold repo cannot be explored concurrently by a small window).
@@ -71,6 +72,14 @@ The terminal review (the last sub-task's review loop, session role `final-review
 
 Each group is a minimal struct of three optional fields: `url`, `key`, `model` — `provider.reviewer` alone carries two more, the `agent`/`auth` posture pair described above. Any subset is legal (model without url is the same-endpoint-different-brain split; a window alone resizes just that role's budget arithmetic). There is no per-role `context_tokens` or `disable_thinking` anymore — those live on the serving `provider` section only. "Serving value" means what the round stages today — for url/key/model the serving endpoint's. An all-unset set of groups stages every tiny round byte-identically to the single-provider behavior — unset means unchanged, with no field introducing a default. Negative `context_tokens` fails the config load; nothing else is constrained.
 
+### Provider switch delay: tiny.provider_switch_delay
+
+Self-hosted models can take seconds to load a new model into a serving slot, and a tiny run that flows between role rounds (planner → dev → review → final-reviewer, any direction) may land each round on a different host:port. `tiny.provider_switch_delay` (`*time.Duration`, e.g. `"5s"`, `"30s"`) stalls such a switch before the round spawns — the sleep burns the round's activity budget — then pre-heats the new model with a single-character generation probe, polling until HTTP 2xx is observed. Up to 3 attempts; each attempt waits unboundedly for a response (no ProbeTimeout cap) so a cold model's first generation can complete instead of dying to a short deadline. If none of the 3 attempts returns 2xx, the round parks fail-closed naming the host:port and the last probe detail.
+
+The comparison is on resolved provider host:port (includes port, path ignored) after all per-role overrides resolve (tiny.planner → tiny.dev → dev → provider.reviewer → serving), so a round whose target host:port matches the previous round's skips both delay and pre-heat. The first tiny round of a worker process establishes the baseline without delay. The last-served host:port lives in worker-process memory only and resets on worker restart. Non-tiny runs are untouched — no `provider.switch_delay`, no chaining.
+
+`tiny.provider_switch_delay` is exported as `WINGS_TINY_PROVIDER_SWITCH_DELAY` at worker start (unset = disabled) and scrubbed from the daemon spawn like every other provider-derived value, so a stale shell export cannot arm a config that says nothing.
+
 The values travel the env-only channel — `WINGS_DEV_BASE_URL` / `WINGS_DEV_API_KEY` / `WINGS_DEV_MODEL` / `WINGS_DEV_CONTEXT_TOKENS` / `WINGS_DEV_THINKING`, `WINGS_REVIEWER_CONTEXT_TOKENS`, and the `WINGS_FINAL_REVIEWER_*` five — exported only when set (the absence is load-bearing), unset symmetrically, and scrubbed from the daemon spawn like every other provider-derived value. The jailed-round builder applies the resolved override onto the round env before any staging reads it (both wire families' endpoint/key/model vars plus `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, the var pi's staged `ContextWindow`, aider's staged metadata, opencode's `limit.context`, and claude itself read), so a role's window changes only that role's clamp arithmetic. An endpoint or key override removes the relay vars (the tiny tool relay and the metrics relay stage only the primary's upstream — a model-only or window-only override keeps them). The dev group keys on the implementing agent's rounds of any flow the worker serves (they share the one builder); tiny is the deployment shape it is documented for.
 
 ```yaml
@@ -124,3 +133,4 @@ Tiny owns five embedded templates — `tiny_plan` (the PLAN.md plan), `tiny_step
 | 2026-11-04 | Tiny scope narrowing (#51) | Sub-task target-files contract — the parse rejects target-less subtasks, and the cumulative write-scope gate at acceptance parks a diff that leaves the declared scope instead of stripping |
 | 2026-11-11 | Parse salvage (#58) | One parser-AI transcription pass on a deliver-contract-killed parse round (`ParseSalvaged` memo stamp) plus the bracket-closure repair (`ParseQueueRepaired`); parse ownership stays parse-only — no generalized auto-parse |
 | 2026-12-22 | Plan artifact contract | The planner's delivery becomes PLAN.md at the worktree root — one re-ask for a missing file, then park; plan-review re-plan laps resolve through the same artifact face |
+| 2026-12-29 | Provider switch delay | `tiny.provider_switch_delay` — tiny-only per-role host:port switch delay with model pre-heat: sleep before spawn (burns activity budget), single-char gen probe polling to HTTP 2xx (3 attempts, unbounded wait per attempt), fail-closed if never ready; `WINGS_TINY_PROVIDER_SWITCH_DELAY` exported at worker start, scrubbed from daemon spawn |

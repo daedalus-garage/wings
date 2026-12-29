@@ -284,6 +284,13 @@ const (
 	// the serving provider values directly (no reviewer override); unset
 	// or "true" applies the provider.reviewer → serving chain.
 	TinyFinalReviewEnv = "WINGS_TINY_FINAL_REVIEW"
+	// TinyProviderSwitchDelayEnv carries tiny.provider_switch_delay
+	// (*time.Duration, unset = disabled) into the worker environment. When
+	// set, a tiny role round whose resolved provider host:port differs
+	// from the last round's sleeps this long before spawning, then
+	// pre-heats the new model; fail-closed if it never becomes ready.
+	// Worker-process in-memory only — resets on worker restart.
+	TinyProviderSwitchDelayEnv = "WINGS_TINY_PROVIDER_SWITCH_DELAY"
 	// OpenAIThinkingEnv carries the provider section's disable_thinking
 	// knob to the jailed-round builder, which resolves it per role into
 	// WireThinkingEnv — the round-env var the provider stagings read
@@ -1399,6 +1406,18 @@ type TinyConfig struct {
 	// routes it through provider.reviewer → serving; explicit false uses
 	// the serving provider values directly (no reviewer override).
 	FinalReview *bool `yaml:"final_review,omitempty"`
+	// ProviderSwitchDelay is the tiny-only per-role provider switch delay:
+	// when a tiny run flows between role rounds and the resolved provider
+	// host:port changes (both directions, any tiny role; host:port
+	// compared includes port, path ignored), the round sleeps this long
+	// before spawning (burns activity budget), then pre-heats the new
+	// model — single-character generation probe, poll until HTTP 2xx
+	// ready, 3 total attempts, unbounded wait per attempt on non-2xx —
+	// fail-closed if never ready. A time.ParseDuration string; unset/nil
+	// disables (immediate switch, no pre-heat). Negative is a load error.
+	// Worker-process in-memory state only (last-served host:port) —
+	// resets on worker restart. Non-tiny runs are unchanged.
+	ProviderSwitchDelay *time.Duration `yaml:"provider_switch_delay,omitempty"`
 	// TinyParseSalvageTimeout is the timeout for the parse-salvage
 	// activity — the Temporal activity StartToCloseTimeout and, carried on
 	// the activity input, the parsing-AI HTTP request deadline, so the
@@ -1658,6 +1677,10 @@ func (s *TinyConfig) UnmarshalYAML(value *yaml.Node) error {
 			}
 		case "parse_salvage_timeout":
 			if err := val.Decode(&s.TinyParseSalvageTimeout); err != nil {
+				return err
+			}
+		case "provider_switch_delay":
+			if err := val.Decode(&s.ProviderSwitchDelay); err != nil {
 				return err
 			}
 		case "disable_plan_review":
@@ -2228,6 +2251,7 @@ type tinyRender struct {
 	Dev                     tinyDevRender     `yaml:"dev,omitempty"`
 	Review                  tinyReviewRender  `yaml:"review,omitempty"`
 	FinalReview             *bool             `yaml:"final_review,omitempty"`
+	ProviderSwitchDelay     *durationValue    `yaml:"provider_switch_delay,omitempty"`
 	TinyParseSalvageTimeout *durationValue    `yaml:"parse_salvage_timeout,omitempty"`
 	DisablePlanReview       *bool             `yaml:"disable_plan_review,omitempty"`
 	MaxInputTokens          int               `yaml:"max_input_tokens"`
@@ -2293,6 +2317,7 @@ func tinyRenderOf(s TinyConfig) tinyRender {
 		Dev:                     tinyDevRenderOf(s.Dev),
 		Review:                  tinyReviewRenderOf(s.Review),
 		FinalReview:             s.FinalReview,
+		ProviderSwitchDelay:     timeoutRender(s.ProviderSwitchDelay),
 		TinyParseSalvageTimeout: timeoutRender(s.TinyParseSalvageTimeout),
 		DisablePlanReview:       s.DisablePlanReview,
 		MaxInputTokens:          s.MaxInputTokens,
@@ -2908,6 +2933,7 @@ func ProviderEnvVars() []string {
 		WireThinkingEnv,
 		WireThinkingBudgetEnv,
 		TinyFinalReviewEnv,
+		TinyProviderSwitchDelayEnv,
 		VerdictRepairURLEnv,
 		VerdictRepairModelEnv,
 		VerdictRepairKeyEnv,
@@ -3277,6 +3303,9 @@ func (c Config) validate(path string) error {
 	// resolved by applyDefaults).
 	if c.Tiny.TinyParseSalvageTimeout != nil && *c.Tiny.TinyParseSalvageTimeout < 0 {
 		return fmt.Errorf("config %s: tiny.parse_salvage_timeout: must not be negative", path)
+	}
+	if c.Tiny.ProviderSwitchDelay != nil && *c.Tiny.ProviderSwitchDelay < 0 {
+		return fmt.Errorf("config %s: tiny.provider_switch_delay: must not be negative", path)
 	}
 	// The tiny sampler floats join the openai section's finite check (same
 	// rationale: NaN/Inf pass every comparison against zero and cannot travel

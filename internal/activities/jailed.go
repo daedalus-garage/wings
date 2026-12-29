@@ -32,6 +32,7 @@ import (
 
 	"github.com/daedalus-garage/wings/internal/config"
 	"github.com/daedalus-garage/wings/internal/metricsrelay"
+	"github.com/daedalus-garage/wings/internal/provider"
 	"github.com/daedalus-garage/wings/internal/shrink"
 )
 
@@ -42,6 +43,12 @@ type jailResult struct {
 	Stdout string
 	Stderr string
 }
+
+// lastServedHostPort is the resolved provider host:port the last tiny role
+// round was spawned against. Worker-process in-memory only — resets on
+// worker restart. The tiny flow runs one round at a time (concurrency
+// clamped to 1), so no locking is needed.
+var lastServedHostPort string
 
 // jailedAgentCLI returns the jailed agent CLI, its headless flags, and the
 // output-mode flags for full agent rounds. The selection (config.yaml
@@ -1638,6 +1645,62 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 	// The wire-level thinking knob resolves per role into the round env
 	// (see wireThinkingEnv), before any staging reads it.
 	env = wireThinkingEnv(env, role)
+	// Tiny-only per-role provider switch delay: when a tiny run flows
+	// between role rounds and the resolved provider host:port changes
+	// (both directions, any tiny role; host:port compared includes port,
+	// path ignored), sleep tiny.provider_switch_delay before spawning
+	// (burns activity budget), then pre-heat the new model — single-char
+	// generation probe, poll until HTTP 2xx ready, 3 total attempts,
+	// unbounded wait per attempt on non-2xx — fail-closed if never ready.
+	// The first round establishes the baseline without delay; non-tiny
+	// runs are unchanged. Worker-process in-memory state — resets on
+	// worker restart.
+	if os.Getenv("WINGS_TINY") == "1" {
+		baseURL := envLookup(env, "OPENAI_BASE_URL")
+		style := provider.StyleOpenAI
+		if baseURL == "" {
+			baseURL = envLookup(env, "ANTHROPIC_BASE_URL")
+			style = provider.StyleAnthropic
+		}
+		var hostPort string
+		if baseURL != "" {
+			if u, err := url.Parse(baseURL); err == nil {
+				hostPort = u.Host
+			}
+		}
+		if hostPort != "" && lastServedHostPort != "" && hostPort != lastServedHostPort {
+			if delayStr := os.Getenv(config.TinyProviderSwitchDelayEnv); delayStr != "" {
+				if delay, perr := time.ParseDuration(delayStr); perr == nil && delay > 0 {
+					timer := time.NewTimer(delay)
+					select {
+					case <-timer.C:
+					case <-ctx.Done():
+						return jailResult{}, ctx.Err()
+					}
+					timer.Stop()
+					key := envLookup(env, "OPENAI_API_KEY")
+					if key == "" {
+						key = envLookup(env, "ANTHROPIC_API_KEY")
+					}
+					model := envLookup(env, "OPENAI_MODEL")
+					if model == "" {
+						model = envLookup(env, "ANTHROPIC_MODEL")
+					}
+					if _, perr := provider.PreheatModel(ctx, provider.Spec{
+						URL:   baseURL,
+						Key:   key,
+						Model: model,
+						Style: style,
+					}, 3); perr != nil {
+						return jailResult{}, fmt.Errorf("provider switch pre-heat failed for %s: %w", hostPort, perr)
+					}
+				}
+			}
+		}
+		if hostPort != "" {
+			lastServedHostPort = hostPort
+		}
+	}
 	// The context window is final here — role overrides have landed — so
 	// clamp it to the serving model's advertised max_model_len before any
 	// staging or the window preflight reads it (see

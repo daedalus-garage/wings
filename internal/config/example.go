@@ -240,6 +240,16 @@ tiny:
   # budget it needs. 0 (or the key unset) = 4098; a negative value fails
   # the config load.
   max_input_tokens: 4098
+  # Tiny-only per-role provider switch delay: when a tiny run flows between
+  # role rounds and the resolved provider host:port changes (both directions,
+  # any tiny role; host:port compared includes port, path ignored), the round
+  # sleeps this long before spawning (burns activity budget), then pre-heats
+  # the new model — single-character generation probe, poll until HTTP 2xx
+  # ready, 3 total attempts, unbounded wait per attempt on non-2xx —
+  # fail-closed if never ready. Unset (or 0s) = disabled: immediate switch,
+  # no pre-heat. Worker-process in-memory only — resets on worker restart.
+  # Non-tiny runs are unchanged.
+  # provider_switch_delay: "0s"
   # Per-request sampler knobs for the tiny serving stack, staged as
   # repeatable "--sampler k=v" flags on every "hands round" command line:
   # a set knob overrides that field on every openai request the harness

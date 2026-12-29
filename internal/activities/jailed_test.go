@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -4263,6 +4266,225 @@ func TestPlainHTTPEgressWarns(t *testing.T) {
 			if len(warns) != tc.want {
 				t.Errorf("%s: plainHTTPEgressWarns = %v, want %d lines", tc.name, warns, tc.want)
 			}
+		}
+	})
+}
+
+// preheatProbe records one request the preheat stub saw: the request path
+// and body, so the attempt count and the single-char probe shape can be
+// pinned (POST path ending /chat/completions, body content "h", max_tokens 1).
+type preheatProbe struct {
+	path string
+	body string
+}
+
+// TestTinyProviderSwitchDelayAndPreheat pins the tiny-only per-role provider
+// switch delay: the first round establishes the baseline without delay;
+// same host:port switches skip delay and preheat; host:port changes sleep
+// tiny.provider_switch_delay then pre-heat the model (3 attempts,
+// fail-closed); non-tiny runs are unchanged. Uses a hermetic httptest server
+// — no live provider.
+func TestTinyProviderSwitchDelayAndPreheat(t *testing.T) {
+	t.Setenv("WINGS_TINY", "1")
+
+	// A hermetic preheat endpoint that returns 2xx on every request. Every
+	// request is recorded (count, path, body); both servers in the test
+	// share the recorder so the fail-closed subtest's attempts land in the
+	// same count. Each subtest resets it at the start.
+	var preheatRequests []preheatProbe
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		preheatRequests = append(preheatRequests, preheatProbe{path: r.URL.Path, body: string(body)})
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	hostPort := strings.TrimPrefix(srv.URL, "http://")
+
+	envFor := func(baseURL string) []string {
+		return []string{
+			"OPENAI_BASE_URL=" + baseURL,
+			"OPENAI_API_KEY=sk-test",
+			"OPENAI_MODEL=glm-test",
+		}
+	}
+
+	// runRound launches one jailed round through runJailedRoundFolders
+	// (the delay/preheat block lives there) against a stubbed ai-jail.
+	runRound := func(t *testing.T, env []string) ([]stubCall, error) {
+		t.Helper()
+		log := newStubLog(t)
+		stubBin(t, "ai-jail", "exit 0")
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		res, err := runJailedRoundFolders(ctx, env, RoleTest, "claude", gitRepo(t), "fix the bug", nil, nil, "", "")
+		_ = res
+		// The fail-closed path returns before ai-jail is ever spawned, so no
+		// stub log exists on the error path; only parse it when the round succeeded.
+		if err != nil {
+			return nil, err
+		}
+		return readCalls(t, log), err
+	}
+
+	t.Run("first round establishes baseline without delay or preheat", func(t *testing.T) {
+		lastServedHostPort = ""
+		preheatRequests = nil
+		t.Setenv(config.TinyProviderSwitchDelayEnv, "50ms")
+		calls, err := runRound(t, envFor(srv.URL))
+		if err != nil {
+			t.Fatalf("runJailedRoundFolders: %v", err)
+		}
+		if len(calls) != 1 {
+			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+		}
+		if lastServedHostPort != hostPort {
+			t.Errorf("lastServedHostPort = %q, want %q", lastServedHostPort, hostPort)
+		}
+		if len(preheatRequests) != 0 {
+			t.Errorf("preheat calls = %d, want 0 on the first round", len(preheatRequests))
+		}
+	})
+
+	t.Run("same host:port: no delay, no preheat", func(t *testing.T) {
+		lastServedHostPort = hostPort
+		preheatRequests = nil
+		t.Setenv(config.TinyProviderSwitchDelayEnv, "50ms")
+		calls, err := runRound(t, envFor(srv.URL))
+		if err != nil {
+			t.Fatalf("runJailedRoundFolders: %v", err)
+		}
+		if len(calls) != 1 {
+			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+		}
+		if len(preheatRequests) != 0 {
+			t.Errorf("preheat calls = %d, want 0 on a same host:port switch", len(preheatRequests))
+		}
+	})
+
+	t.Run("different host:port: delay then preheat", func(t *testing.T) {
+		lastServedHostPort = "other.example:443"
+		preheatRequests = nil
+		t.Setenv(config.TinyProviderSwitchDelayEnv, "50ms")
+		start := time.Now()
+		calls, err := runRound(t, envFor(srv.URL))
+		if err != nil {
+			t.Fatalf("runJailedRoundFolders: %v", err)
+		}
+		if len(calls) != 1 {
+			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+		}
+		if len(preheatRequests) != 1 {
+			t.Errorf("preheat calls = %d, want exactly 1 (first 2xx stops the retries)", len(preheatRequests))
+		}
+		if lastServedHostPort != hostPort {
+			t.Errorf("lastServedHostPort = %q, want %q after switch", lastServedHostPort, hostPort)
+		}
+		if elapsed := time.Since(start); elapsed < 50*time.Millisecond {
+			t.Errorf("switch round took %v, want at least the 50ms delay", elapsed)
+		}
+		if len(preheatRequests) == 1 {
+			req := preheatRequests[0]
+			if !strings.HasSuffix(req.path, "/chat/completions") {
+				t.Errorf("preheat path = %q, want OpenAI chat/completions", req.path)
+			}
+			if !strings.Contains(req.body, `"content":"h"`) {
+				t.Errorf("preheat body = %q, want single-char content", req.body)
+			}
+			if !strings.Contains(req.body, `"max_tokens":1`) {
+				t.Errorf("preheat body = %q, want max_tokens 1", req.body)
+			}
+		}
+	})
+
+	t.Run("preheat first attempt fails, second succeeds", func(t *testing.T) {
+		lastServedHostPort = "other.example:443"
+		preheatRequests = nil
+		t.Setenv(config.TinyProviderSwitchDelayEnv, "1ms")
+		attempt := 0
+		failingThenOK := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempt++
+			body, _ := io.ReadAll(r.Body)
+			preheatRequests = append(preheatRequests, preheatProbe{path: r.URL.Path, body: string(body)})
+			if attempt == 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{}`))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		}))
+		defer failingThenOK.Close()
+		switchHostPort := strings.TrimPrefix(failingThenOK.URL, "http://")
+		calls, err := runRound(t, envFor(failingThenOK.URL))
+		if err != nil {
+			t.Fatalf("runJailedRoundFolders: %v", err)
+		}
+		if len(calls) != 1 {
+			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+		}
+		if len(preheatRequests) != 2 {
+			t.Errorf("preheat calls = %d, want exactly 2 (first fails, second succeeds)", len(preheatRequests))
+		}
+		if lastServedHostPort != switchHostPort {
+			t.Errorf("lastServedHostPort = %q, want %q after switch", lastServedHostPort, switchHostPort)
+		}
+	})
+
+	t.Run("preheat fail-closed on non-2xx", func(t *testing.T) {
+		lastServedHostPort = "other.example:443"
+		preheatRequests = nil
+		failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			preheatRequests = append(preheatRequests, preheatProbe{path: r.URL.Path, body: string(body)})
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{}`))
+		}))
+		defer failing.Close()
+		t.Setenv(config.TinyProviderSwitchDelayEnv, "1ms")
+		_, err := runRound(t, envFor(failing.URL))
+		if err == nil || !strings.Contains(err.Error(), "provider switch pre-heat failed") {
+			t.Errorf("runJailedRoundFolders err = %v, want a pre-heat failure", err)
+		}
+		if len(preheatRequests) != 3 {
+			t.Errorf("preheat calls = %d, want exactly 3 (all attempts exhausted before fail-closed)", len(preheatRequests))
+		}
+	})
+
+	t.Run("delay unset: no delay even on host:port change", func(t *testing.T) {
+		lastServedHostPort = "other.example:443"
+		preheatRequests = nil
+		t.Setenv(config.TinyProviderSwitchDelayEnv, "")
+		calls, err := runRound(t, envFor(srv.URL))
+		if err != nil {
+			t.Fatalf("runJailedRoundFolders: %v", err)
+		}
+		if len(calls) != 1 {
+			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+		}
+		if len(preheatRequests) != 0 {
+			t.Errorf("preheat calls = %d, want 0 with delay unset", len(preheatRequests))
+		}
+	})
+
+	t.Run("non-tiny run: host:port change is a no-op", func(t *testing.T) {
+		lastServedHostPort = "other.example:443"
+		preheatRequests = nil
+		t.Setenv("WINGS_TINY", "")
+		t.Setenv(config.TinyProviderSwitchDelayEnv, "50ms")
+		calls, err := runRound(t, envFor(srv.URL))
+		if err != nil {
+			t.Fatalf("runJailedRoundFolders: %v", err)
+		}
+		if len(calls) != 1 {
+			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+		}
+		if len(preheatRequests) != 0 {
+			t.Errorf("preheat calls = %d, want 0 on a non-tiny run", len(preheatRequests))
+		}
+		if lastServedHostPort != "other.example:443" {
+			t.Errorf("lastServedHostPort = %q, want %q unchanged on a non-tiny run", lastServedHostPort, "other.example:443")
 		}
 	})
 }
