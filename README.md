@@ -296,9 +296,13 @@ issue never share live state). Re-running
   is checked out in another worktree at abort time, the snapshot lands
   under a suffixed `aborted/issue-<id>-<n>` name instead.
 - **Operator guidance**: `wings guide` (or `run -a`) messages arrive as a
-  Temporal signal and are prefixed onto the agent's next fix prompt,
+  Temporal signal and are prefixed onto the next agent round's prompt,
   marked as direct operator instructions taking precedence over earlier
-  plan assumptions.
+  plan assumptions — a round already in progress finishes first (nothing
+  interrupts a running agent), reviewer rounds are not steered, and a run
+  that finishes before another round starts never consumes the message.
+  `--wait` selects the delayed form: the message is held for the next
+  reviewer-triggered fix round specifically.
 - **Workflows are selectable**: `wings run -w feature-dev ...` (the
   default) picks from a name registry; adding another flow later is one
   registry entry. The other flows reassemble the same review-gated loop

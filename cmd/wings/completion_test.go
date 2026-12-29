@@ -169,8 +169,8 @@ func TestCompleteFlags(t *testing.T) {
 		{[]string{"run", "-dep", "wf-1", "-"}, []string{
 			"--append", "--cli", "--config", "--dep-skip", "--detach",
 			"--file", "--folder", "--help", "--labyrinth", "--prefix",
-			"--skip-preflight", "--task", "--workflow", "-a", "-c", "-cli",
-			"-d", "-dep-skip", "-f", "-folder", "-h", "-l", "-p",
+			"--skip-preflight", "--task", "--wait", "--workflow", "-a", "-c",
+			"-cli", "-d", "-dep-skip", "-f", "-folder", "-h", "-l", "-p",
 			"-task", "-w",
 		}},
 		// The word after a value-taking flag is being completed as that
@@ -617,7 +617,7 @@ func TestCompletePreCommandValueCandidates(t *testing.T) {
 // guard surface, plus the universal help spellings. Keeping the full sets
 // here catches both wrong offers and omissions of local flags.
 func TestCompleteCommandScopedFlags(t *testing.T) {
-	global := []string{"-c", "--config", "-w", "--workflow", "-d", "--detach", "-p", "--prefix", "-cli", "--cli", "-folder", "--folder", "-dep", "--depends", "-task", "--task", "-f", "--file", "-l", "--labyrinth", "-a", "--append", "-t", "--type", "--skip-preflight", "-dep-skip", "--dep-skip", "--yes", "--status", "-cot", "--cot", "-cot-n", "--cot-n", "--rotate-keys", "-v", "--verbose"}
+	global := []string{"-c", "--config", "-w", "--workflow", "-d", "--detach", "-p", "--prefix", "-cli", "--cli", "-folder", "--folder", "-dep", "--depends", "-task", "--task", "-f", "--file", "-l", "--labyrinth", "-a", "--append", "-t", "--type", "--skip-preflight", "-dep-skip", "--dep-skip", "--wait", "--yes", "--status", "-cot", "--cot", "-cot-n", "--cot-n", "--rotate-keys", "-v", "--verbose"}
 	longOnly := func(spellings []string) []string {
 		var out []string
 		for _, spelling := range spellings {
@@ -628,9 +628,9 @@ func TestCompleteCommandScopedFlags(t *testing.T) {
 		return out
 	}
 	sets := map[string][]string{
-		"run":               {"-c", "--config", "-w", "--workflow", "-d", "--detach", "-p", "--prefix", "-cli", "--cli", "-folder", "--folder", "-dep", "--depends", "-task", "--task", "-f", "--file", "-l", "--labyrinth", "-a", "--append", "--skip-preflight", "-dep-skip", "--dep-skip"},
+		"run":               {"-c", "--config", "-w", "--workflow", "-d", "--detach", "--wait", "-p", "--prefix", "-cli", "--cli", "-folder", "--folder", "-dep", "--depends", "-task", "--task", "-f", "--file", "-l", "--labyrinth", "-a", "--append", "--skip-preflight", "-dep-skip", "--dep-skip"},
 		"continue":          {"-c", "--config", "-d", "--detach", "-cli", "--cli"},
-		"guide":             {"-c", "--config"},
+		"guide":             {"-c", "--config", "--wait"},
 		"attach":            {"-c", "--config"},
 		"list":              {"-c", "--config"},
 		"status":            {"-c", "--config", "-v", "--verbose"},

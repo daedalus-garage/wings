@@ -973,20 +973,30 @@ func verifyBranch(repoPath, ref string) error {
 	return nil
 }
 
-// guidePipeline sends operator guidance to a running pipeline: the message
-// travels as a "guide" signal and is folded into the pipeline's next agent
-// fix prompt. The empty run ID addresses the latest execution.
-func guidePipeline(cfg config.Config, workflowID, message string) error {
+// guidePipeline sends operator guidance to a running pipeline. The direct
+// default travels as a "guide-direct" signal and lands in the next agent
+// round's prompt — runAgent, the one dispatch every round routes through,
+// drains it at entry; a round already in progress finishes first. wait
+// instead travels as the old "guide" signal, held for the next
+// reviewer-triggered fix round specifically. The empty run ID addresses
+// the latest execution.
+func guidePipeline(cfg config.Config, workflowID, message string, wait bool) error {
 	c, err := newClient(cfg)
 	if err != nil {
 		return err
 	}
 	defer c.Close()
 
-	if err := c.SignalWorkflow(context.Background(), workflowID, "", "guide", message); err != nil {
+	signal := "guide-direct"
+	when := "it lands in the next agent round's prompt (a round already in progress finishes first; nothing is interrupted)"
+	if wait {
+		signal = "guide"
+		when = "it waits for the next reviewer-triggered fix round"
+	}
+	if err := c.SignalWorkflow(context.Background(), workflowID, "", signal, message); err != nil {
 		return fmt.Errorf("signal workflow %s: %w", workflowID, err)
 	}
-	fmt.Printf("Guidance sent to %s — it lands in the next agent round.\n", workflowID)
+	fmt.Printf("Guidance sent to %s — %s.\n", workflowID, when)
 	return nil
 }
 

@@ -241,6 +241,13 @@ type agentRecorder struct {
 	// dispatch one; those tests record inputs to prove zero without
 	// requiring a call.
 	maybe bool
+	// onCall, when set, fires inside each dispatched round's activity —
+	// the workflow is blocked awaiting the run while it fires, so a test
+	// signal sent here is buffered by the workflow's signal channel before
+	// the next round builds its prompt. This is the mid-round timing the
+	// guidance tests pin: nothing interrupts the round in progress, and
+	// the buffered message lands at the next boundary.
+	onCall func(in activities.AgentRunInput)
 }
 
 func (r *agentRecorder) record() {
@@ -249,6 +256,9 @@ func (r *agentRecorder) record() {
 			for _, a := range args {
 				if in, ok := a.(activities.AgentRunInput); ok {
 					r.inputs = append(r.inputs, in)
+					if r.onCall != nil {
+						r.onCall(in)
+					}
 				}
 			}
 		}).
@@ -1025,6 +1035,282 @@ func TestAppendModeGuidedRoundCarriesFrozenJail(t *testing.T) {
 	}
 	if !reflect.DeepEqual(fix.Jail, jail) {
 		t.Errorf("guided fix round Jail = %+v, want the submit-frozen overrides verbatim — the append mints zero jail of its own", fix.Jail)
+	}
+	env.AssertExpectations(t)
+}
+
+// TestFeatureDevWorkflowDirectGuidanceNextRound pins the direct default's
+// delivery face: a guide-direct signal sent while an agent round is
+// running does not interrupt it — the running round finishes on its own
+// prompt — and the message lands in the very next agent round's prompt,
+// whatever kind of round it is. The next round here is the phase-2 tester,
+// which is no reviewer-triggered fix round: that is exactly what makes
+// direct mode direct, and what the old guide-signal path never did.
+func TestFeatureDevWorkflowDirectGuidanceNextRound(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	rec := &agentRecorder{env: env}
+	var rounds int
+	rec.onCall = func(in activities.AgentRunInput) {
+		rounds++
+		if rounds == 1 {
+			// Mid-round steering: the implement round is already running
+			// on its own prompt; the signal buffers until the next
+			// boundary instead of reaching the live process.
+			env.SignalWorkflow("guide-direct", "keep the migration reversible")
+		}
+	}
+	rec.record()
+	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{{Approved: true}}}
+	rev.record()
+
+	stubTestPhase(env)
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("wings/issue-42-1", nil).Once()
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	// Two rounds and a green close: the guidance caused no extra rounds —
+	// it rode the dispatch that was next anyway.
+	if len(rec.inputs) != 2 {
+		t.Fatalf("agent ran %d times, want 2 (implement, tests)", len(rec.inputs))
+	}
+	if strings.Contains(rec.inputs[0].Prompt, "keep the migration reversible") {
+		t.Errorf("the running implement round was interrupted by the guidance: %q", rec.inputs[0].Prompt)
+	}
+	tester := rec.inputs[1].Prompt
+	if !strings.Contains(tester, "OPERATOR GUIDANCE") ||
+		!strings.Contains(tester, "keep the migration reversible") {
+		t.Errorf("the next round's prompt (the tester, no fix round) lacks the guidance: %q", tester)
+	}
+	env.AssertExpectations(t)
+}
+
+// TestFeatureDevWorkflowDirectGuidanceMultipleDrainsOnce pins the direct
+// form's multi-message face: two guide-direct signals sent between rounds
+// land together, in send order, in the next round's prompt, and drain
+// once — the second reviewer-triggered fix round (the review rejected
+// twice) re-dispatches no guidance, so a steer never repeats round after
+// round. The exact round count is the convergence pin: the run ends when
+// the review approves, not when the messages run out.
+func TestFeatureDevWorkflowDirectGuidanceMultipleDrainsOnce(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	rec := &agentRecorder{env: env}
+	rec.record()
+
+	// Code review rejects twice — the operator steers between rounds,
+	// right after the first rejection — and approves on the third look;
+	// the test review approves.
+	var reviewCalls int
+	env.OnActivity(activities.RunJailedReviewerActivity, mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) {
+			reviewCalls++
+			if reviewCalls == 1 {
+				env.SignalWorkflow("guide-direct", "first steer: shrink the diff")
+				env.SignalWorkflow("guide-direct", "second steer: drop the TODO")
+			}
+		}).
+		Return(func(ctx context.Context, in activities.ReviewInput) (activities.ReviewResult, error) {
+			if reviewCalls <= 2 {
+				return activities.ReviewResult{Approved: false, Comments: "rename foo to bar"}, nil
+			}
+			return activities.ReviewResult{Approved: true}, nil
+		})
+
+	stubTestPhase(env)
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("wings/issue-42-1", nil).Once()
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	// implement, tests, and one fix per rejection: four rounds, the run
+	// converging on the third look's approval.
+	if len(rec.inputs) != 4 {
+		t.Fatalf("agent ran %d times, want 4 (implement, tests, two review-fix)", len(rec.inputs))
+	}
+	fix := rec.inputs[2].Prompt
+	if !strings.Contains(fix, "OPERATOR GUIDANCE") {
+		t.Errorf("first fix prompt lacks the guidance prefix: %q", fix)
+	}
+	first, second := strings.Index(fix, "first steer: shrink the diff"), strings.Index(fix, "second steer: drop the TODO")
+	if first == -1 || second == -1 {
+		t.Fatalf("first fix prompt lacks the steers: %q", fix)
+	}
+	if first > second {
+		t.Errorf("steers landed out of send order in the fix prompt: %q", fix)
+	}
+	// Drained once: the guidance rode the first fix round only — the next
+	// fix round runs on the review comments alone.
+	later := rec.inputs[3].Prompt
+	if strings.Contains(later, "OPERATOR GUIDANCE") || strings.Contains(later, "shrink the diff") {
+		t.Errorf("guidance repeated into the second fix prompt: %q", later)
+	}
+	env.AssertExpectations(t)
+}
+
+// TestFeatureDevWorkflowWaitGuidanceSkipsToFixRound pins --wait's delayed
+// face: a guide signal sent while an agent round is running is not
+// injected into that round, skips every non-fix round after it (the tester
+// here), and surfaces only in the reviewer-triggered fix prompt — ahead of
+// the review comments, the delayed form's precedence pin.
+func TestFeatureDevWorkflowWaitGuidanceSkipsToFixRound(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	rec := &agentRecorder{env: env}
+	var rounds int
+	rec.onCall = func(in activities.AgentRunInput) {
+		rounds++
+		if rounds == 1 {
+			env.SignalWorkflow("guide", "write the missing tests first")
+		}
+	}
+	rec.record()
+
+	// Code review rejects once, then approves; test review approves.
+	rev := &reviewerRecorder{env: env, script: []reviewStep{
+		{result: activities.ReviewResult{Approved: false, Comments: "rename foo to bar"}},
+	}, stub: []activities.ReviewResult{{Approved: true}}}
+	rev.record()
+
+	stubTestPhase(env)
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("wings/issue-42-1", nil).Once()
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	if len(rec.inputs) != 3 {
+		t.Fatalf("agent ran %d times, want 3 (implement, tests, review-fix)", len(rec.inputs))
+	}
+	for i, in := range rec.inputs[:2] {
+		if strings.Contains(in.Prompt, "OPERATOR GUIDANCE") ||
+			strings.Contains(in.Prompt, "write the missing tests first") {
+			t.Errorf("wait-mode guidance reached round %d before any fix round: %q", i, in.Prompt)
+		}
+	}
+	fix := rec.inputs[2].Prompt
+	if !strings.Contains(fix, "OPERATOR GUIDANCE") ||
+		!strings.Contains(fix, "write the missing tests first") {
+		t.Errorf("the reviewer-triggered fix prompt lacks the held guidance: %q", fix)
+	}
+	// Precedence: the guidance rides ahead of the review comments.
+	if strings.Index(fix, "write the missing tests first") > strings.Index(fix, "rename foo to bar") {
+		t.Errorf("guidance lost its lead over the review comments in the fix prompt: %q", fix)
+	}
+	env.AssertExpectations(t)
+}
+
+// TestFeatureDevWorkflowWaitGuidanceStrandedByApproval pins the delayed
+// form's documented strand: a guide signal with no reviewer-triggered fix
+// round ahead — both reviews approve — is never consumed. The run still
+// terminates green with no extra rounds (the fix-prompt drain points never
+// fire), so an operator's --wait message can vanish by design, never wedge
+// the run.
+func TestFeatureDevWorkflowWaitGuidanceStrandedByApproval(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	rec := &agentRecorder{env: env}
+	var rounds int
+	rec.onCall = func(in activities.AgentRunInput) {
+		rounds++
+		if rounds == 1 {
+			env.SignalWorkflow("guide", "hold this for the fix round")
+		}
+	}
+	rec.record()
+	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{{Approved: true}}}
+	rev.record()
+
+	stubTestPhase(env)
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("wings/issue-42-1", nil).Once()
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	if len(rec.inputs) != 2 {
+		t.Fatalf("agent ran %d times, want 2 (implement, tests)", len(rec.inputs))
+	}
+	for i, in := range rec.inputs {
+		if strings.Contains(in.Prompt, "OPERATOR GUIDANCE") ||
+			strings.Contains(in.Prompt, "hold this for the fix round") {
+			t.Errorf("stranded guidance was consumed by round %d: %q", i, in.Prompt)
+		}
+	}
+	env.AssertExpectations(t)
+}
+
+// TestFeatureDevWorkflowDirectGuidanceStrandedByPark pins the direct form's
+// strand face at a terminal state: a guide-direct signal sent while the
+// run's last agent round executes stays unconsumed when that round's
+// review parks the run — no further round ever builds, and the park (the
+// run's own terminal state) carries the preserved attempt instead of the
+// message.
+func TestFeatureDevWorkflowDirectGuidanceStrandedByPark(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	rec := &agentRecorder{env: env}
+	var rounds int
+	rec.onCall = func(in activities.AgentRunInput) {
+		rounds++
+		if rounds == 2 {
+			// The tester round is the run's last: its review parks.
+			env.SignalWorkflow("guide-direct", "too late to land anywhere")
+		}
+	}
+	rec.record()
+
+	// The code review halts the run for maintainer input.
+	rev := &reviewerRecorder{env: env, script: []reviewStep{
+		{result: activities.ReviewResult{NeedsMaintainer: true, Comments: "the intent is stated nowhere"}},
+	}, stub: []activities.ReviewResult{{NeedsMaintainer: true}}}
+	rev.record()
+
+	stubTestPhase(env)
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+
+	err := env.GetWorkflowError()
+	if err == nil {
+		t.Fatal("want the workflow parked")
+	}
+	if !strings.Contains(err.Error(), ErrAwaitingMaintainer.Error()) {
+		t.Errorf("park error %q should contain %q", err, ErrAwaitingMaintainer.Error())
+	}
+	if len(rec.inputs) != 2 {
+		t.Fatalf("agent ran %d times, want 2 (implement, tests; the park precedes any fix)", len(rec.inputs))
+	}
+	for i, in := range rec.inputs {
+		if strings.Contains(in.Prompt, "OPERATOR GUIDANCE") ||
+			strings.Contains(in.Prompt, "too late to land anywhere") {
+			t.Errorf("stranded guidance was consumed by round %d: %q", i, in.Prompt)
+		}
 	}
 	env.AssertExpectations(t)
 }

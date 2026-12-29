@@ -13,11 +13,12 @@ USAGE
 
 WORKFLOW COMMANDS
   fly         Start an implementation pipeline for an issue
-              flags: -w -d -p -cli -folder -dep -task -f -l -a --skip-preflight
+              flags: -w -d -p -cli -folder -dep -task -f -l -a --wait --skip-preflight
   mend        Resume a closed, failed, or parked session
               flags: -d -cli
-  steer       Send operator instructions to a running pipeline
-              flags: none
+  steer       Send operator instructions to a running pipeline (the next agent
+              round by default; --wait holds them for the next fix round)
+              flags: --wait
   witness     Reconnect to an in-flight or completed pipeline
               flags: none
   threads     Display past and current sessions on the task queue
@@ -195,7 +196,7 @@ var commandHelp = map[string]string{
 
 USAGE
   wings [-c config.yaml] [-w workflow] run [-d] [-p prefix] [-cli agent] [-dep workflow-id] [-task path] [-l task-ref] [--skip-preflight] <repo-path> <issue-id> "<prompt>"
-  wings [-c config.yaml] run -a <workflow-id> ["<prompt>"]   (append mode)
+  wings [-c config.yaml] run -a [--wait] <workflow-id> ["<prompt>"]   (append mode)
 
 ARGUMENTS
   <repo-path>    Path to the repository the pipeline works in. When the repo
@@ -336,11 +337,17 @@ FLAGS
                           folder is auto-granted (a labyrinth task has none).
                           Fresh runs only — rejected in append mode.
   -a, --append <id>       Append mode: target an already-running pipeline instead
-                          of starting a new run — the prompt is folded into the
-                          agent's next fix round (same as "wings guide").
+                          of starting a new run — the same operator surface as
+                          "wings guide": the prompt lands in the next agent
+                          round's prompt, with --wait held for the next
+                          reviewer-triggered fix round instead.
                           -f works here too (the prompt only — it grants no
                           folder); -d, -p, and -folder are rejected: the run
                           keeps what it started with.
+  --wait                  Guide/steer and append mode: hold the message for the
+                          next reviewer-triggered fix round instead of landing
+                          it in the next agent round's prompt (the default).
+                          Rejected on a fresh run and every other command.
 
 PREFLIGHT
 Before dispatching, run checks two things, in order. First, the target
@@ -398,9 +405,18 @@ EXAMPLE
 
 USAGE
   wings [-c config.yaml] guide <workflow-id> "<message>"
+  wings [-c config.yaml] guide --wait <workflow-id> "<message>"
 
-The message is folded into the agent's next fix prompt, steering a stuck
-review loop without restarting the run.
+The message is delivered at the next agent round's prompt — whichever
+round the run dispatches next (implement, fix, test, rebuild, tiny step).
+A round already in progress finishes first: guidance never interrupts a
+running agent, and a run that finishes before another round starts never
+consumes the message. Reviewer rounds are not steered — the guidance
+reaches the working agent.
+
+--wait selects the delayed form instead: the message is held for the next
+reviewer-triggered fix round specifically, so a run that approves or
+parks before another fix never consumes it.
 
 EXAMPLE
   $ wings guide wings-42 "Focus on the database migration first"
@@ -1116,7 +1132,7 @@ without reinstalling anything.
 
 USAGE
   wings [-c config.yaml] [-w workflow] run [-d] [-p prefix] [-cli agent] [-dep workflow-id] [-task path] [-l task-ref] [--skip-preflight] <repo-path> <issue-id> "<prompt>"
-  wings [-c config.yaml] run -a <workflow-id> ["<prompt>"]   (append mode)
+  wings [-c config.yaml] run -a [--wait] <workflow-id> ["<prompt>"]   (append mode)
 
 Use "wings run --help" for the full reference.
 `,
@@ -1166,7 +1182,7 @@ Use "wings dash --help" for the full reference.
 	"steer": `wings steer — alias of wings guide.
 
 USAGE
-  wings [-c config.yaml] guide <workflow-id> "<message>"
+  wings [-c config.yaml] guide [--wait] <workflow-id> "<message>"
 
 Use "wings guide --help" for the full reference.
 `,

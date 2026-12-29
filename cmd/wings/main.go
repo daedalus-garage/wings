@@ -311,7 +311,7 @@ func main() {
 			if err := ensureWorkerActive(cfg, configPath.configPath); err != nil {
 				fail("run", err)
 			}
-			if err := guidePipeline(cfg, configPath.appendID, prompt); err != nil {
+			if err := guidePipeline(cfg, configPath.appendID, prompt, configPath.wait); err != nil {
 				fail("run", err)
 			}
 		} else {
@@ -361,7 +361,7 @@ func main() {
 			usageFail(`guide takes <workflow-id> "<message>"`)
 		}
 		cfg := loadConfig(configPath.configPath)
-		if err := guidePipeline(cfg, args[1], args[2]); err != nil {
+		if err := guidePipeline(cfg, args[1], args[2], configPath.wait); err != nil {
 			fail("guide", err)
 		}
 	case "continue", "mend":
