@@ -4877,6 +4877,125 @@ func TestJailedRoundPackageRelay(t *testing.T) {
 	})
 }
 
+// TestJailEnvStaging pins the ai_jail env staging in runJailedRoundFolders:
+// a staged value lands in the round env before the egress derivation runs —
+// so a staged GOPROXY both rides the --env passthrough into the sandbox and
+// yields its --allow-host grants through the same derivation the round env
+// rides (no new grant code) — a round env already carrying the name is
+// never clobbered (the operator's ambient wins over config), a
+// hands-selected round stages nothing (the serve daemon composes its own
+// env, and a staged value here would leak into every served hands round),
+// and staging gates per name at composition time.
+func TestJailEnvStaging(t *testing.T) {
+	scrubBugFilingEnv(t)
+	newStubLog(t)
+	stubBin(t, "ai-jail", "exit 0")
+
+	wt := gitRepo(t)
+	baseEnv := []string{
+		"PATH=/bin",
+		"HOME=" + wt,
+		"ANTHROPIC_API_KEY=sk",
+	}
+
+	run := func(t *testing.T, jail *config.JailOverrides, env []string) []stubCall {
+		t.Helper()
+		ctx := context.Background()
+		if jail != nil {
+			ctx = withJailOverrides(ctx, jail)
+		}
+		resetJailLog(t)
+		res, err := runJailedRoundFolders(ctx, env, RoleDev, "claude", wt, "fix the bug", nil, nil, "", "")
+		if err != nil {
+			t.Fatalf("runJailedRoundFolders: %v", err)
+		}
+		_ = res
+		return readCalls(t, os.Getenv("STUB_LOG"))
+	}
+
+	t.Run("a staged value lands before the derivation and grants its host", func(t *testing.T) {
+		calls := run(t, &config.JailOverrides{Env: map[string]string{"GOPROXY": "https://proxy.golang.org,direct"}}, baseEnv)
+		if len(calls) != 1 {
+			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+		}
+		if calls[0].Env["GOPROXY"] != "https://proxy.golang.org,direct" {
+			t.Errorf("round env GOPROXY = %q, want the staged value riding the --env passthrough into the sandbox", calls[0].Env["GOPROXY"])
+		}
+		if got := flagValues(calls[0].Args, "--allow-host"); !slices.Equal(got, []string{"api.anthropic.com", "proxy.golang.org"}) {
+			t.Errorf("--allow-host = %v, want the channel default plus the staged GOPROXY's host — the staged value must land before the derivation, not after", got)
+		}
+	})
+
+	t.Run("an ambient round env wins over the staged value", func(t *testing.T) {
+		ambient := append(slices.Clone(baseEnv), "GOPROXY=https://mirror.example,direct")
+		calls := run(t, &config.JailOverrides{Env: map[string]string{"GOPROXY": "https://proxy.golang.org,direct"}}, ambient)
+		if len(calls) != 1 {
+			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+		}
+		if calls[0].Env["GOPROXY"] != "https://mirror.example,direct" {
+			t.Errorf("round env GOPROXY = %q, want the operator's ambient untouched — staging never clobbers", calls[0].Env["GOPROXY"])
+		}
+		if got := flagValues(calls[0].Args, "--allow-host"); !slices.Equal(got, []string{"api.anthropic.com", "mirror.example"}) {
+			t.Errorf("--allow-host = %v, want the ambient mirror's host granted and no proxy.golang.org from the staged value", got)
+		}
+	})
+
+	t.Run("staging gates per name and a non-allowlisted name stops at the spawn gate", func(t *testing.T) {
+		env := []string{"PATH=/bin", "GOPROXY=https://mirror.example,direct"}
+		staged := stageJailEnv(slices.Clone(env), map[string]string{
+			"GOPROXY":     "https://proxy.golang.org,direct", // the ambient carries it: skipped
+			"NO_PROXY":    "127.0.0.1,localhost,::1",         // absent and allow-listed: lands
+			"WINGS_AGENT": "claude",                          // absent but a worker control knob: lands inertly
+		})
+		if got := envLookup(staged, "GOPROXY"); got != "https://mirror.example,direct" {
+			t.Errorf("staged env GOPROXY = %q, want the ambient untouched — the gate is per name", got)
+		}
+		if got := envLookup(staged, "NO_PROXY"); got != "127.0.0.1,localhost,::1" {
+			t.Errorf("staged env NO_PROXY = %q, want the absent allow-listed name staged", got)
+		}
+		spawned := roundEnvAllowlist(staged)
+		if got := envLookup(spawned, "WINGS_AGENT"); got != "" {
+			t.Errorf("spawn env WINGS_AGENT = %q, want the non-allowlisted staged name stripped at the gate — staging must not become a path around the scrub lists", got)
+		}
+		if got := envLookup(spawned, "NO_PROXY"); got != "127.0.0.1,localhost,::1" {
+			t.Errorf("spawn env NO_PROXY = %q, want the allow-listed staged name riding the --env passthrough", got)
+		}
+	})
+
+	t.Run("a hands-selected round stages nothing", func(t *testing.T) {
+		handsNoDeliveryRoundEnv(t)
+		hwt := shortGitRepo(t)
+		t.Cleanup(func() { StopHandsServeDaemon(hwt) })
+		log := newStubLog(t)
+		stubHandsServeDaemon(t, handsServeScriptOf(round(
+			serveStarted(0, "sess-env-skip").step(),
+			serveDelivered(1, "delivered with an unstaged env").step(),
+		)))
+
+		res, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+			WorktreePath: hwt,
+			Prompt:       "plan the work",
+			Jail:         &config.JailOverrides{Env: map[string]string{"GOPROXY": "https://staged-hands.example,direct"}},
+		})
+		if err != nil {
+			t.Fatalf("round with input jail: %v", err)
+		}
+		if res.Text != "delivered with an unstaged env" {
+			t.Errorf("res.Text = %q, want the ride's delivery", res.Text)
+		}
+		calls := readCalls(t, log)
+		if len(calls) != 1 {
+			t.Fatalf("ai-jail called %d times, want 1 — the daemon spawn whose env this pin reads", len(calls))
+		}
+		if calls[0].Env["GOPROXY"] == "https://staged-hands.example,direct" {
+			t.Errorf("hands daemon env carries the staged GOPROXY — hands rounds stage nothing, the serve daemon composes its own env")
+		}
+		if got := flagValues(calls[0].Args, "--allow-host"); slices.Contains(got, "staged-hands.example") {
+			t.Errorf("daemon --allow-host = %v, want no grant from the staged value — hands rounds stage nothing", got)
+		}
+	})
+}
+
 func TestCapFailureReasonTail(t *testing.T) {
 	t.Run("under the cap rides verbatim", func(t *testing.T) {
 		in := strings.Repeat("a", 100)

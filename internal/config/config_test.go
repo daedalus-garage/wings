@@ -5492,6 +5492,8 @@ func TestJailOverridesParsesAIJailSection(t *testing.T) {
   deny_paths:
     - .env
   package_relay: http://127.0.0.1:8080
+  env:
+    GOPROXY: https://proxy.golang.org,direct
 `))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
@@ -5518,6 +5520,9 @@ func TestJailOverridesParsesAIJailSection(t *testing.T) {
 	if j.PackageRelay != "http://127.0.0.1:8080" {
 		t.Errorf("PackageRelay = %q, want http://127.0.0.1:8080", j.PackageRelay)
 	}
+	if len(j.Env) != 1 || j.Env["GOPROXY"] != "https://proxy.golang.org,direct" {
+		t.Errorf("Env = %v, want {GOPROXY: https://proxy.golang.org,direct}", j.Env)
+	}
 }
 
 func TestJailOverridesAbsentSection(t *testing.T) {
@@ -5542,7 +5547,9 @@ func TestJailOverridesUnknownKeyFails(t *testing.T) {
 
 // TestJailOverridesValidation pins submit-time validation of every grant:
 // bare hosts, in-range ports, mount source/dest pairs, non-empty deny
-// paths, and an absolute relay URL. Each invalid class rejects the load on
+// paths, an absolute relay URL, and the staged env's blocklist (wings
+// control knobs, the provider-derived names, PATH and HOME, empty names,
+// and newline-bearing values). Each invalid class rejects the load on
 // its own with the offending field named.
 func TestJailOverridesValidation(t *testing.T) {
 	header := "ai_jail:\n"
@@ -5556,9 +5563,9 @@ func TestJailOverridesValidation(t *testing.T) {
 	}
 
 	invalid := []struct {
-		name string
+		name  string
 		field string // the indented block under ai_jail:
-		want string
+		want  string
 	}{
 		{"allow host carries port", "  allow_hosts:\n    - example.com:8080\n", "bare host name"},
 		{"allow host carries scheme", "  allow_hosts:\n    - https://example.com\n", "bare host name"},
@@ -5574,6 +5581,12 @@ func TestJailOverridesValidation(t *testing.T) {
 		{"deny path empty", "  deny_paths:\n    - \"\"\n", "must not be empty"},
 		{"package relay no host", "  package_relay: http://\n", "not an absolute URL with a host"},
 		{"package relay no scheme", "  package_relay: 127.0.0.1:8080\n", "not an absolute URL with a host"},
+		{"env name is a wings knob", "  env:\n    WINGS_AGENT: claude\n", "env \"WINGS_AGENT\": WINGS_ names are wings control knobs"},
+		{"env name is a provider credential", "  env:\n    ANTHROPIC_API_KEY: sk\n", "env \"ANTHROPIC_API_KEY\": provider-derived names cannot be staged"},
+		{"env name PATH", "  env:\n    PATH: /usr/bin\n", "env \"PATH\": PATH belongs to the round env's curated passthrough"},
+		{"env name HOME", "  env:\n    HOME: /home/operator\n", "env \"HOME\": HOME belongs to the round env's curated passthrough"},
+		{"env entry empty name", "  env:\n    \"\": x\n", "an entry has an empty name"},
+		{"env value carries a newline", "  env:\n    MULTI: \"line1\\nline2\"\n", "env \"MULTI\": value contains a newline"},
 	}
 	for _, tc := range invalid {
 		t.Run(tc.name, func(t *testing.T) {

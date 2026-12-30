@@ -933,7 +933,18 @@ metrics:
 # (loopback rides the forwarded port, private/CGNAT gets
 # --allow-private-host, anything else plain --allow-host); a
 # configured-but-unreachable relay fails the round fast. Reviewer and
-# hands rounds never stage a relay. The same grants can be staged per-repo
+# hands rounds never stage a relay. env stages environment variables into
+# every jailed round's env (a name: value map) before the filtered-egress
+# derivation runs — a staged value rides the --env passthrough into the
+# sandbox and yields its egress grants through the same derivation the
+# round env rides (a staged GOPROXY, e.g. https://proxy.golang.org,direct,
+# fixes a cold in-jail module fetch on a worker whose own environment
+# carries no GOPROXY). A staged value never clobbers: it applies only
+# when the round env lacks that name. Hands rounds stage nothing. Blocked
+# at load: names prefixed WINGS_, the provider-derived names, PATH, HOME
+# (wings control knobs and the round env's curated passthrough; staging
+# cannot bypass the scrub lists), empty names, and values containing
+# newlines. The same grants can be staged per-repo
 # in .wings/aijail.yaml — the file carries these fields at the top level
 # (no ai_jail: nesting, not a full config) and wins outright over this
 # section whenever it exists, an empty file included. Decoding is strict
@@ -946,6 +957,7 @@ ai_jail:
   mounts: []
   deny_paths: []
   package_relay: ""
+  env: {}
 `
 
 // examplePromptBlock is the prompt: section — the "prompt" profile's slice.

@@ -440,6 +440,16 @@ The `ai_jail:` section (every field optional):
   `--allow-private-host`, anything else plain `--allow-host`). Empty
   stages no relay and grants no relay egress. Reviewer and hands rounds
   never stage it. A configured-but-unreachable relay fails fast.
+- `env`: environment variables staged into every jailed round's env (a
+  `name: value` map) before the filtered-egress derivation runs — a
+  staged value rides the `--env` passthrough into the sandbox and yields
+  its egress grants through the same derivation the round env rides. A
+  staged value never clobbers: it applies only when the round env lacks
+  that name, so an operator's own ambient (a private `GOPROXY` mirror)
+  wins over config. Hands rounds stage nothing. Blocked at load — names
+  prefixed `WINGS_`, the provider-derived names, `PATH`, `HOME` (wings
+  control knobs and the round env's curated passthrough; staging cannot
+  bypass the scrub lists), empty names, and values containing newlines.
 
 The repo-staged `.wings/aijail.yaml` carries these same fields at the top
 level — no `ai_jail:` nesting, and not a full wings config:
@@ -492,5 +502,23 @@ The sandbox sees the host cache at `.wings-pub-cache` inside the
 worktree; run `PUB_CACHE="$PWD/.wings-pub-cache" flutter pub get` (pin it
 in the repo's build scripts or the run's brief) so fetches go through the
 relay and land in the mounted cache.
+
+**Staged env.** `env` stages variables into every jailed round before
+the egress derivation runs, so a cold in-jail module fetch works even
+when the worker's own environment carries no `GOPROXY` (an unset
+variable yields no grant — Go's built-in default stays invisible to the
+derivation):
+
+```yaml
+ai_jail:
+  env:
+    GOPROXY: https://proxy.golang.org,direct
+```
+
+Every parseable URL in the staged `GOPROXY` CSV joins the round's
+grants (`--allow-host proxy.golang.org` here) through the existing
+derivation — no separate `allow_hosts` entry needed. `.wings/aijail.yaml`
+carries `env` the same way at the top level and wins over this section
+whenever the file exists.
 
 `wings` or `wings --help` prints full usage.

@@ -1361,22 +1361,26 @@ func TestStartDispatchLabyrinth(t *testing.T) {
 
 // TestRunStartJailOverridesQ4 pins submit-time ai-jail override resolution:
 // the project's .wings/aijail.yaml wins over the config's ai_jail: section
-// (Q4: the file replaces, it does not merge), an absent file leaves the
-// config's section, and neither source leaves nil. A malformed grant in the
-// file fails at submit before any dispatch.
+// (Q4: the file replaces, it does not merge — the staged env map included),
+// an absent file leaves the config's section, and neither source leaves
+// nil. A malformed grant in the file fails at submit before any dispatch.
 func TestRunStartJailOverridesQ4(t *testing.T) {
 	cfgYAML := "agent: claude\n" +
 		"ai_jail:\n" +
 		"  allow_hosts:\n" +
 		"    - example.com\n" +
 		"  deny_paths:\n" +
-		"    - .env\n"
+		"    - .env\n" +
+		"  env:\n" +
+		"    GOPROXY: https://config-proxy.example,direct\n"
 	// The file's documented shape: the JailOverrides fields at the top
 	// level, no ai_jail: nesting (config.LoadJailFile decodes the
 	// overrides directly, strict).
 	fileYAML := "allow_hosts:\n" +
 		"    - relay.internal\n" +
-		"package_relay: http://127.0.0.1:9090\n"
+		"package_relay: http://127.0.0.1:9090\n" +
+		"env:\n" +
+		"    GOPROXY: https://file-proxy.example,direct\n"
 
 	baseReq := func(repo string) Request {
 		return Request{
@@ -1417,6 +1421,9 @@ func TestRunStartJailOverridesQ4(t *testing.T) {
 		if len(in.Jail.DenyPaths) != 0 {
 			t.Errorf("input Jail.DenyPaths = %v, want none — the file replaces the config section", in.Jail.DenyPaths)
 		}
+		if len(in.Jail.Env) != 1 || in.Jail.Env["GOPROXY"] != "https://file-proxy.example,direct" {
+			t.Errorf("input Jail.Env = %v, want the file's GOPROXY alone — the file replaces the config section's env", in.Jail.Env)
+		}
 	})
 
 	t.Run("an absent file leaves the config section", func(t *testing.T) {
@@ -1430,6 +1437,9 @@ func TestRunStartJailOverridesQ4(t *testing.T) {
 		if in.Jail == nil || !slices.Equal(in.Jail.AllowHosts, []string{"example.com"}) ||
 			!slices.Equal(in.Jail.DenyPaths, []string{".env"}) {
 			t.Errorf("input Jail = %+v, want the config's ai_jail section", in.Jail)
+		}
+		if in.Jail == nil || len(in.Jail.Env) != 1 || in.Jail.Env["GOPROXY"] != "https://config-proxy.example,direct" {
+			t.Errorf("input Jail.Env = %v, want the config section's staged env", in.Jail)
 		}
 	})
 
@@ -1476,8 +1486,9 @@ func TestRunStartJailOverridesQ4(t *testing.T) {
 }
 
 // TestLoadJailOverrides pins the file reader itself: a missing file yields
-// (nil, nil); a present file decodes the overrides' top-level fields; an
-// out-of-range grant fails grant validation instead of returning nil.
+// (nil, nil); a present file decodes the overrides' top-level fields (the
+// staged env map included); an out-of-range grant or a blocked env name
+// fails grant validation instead of returning nil.
 func TestLoadJailOverrides(t *testing.T) {
 	dir := t.TempDir()
 	got, err := LoadJailOverrides(filepath.Join(dir, ".wings", "aijail.yaml"))
@@ -1499,6 +1510,17 @@ func TestLoadJailOverrides(t *testing.T) {
 		t.Errorf("LoadJailOverrides(present) = %v, %v, want the file's grants", got, err)
 	}
 
+	if err := os.WriteFile(filepath.Join(dir, ".wings", "aijail.yaml"), []byte("env:\n    GOPROXY: https://file-proxy.example,direct\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err = LoadJailOverrides(filepath.Join(dir, ".wings", "aijail.yaml"))
+	if err != nil {
+		t.Fatalf("LoadJailOverrides(env): %v", err)
+	}
+	if got == nil || len(got.Env) != 1 || got.Env["GOPROXY"] != "https://file-proxy.example,direct" {
+		t.Errorf("LoadJailOverrides(env) = %v, %v, want the file's staged env", got, err)
+	}
+
 	if err := os.WriteFile(filepath.Join(dir, ".wings", "aijail.yaml"), []byte("forward_ports:\n    - 70000\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -1510,5 +1532,16 @@ func TestLoadJailOverrides(t *testing.T) {
 	// validation, never the strict decode.
 	if !strings.Contains(err.Error(), "out of range 1-65535") {
 		t.Errorf("LoadJailOverrides(out-of-range port) error = %v, want the port's validation refusal", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, ".wings", "aijail.yaml"), []byte("env:\n    WINGS_FOO: 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = LoadJailOverrides(filepath.Join(dir, ".wings", "aijail.yaml"))
+	if err == nil {
+		t.Fatal("LoadJailOverrides(wings-knob env name) = nil error, want a refusal")
+	}
+	if !strings.Contains(err.Error(), "env \"WINGS_FOO\"") {
+		t.Errorf("LoadJailOverrides(wings-knob env name) error = %v, want the staged env's blocklist refusal naming the offending name", err)
 	}
 }
