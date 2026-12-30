@@ -1,6 +1,6 @@
 # Spec 006: package relay for jailed dev rounds
 
-Status: design complete — Q1–Q3 answered by the maintainer; reconciled with the companion task 2026-12-29 (Q4 trio-choice, Q5 sequencing, both stamped below). Companion task: labyrinth #254 `relay-dependencies` (state `filed`; hard prerequisite: task #2's `ai_jail` section landed). This doc is the feature description; the task desc is the round's running brief, and where the two disagree this doc wins.
+Status: design complete — Q1–Q5 answered by the maintainer (Q4 trio-choice, Q5 sequencing, both stamped below). This doc is the feature description.
 
 ## Overview
 
@@ -10,11 +10,11 @@ Alongside the relay, dependency provisioning is run-local: the jailed agent may 
 
 ## Stamped rulings (from Q&A session)
 
-Q1: relay config key → `ai_jail.package_relay`, nested under the existing `ai_jail` model (task #2 surface), typed and validated. Hard prerequisite (Q5): task #2 lands first — the `ai_jail:` section does not exist in the tree until that landing.
+Q1: relay config key → `ai_jail.package_relay`, nested under the existing `ai_jail` model, typed and validated. Hard prerequisite (Q5): the `ai_jail:` section lands first — it does not exist in the tree until that landing.
 Q2: relay-unreachable behavior → fail fast with a named error (`errPackageRelayUnreachable`) surfaced in round stderr/review comments; no silent degradation.
-Q3: relay scope → dev rounds + test-dev rounds only; reviewer rounds carry no grants by design; hands rounds out of scope. Re-stamped 2026-12-29 (Q4 trio-choice): the relay stages through its own role-scoped path under `ai_jail.package_relay`, structurally separate from the `JailOverrides` grant increment — task #2's uniform-increment stamp (every jailed round, no role checks) stays intact for grants; the relay's narrower scope is inherent to its own staging path, not a role check in the grant mapping. Least privilege: reviewer and hands rounds never carry package-registry egress.
-Q4 (2026-12-29, trio-choice winner A): round scope confirmed as Q3's dev + test-dev only against task #254's reviewer+hands wording and task #2's uniform posture — market practice backs role-scoped egress (build stages fetch dependencies; review stages do not).
-Q5 (2026-12-29, A): hard sequencing — task #2 lands first; the relay builds strictly on its landed `ai_jail:` section and reuses its submit-time fail-fast validation machinery. No relay-side bootstrapping of the section.
+Q3: relay scope → dev rounds + test-dev rounds only; reviewer rounds carry no grants by design; hands rounds out of scope. Re-stamped 2026-12-29 (Q4 trio-choice): the relay stages through its own role-scoped path under `ai_jail.package_relay`, structurally separate from the `JailOverrides` grant increment — the uniform-increment ruling (every jailed round, no role checks) stays intact for grants; the relay's narrower scope is inherent to its own staging path, not a role check in the grant mapping. Least privilege: reviewer and hands rounds never carry package-registry egress.
+Q4 (2026-12-29, trio-choice winner A): round scope confirmed as Q3's dev + test-dev only against the uniform-grant posture and a reviewer+hands relay wording — market practice backs role-scoped egress (build stages fetch dependencies; review stages do not).
+Q5 (2026-12-29, A): hard sequencing — the `ai_jail:` section lands first; the relay builds strictly on the landed section and reuses its submit-time fail-fast validation machinery. No relay-side bootstrapping of the section.
 
 ## Trio lens justification
 
@@ -28,7 +28,7 @@ Go, Flutter/Dart, JavaScript/TypeScript, Python, and Rust. Acceptance demonstrat
 
 ## File map — before/after
 
-- `internal/config/config.go` — before: no package-relay setting; after: typed, validated `ai_jail.package_relay` setting under task #2's landed `ai_jail` model (prerequisite), validated URL, fail-closed default.
+- `internal/config/config.go` — before: no package-relay setting; after: typed, validated `ai_jail.package_relay` setting under the landed `ai_jail` model (prerequisite), validated URL, fail-closed default.
 - `config-example.yaml` — before: no relay docs; after: documents `ai_jail.package_relay` security posture for Go (`GOPROXY`), Python (`PIP_INDEX_URL`), JS/TS (npm registry), Rust (`CARGO_REGISTRY`), Flutter/Dart (`PUB_HOSTED_URL`), plus the warning that host-side relay deployment is an operational prerequisite.
 - `internal/activities/jailed.go` — before: no relay staging in jail composers; after: derive and stage per-ecosystem proxy env vars from `ai_jail.package_relay` for dev and test-dev jailed rounds only; the relay host/port joins the same filtered-egress derivation (no second allowlist); reviewer jailed rounds unchanged (no grants); relay-down fail-fast error before launch.
 - `internal/activities/handsserve.go` — before: no relay; after: **no change** — hands rounds out of scope per Q3.
@@ -39,7 +39,7 @@ Go, Flutter/Dart, JavaScript/TypeScript, Python, and Rust. Acceptance demonstrat
 
 ### Q1: Relay config key shape → A
 
-Nested under `ai_jail.package_relay` — typed, validated setting under the existing model. Reuses task #2's per-project jail customization surface; no competing egress config.
+Nested under `ai_jail.package_relay` — typed, validated setting under the existing model. Reuses the `ai_jail` per-project jail customization surface; no competing egress config.
 
 - Answer: A
 
@@ -57,7 +57,7 @@ Relayer staged for dev and test-dev jailed rounds; reviewer rounds carry no gran
 
 ## Execution handoff
 
-The round's running brief is labyrinth #254 `relay-dependencies` (reconciled to this doc 2026-12-29); where the two disagree, this doc wins. Dispatch order: task #2's `ai_jail` landing first, then #254. Ordered steps (dev-only session, then test-only session):
+Dispatch order: the `ai_jail:` section lands first, then the relay. Ordered steps (dev-only session, then test-only session):
 
 1. `internal/config/config.go`: add typed, validated `ai_jail.package_relay` setting; validate URL; fail-closed default (disabled when unset).
 2. `config-example.yaml`: document `ai_jail.package_relay` with security posture for Go, Python, JS/TS, Rust, Flutter/Dart; note host-side relay deployment is an operational prerequisite.
