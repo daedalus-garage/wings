@@ -504,6 +504,7 @@ func TestAPIErrorKindReads(t *testing.T) {
 		{"typed auth/config through a wrap", fmt.Errorf("review run: %w", apiReportError(APIAuthConfig, "claude", "401 Missing Authentication header")), APIAuthConfig, true},
 		{"the bare family sentinel", ErrAPIExhausted, APIExhausted, true},
 		{"family wrap without a typed face", fmt.Errorf("%w: 429 usage limit reached", ErrAPIExhausted), APIExhausted, true},
+		{"pool cap face wrap", fmt.Errorf("%w: %w: %s", ErrAPIExhausted, errors.New("exit status 1"), "every eligible dev-class managed key on wire openai is at its concurrency cap (wire openai: 2 entries, 2 enabled, 0 dry, 0 expired)"), APIExhausted, true},
 		{"the loop kill rides the family", fmt.Errorf("%w: pi round repeated the identical tool call %d times: %w", ErrAgentLoop, toolLoopThreshold, ErrAPIExhausted), APIExhausted, true},
 		{"slots busy is no api failure", fmt.Errorf("%w: no slot freed within 5m0s", ErrAgentSlotsBusy), 0, false},
 		{"stuck kill is no api failure", fmt.Errorf("%w: hands round died on a stuck kill: class stuck: no wire events for 14m0s", ErrAgentStuck), 0, false},
@@ -3368,6 +3369,13 @@ func TestMatchesAnyDigitBoundary(t *testing.T) {
 		{"production list still hears a real exhaustion",
 			"provider said HTTP 429: overloaded",
 			apiExhaustionMarkers, true},
+		// The relay pool's concurrency-cap face (2026-12-30 live deaths): the
+		// same transient capacity state in the jail's other vocabulary, and
+		// its phrase rides as a plain substring — case-insensitive, digits
+		// in the pool-state tail never matter.
+		{"production list hears the pool cap face",
+			"every eligible dev-class managed key on wire openai is at its concurrency cap (wire openai: 2 entries, 2 enabled, 0 dry, 0 expired)",
+			apiExhaustionMarkers, true},
 		// Non-digit markers keep the plain substring: letters cannot hide
 		// inside a digit run, so there is nothing to bound.
 		{"non-digit marker keeps the plain substring", "xrate limitx", []string{"rate limit"}, true},
@@ -4194,6 +4202,43 @@ exit 1`)
 	}
 	if strings.Contains(err.Error(), "[ERROR] OPEN") {
 		t.Errorf("rendered reason %q carries the access-report banner — the reason is the death face only", err.Error())
+	}
+}
+
+// TestPoolCapRoundClassifiesExhausted pins the relay pool's concurrency-cap
+// face through the failed-round classification: the recorded live deaths
+// (2026-12-30, wings-triage-verdicts round 3 and first round, c360-bugs1
+// dev-fix) end their output on "every eligible dev-class managed key on
+// wire openai is at its concurrency cap (...)" and exit 1 — a transient
+// provider-capacity state the run must wait out on the hourly quota
+// heartbeat, never fail on. The face is listed in apiExhaustionMarkers, so
+// the wrap carries ErrAPIExhausted (the workflow's isAgentAPIError reads
+// the family and routes apiBackoff) with the exhaustion kind answering
+// through apiErrorKind; the reason leads with the cap face itself, right
+// after the exhaustion wrap prefix — the exact recorded live shape.
+func TestPoolCapRoundClassifiesExhausted(t *testing.T) {
+	scrubBugFilingEnv(t)
+	opencodeTestEnv(t)
+	newStubLog(t)
+	stubBin(t, "ai-jail", `printf '%s\n' '▸ Landlock: fully enforced'
+printf '%s\n' '- [ERROR] OPEN: host environment variable PATH'
+printf '%s\n' 'User-approved host environment names: none'
+printf '%s\n' 'every eligible dev-class managed key on wire openai is at its concurrency cap (wire openai: 2 entries, 2 enabled, 0 dry, 0 expired)'
+exit 1`)
+	t.Setenv("WINGS_AGENT", "opencode")
+
+	_, err := runJailed(context.Background(), "opencode", t.TempDir(), "do things")
+	if err == nil {
+		t.Fatal("runJailed = nil error, want the exhaustion classification")
+	}
+	if !errors.Is(err, ErrAPIExhausted) {
+		t.Fatalf("error = %v, want ErrAPIExhausted — the pool cap face joins the family once its marker is listed", err)
+	}
+	if kind, ok := apiErrorKind(err); !ok || kind != APIExhausted {
+		t.Errorf("apiErrorKind = (%d, %v), want (APIExhausted, true) — the kind rides the typed face to the workflow dispatch", kind, ok)
+	}
+	if !strings.Contains(err.Error(), "agent api exhausted or unavailable: exit status 1: every eligible dev-class managed key on wire openai is at its concurrency cap") {
+		t.Errorf("rendered reason %q should lead with the cap face right after the exhaustion wrap prefix", err.Error())
 	}
 }
 
