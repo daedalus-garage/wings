@@ -689,7 +689,27 @@ func CreateWorktreeActivity(ctx context.Context, input WorktreeInput) (WorktreeO
 // that empty). Any failure — a detached main checkout (no symbolic ref),
 // an unborn base branch, no common ancestor (unrelated histories) —
 // returns empty and disables the fallback; never an error.
+//
+// When the checked-out branch already carries the worktree branch's
+// starting tip — a continued run whose operator committed or inspected
+// the resumed work on the preserved branch itself — the merge-base
+// degenerates to that tip and the whole-branch diff would be empty by
+// construction, parking finished work before any reviewer sees it. The
+// anchor then retries against the repository's default branch (the first
+// of refs/heads/master, refs/heads/main that exists) and records its
+// merge-base; only when that degenerates too — the work is genuinely
+// already in the default base — does the anchor stay empty and the
+// truthful park remain reachable.
 func deliverableBaseAnchor(ctx context.Context, repoPath, worktreePath string) string {
+	// The worktree was just created and nothing has committed on it, so
+	// its HEAD is the branch's starting tip — the point a degenerate
+	// merge-base collapses to.
+	tip, err := runGit(ctx, "-C", worktreePath, "rev-parse", "--verify", "-q", "HEAD")
+	if err != nil {
+		return ""
+	}
+	tip = strings.TrimSpace(tip)
+
 	out, err := runGit(ctx, "-C", repoPath, "symbolic-ref", "-q", "--short", "HEAD")
 	if err != nil {
 		return ""
@@ -698,11 +718,29 @@ func deliverableBaseAnchor(ctx context.Context, repoPath, worktreePath string) s
 	if base == "" {
 		return ""
 	}
-	out, err = runGit(ctx, "-C", worktreePath, "merge-base", "HEAD", base)
+	anchor, err := runGit(ctx, "-C", worktreePath, "merge-base", tip, base)
 	if err != nil {
 		return ""
 	}
-	return strings.TrimSpace(out)
+	anchor = strings.TrimSpace(anchor)
+	if anchor != tip {
+		return anchor
+	}
+	// Degenerate: the checked-out branch already carries the starting
+	// tip. Fall back to the repository's default branches, best-effort.
+	for _, ref := range []string{"refs/heads/master", "refs/heads/main"} {
+		if _, err := runGit(ctx, "-C", repoPath, "show-ref", "--verify", "-q", ref); err != nil {
+			continue
+		}
+		fallback, err := runGit(ctx, "-C", worktreePath, "merge-base", tip, ref)
+		if err != nil {
+			continue
+		}
+		if fallback = strings.TrimSpace(fallback); fallback != tip {
+			return fallback
+		}
+	}
+	return ""
 }
 
 // CommitAcceptedWorkInput names the worktree whose current diff to commit

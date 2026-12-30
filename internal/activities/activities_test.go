@@ -484,44 +484,59 @@ exit 0`)
 // TestCreateWorktreeFromAbortedBase pins the continued-run path: the new
 // worktree branches from the preserved aborted/ branch, which is then
 // deleted — its commits live on the new in-flight branch — and the
-// deliverable-base anchor (the merge-base against the repository's
-// checked-out branch) is recorded in between, so the review collection's
-// branch-diff fallback can reach the preserved commits after the ref is
-// gone.
+// deliverable-base anchor (the merge-base of the branch's starting tip
+// against the repository's checked-out branch) is recorded in between,
+// so the review collection's branch-diff fallback can reach the
+// preserved commits after the ref is gone.
 func TestCreateWorktreeFromAbortedBase(t *testing.T) {
 	home := fakeHome(t)
 	log := newStubLog(t)
-	// The deliverable-base resolve prints the repository's checked-out
-	// branch (the merge-base's second endpoint); everything else succeeds
-	// silently. argv is: -C <path> <subcmd> ... — the subcommand is $3.
-	stubBin(t, "git", `if [ "$3" = "symbolic-ref" ]; then printf 'master\n'; fi
+	// The anchor's three resolves each get their own answer: the
+	// worktree's starting tip (rev-parse HEAD — the merge-base's first
+	// endpoint, not HEAD itself), the repository's checked-out branch
+	// (the second endpoint), and a non-degenerate merge-base of that tip
+	// against it. Everything else succeeds silently. argv is: -C <path>
+	// <subcmd> ... — the subcommand is $3.
+	stubBin(t, "git", `if [ "$3" = "rev-parse" ]; then printf 'tipsha\n'; fi
+if [ "$3" = "symbolic-ref" ]; then printf 'master\n'; fi
+if [ "$3" = "merge-base" ]; then printf 'anchorsha\n'; fi
 exit 0`)
 	worktreePath := filepath.Join(home, ".wings", "worktrees", "wings", "issue-42")
 
-	if _, err := CreateWorktreeActivity(context.Background(), WorktreeInput{
+	out, err := CreateWorktreeActivity(context.Background(), WorktreeInput{
 		RepoPath:   "/repo",
 		TaskQueue:  "wings",
 		IssueID:    "42",
 		BranchName: "feat/issue-42-123",
 		BaseBranch: "aborted/issue-42",
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("CreateWorktreeActivity: %v", err)
+	}
+	if out.BaseDeliverableAnchor != "anchorsha" {
+		t.Errorf("BaseDeliverableAnchor = %q, want the merge-base of the starting tip against master", out.BaseDeliverableAnchor)
+	}
+	if out.BaseHead != "tipsha" {
+		t.Errorf("BaseHead = %q, want the branch's starting tip", out.BaseHead)
 	}
 
 	calls := readCalls(t, log)
-	if len(calls) != 9 {
-		t.Fatalf("git called %d times, want 9 (preserve list, remove, prune, stale sweep, add, deliverable anchor resolve, merge-base, drop base, base sha)", len(calls))
+	if len(calls) != 10 {
+		t.Fatalf("git called %d times, want 10 (preserve list, remove, prune, stale sweep, add, tip resolve, deliverable anchor resolve, merge-base, drop base, base sha)", len(calls))
 	}
 	assertArgs(t, calls[4].Args, []string{"-C", "/repo", "worktree", "add", worktreePath, "-b", "feat/issue-42-123", "aborted/issue-42"}, "worktree add from base")
 	// The deliverable-base anchor rides between the add and the drop: the
-	// merge-base of the new branch tip against the repository's
-	// checked-out branch is computed while the tip stands, and the anchor
-	// survives the aborted ref's deletion (the review collection's
-	// branch-diff fallback reads it).
-	assertArgs(t, calls[5].Args, []string{"-C", "/repo", "symbolic-ref", "-q", "--short", "HEAD"}, "deliverable anchor resolve")
-	assertArgs(t, calls[6].Args, []string{"-C", worktreePath, "merge-base", "HEAD", "master"}, "deliverable merge-base")
-	assertArgs(t, calls[7].Args, []string{"-C", "/repo", "branch", "-D", "aborted/issue-42"}, "drop consumed base")
-	assertArgs(t, calls[8].Args, []string{"-C", worktreePath, "rev-parse", "--verify", "-q", "HEAD"}, "base sha record")
+	// branch tip is resolved first, the merge-base runs on that tip
+	// against the repository's checked-out branch (a degenerate
+	// merge-base would trigger the default-branch fallback, pinned
+	// value-wise by TestCreateWorktreeActivityRecordsDeliverableAnchor),
+	// and the anchor survives the aborted ref's deletion (the review
+	// collection's branch-diff fallback reads it).
+	assertArgs(t, calls[5].Args, []string{"-C", worktreePath, "rev-parse", "--verify", "-q", "HEAD"}, "deliverable tip resolve")
+	assertArgs(t, calls[6].Args, []string{"-C", "/repo", "symbolic-ref", "-q", "--short", "HEAD"}, "deliverable anchor resolve")
+	assertArgs(t, calls[7].Args, []string{"-C", worktreePath, "merge-base", "tipsha", "master"}, "deliverable merge-base from the tip")
+	assertArgs(t, calls[8].Args, []string{"-C", "/repo", "branch", "-D", "aborted/issue-42"}, "drop consumed base")
+	assertArgs(t, calls[9].Args, []string{"-C", worktreePath, "rev-parse", "--verify", "-q", "HEAD"}, "base sha record")
 }
 
 // TestAuthorshipIdentityForced pins the authorship opt-in: with
