@@ -14,6 +14,7 @@ import (
 	historypb "go.temporal.io/api/history/v1"
 
 	"github.com/daedalus-garage/wings/internal/config"
+	"github.com/daedalus-garage/wings/internal/version"
 	"github.com/daedalus-garage/wings/internal/workflows"
 )
 
@@ -783,12 +784,19 @@ func TestWorkerActiveRounds(t *testing.T) {
 // actually in flight on the worker's queue — an idle worker restarts on
 // the spot, in-flight rounds are named ahead of the drain, and a queue
 // walk that cannot run keeps the drain face (unknown is never idle).
-// Every path re-records the invoking config and signals the live pid.
+// Every path re-records the invoking config and signals the live pid, and
+// every face carries the daemon's published version where it prints that
+// pid — the restart's visible signature, since the exec-in-place pid
+// cannot change.
 func TestWorkerRestartLiveMessaging(t *testing.T) {
 	const queue = "listq"
+	// seed fakes the live daemon and its published status file: every face
+	// below must carry the seeded version substring, not just the pid.
 	seed := func(t *testing.T) {
 		t.Helper()
-		writePidFile(t, queue, sleepIgnoring(t, "HUP"))
+		pid := sleepIgnoring(t, "HUP")
+		writePidFile(t, queue, pid)
+		writeStatusFile(t, queue, workerStatus{PID: pid, Updated: time.Now().UTC(), Version: "v7.7.7-live"})
 	}
 	liveCfg := func(t *testing.T, host string) (config.Config, string) {
 		t.Helper()
@@ -809,6 +817,9 @@ func TestWorkerRestartLiveMessaging(t *testing.T) {
 		})
 		if !strings.Contains(out, "worker "+queue+" is idle — restarting immediately (pid ") {
 			t.Errorf("restart output %q, want the idle face", out)
+		}
+		if !strings.Contains(out, "version v7.7.7-live → "+version.String()) {
+			t.Errorf("restart output %q should carry the daemon's version and the CLI's own on the idle face (old → new)", out)
 		}
 		if strings.Contains(out, "drains") {
 			t.Errorf("an idle restart still announces a drain: %q", out)
@@ -844,6 +855,7 @@ func TestWorkerRestartLiveMessaging(t *testing.T) {
 		})
 		for _, want := range []string{
 			"restart scheduled for worker " + queue + " (pid ",
+			"version v7.7.7-live",
 			"these rounds drain first; use --force to swap immediately:",
 			"  listq-iss1 — claude, stage dev, started just now",
 		} {
@@ -871,6 +883,9 @@ func TestWorkerRestartLiveMessaging(t *testing.T) {
 		})
 		if !strings.Contains(out, "restart scheduled (drains current tasks) for worker "+queue+" (pid ") {
 			t.Errorf("restart output %q, want the drain face when liveness cannot be seen", out)
+		}
+		if !strings.Contains(out, "version v7.7.7-live") {
+			t.Errorf("restart output %q should carry the daemon's version on the unknown-liveness drain face", out)
 		}
 		if strings.Contains(out, "is idle") {
 			t.Errorf("an unknown walk announced an idle restart: %q", out)

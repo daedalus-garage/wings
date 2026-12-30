@@ -321,11 +321,13 @@ func TestRunStatusPlainFace(t *testing.T) {
 }
 
 // TestRunStatusVerboseFace pins -v's detailed face: the context line, the
-// live count with per-worker name/state rows (a booting worker counts live
-// and keeps its booting row, a live stray without a record shows too), the
-// runs by id sorted with the queued ones marked, the sleeping listing, and
-// the keys block — with the idle collapse never firing on the verbose face
-// and a dead relay degrading its one cell instead of failing the command.
+// live count with per-worker name/state rows carrying the worker's
+// published version (a booting worker counts live and keeps its booting
+// row, a live stray without a record shows too, a worker that published
+// nothing reads unknown, a stopped one reads n/a), the runs by id sorted
+// with the queued ones marked, the sleeping listing, and the keys block —
+// with the idle collapse never firing on the verbose face and a dead
+// relay degrading its one cell instead of failing the command.
 func TestRunStatusVerboseFace(t *testing.T) {
 	t.Run("the full detail", func(t *testing.T) {
 		useDaemonDir(t)
@@ -340,7 +342,10 @@ func TestRunStatusVerboseFace(t *testing.T) {
 
 		writeRecord(t, "alpha", "config.yaml")
 		writeLivePidFile(t, "alpha") // recorded, running
-		writeLivePidFile(t, "beta")  // live stray, no record
+		// alpha's published version, pid-matched: its verbose row must
+		// carry it — the per-worker fact the count line cannot show.
+		writeStatusFile(t, "alpha", workerStatus{PID: os.Getpid(), Updated: time.Now().UTC(), Version: "v9.8.7-status"})
+		writeLivePidFile(t, "beta") // live stray, no record
 		writeRecord(t, "gamma", "config.yaml")
 		writeLivePidFile(t, "gamma")
 		writeBootMarker(t, "gamma", os.Getpid(), time.Now().Add(2*time.Minute)) // mid-boot
@@ -360,10 +365,10 @@ func TestRunStatusVerboseFace(t *testing.T) {
 		}
 		pid := strconv.Itoa(os.Getpid())
 		for _, want := range []string{
-			"  alpha: running (pid " + pid + ")\n",
-			"  beta: running (pid " + pid + ")\n",
+			"  alpha: running (pid " + pid + ") — v9.8.7-status\n",
+			"  beta: running (pid " + pid + ") — (unknown)\n",
 			"  gamma: booting (pid " + pid + ", metrics relay registration retry, ~",
-			"  zeta: not running\n",
+			"  zeta: not running — n/a (not running)\n",
 		} {
 			if !strings.Contains(out, want) {
 				t.Errorf("verbose status should carry the worker row %q; got:\n%s", want, out)
