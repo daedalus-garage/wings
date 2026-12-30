@@ -64,6 +64,25 @@ func (r *scopeRecorder) record() {
 		})
 }
 
+// recordReal captures every VerifyWriteScopeActivity dispatch and forwards
+// it to the real activity — the workflow-level pins that must run the
+// gate's own judgment (a real git diff of a fixture worktree) rather than a
+// preset verdict, while keeping the recorder's input capture for the
+// allowed-set assertions.
+func (r *scopeRecorder) recordReal() {
+	r.env.OnActivity(activities.VerifyWriteScopeActivity, mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) {
+			for _, a := range args {
+				if in, ok := a.(activities.ScopeCheckInput); ok {
+					r.inputs = append(r.inputs, in)
+				}
+			}
+		}).
+		Return(func(ctx context.Context, in activities.ScopeCheckInput) (activities.ScopeResult, error) {
+			return activities.VerifyWriteScopeActivity(ctx, in)
+		})
+}
+
 // reproGateRecorder captures every ReproFirstGateActivity call and plays
 // its script in order before falling back to a reproduced verdict.
 type reproGateRecorder struct {

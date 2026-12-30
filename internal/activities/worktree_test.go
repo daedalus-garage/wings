@@ -64,3 +64,82 @@ func TestBranchTipActivityUnknownBranchIsTheErrorFace(t *testing.T) {
 		t.Errorf("result = %q, want empty on the error face", got)
 	}
 }
+
+// TestCommitAcceptedWorkActivity pins the acceptance-commit activity's git
+// face: the worktree's whole diff is staged and committed with the forced
+// wings identity and the workflow-composed message, the new HEAD coming
+// back for the workflow's diff base to follow — and a clean tree (the
+// approved no-op round) is a completed round, not a failure: the commit is
+// skipped and the branch stays where it was.
+func TestCommitAcceptedWorkActivity(t *testing.T) {
+	t.Run("the accepted diff commits as wings", func(t *testing.T) {
+		repo := gitRepoWithCommit(t, map[string]string{"adder.go": "package main\n"})
+		// The accepted round's face: a tracked edit plus an untracked new
+		// file — the add -A staging must carry both.
+		if err := os.WriteFile(filepath.Join(repo, "adder.go"), []byte("package main // accepted\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "notes.md"), []byte("notes\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		base, err := runGit(context.Background(), "-C", repo, "rev-parse", "HEAD")
+		if err != nil {
+			t.Fatalf("fixture rev-parse: %v", err)
+		}
+
+		head, err := CommitAcceptedWorkActivity(context.Background(), CommitAcceptedWorkInput{
+			WorktreePath: repo,
+			Authorship:   true,
+			Message:      "wings: tiny subtask 1 accepted",
+		})
+		if err != nil {
+			t.Fatalf("CommitAcceptedWorkActivity: %v", err)
+		}
+		if head == "" || head == strings.TrimSpace(base) {
+			t.Fatalf("head = %q, want the new commit's sha (base %s)", head, strings.TrimSpace(base))
+		}
+		out, err := runGit(context.Background(), "-C", repo, "log", "-1", "--format=%an|%ae|%s")
+		if err != nil {
+			t.Fatalf("git log: %v", err)
+		}
+		if got, want := strings.TrimSpace(out), "wings|wings@local|wings: tiny subtask 1 accepted"; got != want {
+			t.Errorf("HEAD commit = %q, want %q (the forced wings identity and the sub-task-naming message)", got, want)
+		}
+		names, err := runGit(context.Background(), "-C", repo, "show", "--name-only", "--format=", "HEAD")
+		if err != nil {
+			t.Fatalf("git show: %v", err)
+		}
+		for _, want := range []string{"adder.go", "notes.md"} {
+			if !strings.Contains(names, want) {
+				t.Errorf("commit files = %q, want %q carried (the add -A staging face)", names, want)
+			}
+		}
+	})
+
+	t.Run("a clean tree skips the commit and keeps HEAD", func(t *testing.T) {
+		repo := gitRepoWithCommit(t, map[string]string{"adder.go": "package main\n"})
+		base, err := runGit(context.Background(), "-C", repo, "rev-parse", "HEAD")
+		if err != nil {
+			t.Fatalf("fixture rev-parse: %v", err)
+		}
+
+		head, err := CommitAcceptedWorkActivity(context.Background(), CommitAcceptedWorkInput{
+			WorktreePath: repo,
+			Authorship:   true,
+			Message:      "wings: tiny subtask 1 accepted",
+		})
+		if err != nil {
+			t.Fatalf("CommitAcceptedWorkActivity: %v", err)
+		}
+		if head == "" || head != strings.TrimSpace(base) {
+			t.Errorf("head = %q, want the unchanged base %q — a clean tree is a completed round, not a failure", head, strings.TrimSpace(base))
+		}
+		count, err := runGit(context.Background(), "-C", repo, "rev-list", "--count", "HEAD")
+		if err != nil {
+			t.Fatalf("git rev-list: %v", err)
+		}
+		if got := strings.TrimSpace(count); got != "1" {
+			t.Errorf("commit count = %s, want 1 — the clean tree committed nothing", got)
+		}
+	})
+}

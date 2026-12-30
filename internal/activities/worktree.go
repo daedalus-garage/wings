@@ -66,6 +66,17 @@ type WorktreeInput struct {
 	// behavior), and the workflow re-derives it from recorded review
 	// results, so replays are deterministic.
 	VerdictApproved bool
+	// PreserveCleanTree marks a run whose deliverable may already live in
+	// commits on the in-flight branch (the tiny flow's sanctioned
+	// acceptance commits — WorktreeInput rides it to finalize): a
+	// clean-tree finalize then skips only the empty commit and still
+	// renames the branch to the preserved prefix, the branch's committed
+	// state being the deliverable, instead of returning the in-flight
+	// name for cleanup's aborted/ snapshot to carry. False — every other
+	// flow, and pre-marker replays — keeps the historical no-op face: a
+	// clean tree delivers nothing new, and the branch goes home with the
+	// in-flight name.
+	PreserveCleanTree bool
 }
 
 // WorktreeOutput reports the location of a created worktree.
@@ -694,13 +705,65 @@ func deliverableBaseAnchor(ctx context.Context, repoPath, worktreePath string) s
 	return strings.TrimSpace(out)
 }
 
+// CommitAcceptedWorkInput names the worktree whose current diff to commit
+// and the commit to make: the workflow composes the message (the tiny flow
+// names the accepted sub-task) and carries the authorship flag.
+type CommitAcceptedWorkInput struct {
+	WorktreePath string
+	// Authorship commits as wings <wings@local> (commitAuthorArgs) — the
+	// same forced identity the finalize and aborted-work commits carry.
+	Authorship bool
+	// Message is the commit message, composed workflow-side.
+	Message string
+}
+
+// CommitAcceptedWorkActivity commits the worktree's current diff on the
+// branch it has checked out — the run's in-flight branch — as the mid-run
+// durability commit: the tiny flow schedules it at each sub-task's
+// acceptance point (fully reviewed, approved, and scope-clean), so accepted
+// work is a durable commit the moment the loop moves on instead of
+// surviving only in the worktree until finalize. Staging is the same add -A
+// face finalize and the aborted-work snapshot use, so the accepted state
+// committed here is exactly the state a park's snapshot would have saved.
+// An accepted-but-clean tree (the reviewer approved a no-op round) is a
+// completed round, not a failure: "nothing to commit" skips the commit like
+// finalize does, and the branch simply stays where it is. The branch's
+// post-commit HEAD sha comes back to the workflow: the empty-diff
+// detector's base (ReviewInput.BaseHead) advances to it, so the sanctioned
+// commits themselves never read as the blind state the detector halts on —
+// an empty "" (a HEAD the worktree cannot resolve, the unborn no-commit
+// face) keeps the workflow's recorded base and disables nothing.
+func CommitAcceptedWorkActivity(ctx context.Context, input CommitAcceptedWorkInput) (string, error) {
+	if _, err := runGit(ctx, "-C", input.WorktreePath, "add", "-A"); err != nil {
+		return "", fmt.Errorf("stage accepted work: %w", err)
+	}
+	if out, err := runGit(ctx, append(commitAuthorArgs(input.Authorship),
+		"-C", input.WorktreePath, "commit", "-m", input.Message)...); err != nil {
+		if !strings.Contains(out, "nothing to commit") {
+			return "", fmt.Errorf("commit accepted work: %w: %s", err, out)
+		}
+	}
+	head, err := runGit(ctx, "-C", input.WorktreePath, "rev-parse", "HEAD")
+	if err != nil {
+		// An unresolvable HEAD here is the unborn no-commit face — the
+		// commit was skipped and the repo has no commits at all — not a
+		// lost commit: the work state is fine, so degrade to the
+		// workflow's recorded base instead of failing the round.
+		return "", nil
+	}
+	return strings.TrimSpace(head), nil
+}
+
 // FinalizeWorktreeActivity commits the approved work and renames the run's
 // branch from the in-flight feat/ prefix to the run's preserved prefix
 // (branch_prefix / --prefix), so the deliverable survives cleanup. The
 // workflow returns the preserved branch name to the caller. An approved
 // round that changed nothing is a valid outcome, not a failure: a clean
-// tree (nothing staged, no jail content) skips the commit and rename,
-// returning the in-flight branch name unchanged.
+// tree (nothing staged, no jail content) skips the commit — and, unless
+// PreserveCleanTree says the deliverable already lives in commits on the
+// branch (the tiny flow's acceptance commits), returns the in-flight
+// branch name unchanged, the historical no-op face whose branch cleanup
+// carries home under the aborted/ snapshot.
 func FinalizeWorktreeActivity(ctx context.Context, input WorktreeInput) (string, error) {
 	worktreePath, err := input.worktreePath()
 	if err != nil {
@@ -725,19 +788,26 @@ func FinalizeWorktreeActivity(ctx context.Context, input WorktreeInput) (string,
 	}
 	// A clean tree is a completed round, not a broken one: the reviewer
 	// approved a no-op diff, and committing it would have git exit 1
-	// ("nothing to commit"). Skip the commit and rename, returning the
-	// in-flight branch name so the run completes green.
+	// ("nothing to commit"). Skip the commit — and, without committed work
+	// riding the branch (PreserveCleanTree false), return the in-flight
+	// name unchanged. With PreserveCleanTree the clean face means the
+	// deliverable is already committed (the acceptance commits): skip only
+	// the empty commit and fall through to the rename below — the branch's
+	// committed state is the deliverable.
 	status, err := runGit(ctx, "-C", worktreePath, "status", "--porcelain")
 	if err != nil {
 		return "", fmt.Errorf("check for staged work: %w", err)
 	}
-	if strings.TrimSpace(status) == "" && !jailStaged {
+	clean := strings.TrimSpace(status) == "" && !jailStaged
+	if clean && !input.PreserveCleanTree {
 		return input.BranchName, nil
 	}
-	msg := fmt.Sprintf("wings: issue %s", input.IssueID)
-	if _, err := runGit(ctx, append(commitAuthorArgs(input.Authorship),
-		"-C", worktreePath, "commit", "-m", msg)...); err != nil {
-		return "", fmt.Errorf("commit approved work: %w", err)
+	if !clean {
+		msg := fmt.Sprintf("wings: issue %s", input.IssueID)
+		if _, err := runGit(ctx, append(commitAuthorArgs(input.Authorship),
+			"-C", worktreePath, "commit", "-m", msg)...); err != nil {
+			return "", fmt.Errorf("commit approved work: %w", err)
+		}
 	}
 	if !strings.HasPrefix(input.BranchName, InFlightBranchPrefix) {
 		return "", fmt.Errorf("unexpected branch name %q: expected %s prefix", input.BranchName, InFlightBranchPrefix)

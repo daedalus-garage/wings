@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -57,8 +59,54 @@ func stubTinyRun(t *testing.T) (*testsuite.TestWorkflowEnvironment, *agentRecord
 	_, suites := stubTestPhase(env)
 	scope := &scopeRecorder{env: env}
 	scope.record()
+	commitRecorderFor(env)
 	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
 	return env, agents, reviews, suites, scope
+}
+
+// commitRecorders maps each test environment to its acceptance-commit
+// recorder — the same per-env handout probeRecorderFor uses, so tests
+// asserting the tiny acceptance-commit dispatch reach the recorder
+// stubTinyRun installed without changing the stub's signature.
+var commitRecorders sync.Map // map[*testsuite.TestWorkflowEnvironment]*commitRecorder
+
+// commitRecorder captures every CommitAcceptedWorkActivity dispatch — the
+// tiny flow's per-sub-task acceptance commit — and answers the recorded
+// head a real commit would return. Every completing tiny run dispatches it
+// once per accepted sub-task (marker-gated), so the stub rides stubTinyRun.
+// Maybe: park paths never reach an acceptance commit, and the dispatch
+// counts live in the tests' explicit len(inputs) assertions.
+type commitRecorder struct {
+	env    *testsuite.TestWorkflowEnvironment
+	inputs []activities.CommitAcceptedWorkInput
+}
+
+func (r *commitRecorder) record() {
+	r.env.OnActivity(activities.CommitAcceptedWorkActivity, mock.Anything, mock.Anything).Maybe().
+		Run(func(args mock.Arguments) {
+			for _, a := range args {
+				if in, ok := a.(activities.CommitAcceptedWorkInput); ok {
+					r.inputs = append(r.inputs, in)
+				}
+			}
+		}).
+		Return(func(ctx context.Context, in activities.CommitAcceptedWorkInput) (string, error) {
+			return "stubhead111", nil
+		})
+}
+
+// commitRecorderFor returns the environment's acceptance-commit recorder,
+// installing the stub on first use. stubTinyRun calls it so every tiny run
+// survives the acceptance points' dispatches, and scripting tests call it
+// again to reach the same recorder.
+func commitRecorderFor(env *testsuite.TestWorkflowEnvironment) *commitRecorder {
+	if v, ok := commitRecorders.Load(env); ok {
+		return v.(*commitRecorder)
+	}
+	r := &commitRecorder{env: env}
+	commitRecorders.Store(env, r)
+	r.record()
+	return r
 }
 
 // TestParseTinyPlan pins the parse round's reply contract: strict — the
@@ -547,15 +595,19 @@ func TestTinyWorkflowHappyPath(t *testing.T) {
 
 	// The write-scope gate runs exactly at each acceptance point — two
 	// calls for two sub-tasks, never on the red or comment-rejected
-	// rounds between them — each against the diff's cumulative scope: the
-	// sub-task's own targets plus every earlier accepted sub-task's
-	// (nothing commits before finalize, so the final check carries the
-	// whole plan's union). In-scope work pays no new rounds or prompts:
-	// the agent, review, and suite counts above are unchanged by the gate.
+	// rounds between them — each against the diff's scope: the sub-task's
+	// own targets plus every earlier accepted sub-task's (the final check
+	// carries the whole plan's union) plus the flow's own plan artifact,
+	// whose delivery rides every check (tinyPlanArtifactPath). In-scope
+	// work pays no new rounds or prompts: the agent, review, and suite
+	// counts above are unchanged by the gate.
 	if len(scope.inputs) != 2 {
 		t.Fatalf("write-scope gate ran %d times, want 2 (one per acceptance point — never on a red or comment-rejected round)", len(scope.inputs))
 	}
-	for i, want := range [][]string{{"adder.go"}, {"adder.go", "mul.go"}} {
+	for i, want := range [][]string{
+		{"adder.go", "TINY-PLAN.md"},
+		{"adder.go", "mul.go", "TINY-PLAN.md"},
+	} {
 		if !reflect.DeepEqual(scope.inputs[i].Allowed, want) {
 			t.Errorf("scope check %d Allowed = %v, want %v (the sub-task's targets on top of every accepted sub-task's)", i, scope.inputs[i].Allowed, want)
 		}
@@ -1051,9 +1103,11 @@ func TestTinyWorkflowScopeGateParks(t *testing.T) {
 // target, and an overlapping one is simply absorbed into it. The frozen
 // policy is the other half: it rides every check unchanged, mid-plan and
 // final — the gate stacks target files onto the allowed set, it never
-// lifts the run's frozen paths. The recorder answers clean on both runs,
-// so the pin is the exact allowed and frozen sets the activity receives:
-// the matching itself is VerifyWriteScopeActivity's own tested contract.
+// lifts the run's frozen paths. The flow's own plan artifact rides every
+// check too (tinyPlanArtifactPath), appended after the policy. The
+// recorder answers clean on both runs, so the pin is the exact allowed and
+// frozen sets the activity receives: the matching itself is
+// VerifyWriteScopeActivity's own tested contract.
 func TestTinyWorkflowScopeGateRunPolicy(t *testing.T) {
 	run := func(t *testing.T, allowedPaths []string) *scopeRecorder {
 		t.Helper()
@@ -1087,9 +1141,9 @@ func TestTinyWorkflowScopeGateRunPolicy(t *testing.T) {
 		if len(scope.inputs) != 2 {
 			t.Fatalf("write-scope gate ran %d times, want 2", len(scope.inputs))
 		}
-		want := []string{"adder.go", "mul.go", "adder.go"}
+		want := []string{"adder.go", "mul.go", "adder.go", "TINY-PLAN.md"}
 		if !reflect.DeepEqual(scope.inputs[1].Allowed, want) {
-			t.Errorf("final scope check Allowed = %v, want %v (accepted union plus the run's policy, appended as declared)", scope.inputs[1].Allowed, want)
+			t.Errorf("final scope check Allowed = %v, want %v (accepted union plus the run's policy, appended as declared, plus the flow's plan artifact)", scope.inputs[1].Allowed, want)
 		}
 		for i := range scope.inputs {
 			if !reflect.DeepEqual(scope.inputs[i].Frozen, []string{".ai-jail/"}) {
@@ -1103,12 +1157,12 @@ func TestTinyWorkflowScopeGateRunPolicy(t *testing.T) {
 		if len(scope.inputs) != 2 {
 			t.Fatalf("write-scope gate ran %d times, want 2", len(scope.inputs))
 		}
-		want := []string{"adder.go", "mul.go", "mul.go", "docs/extra.md"}
+		want := []string{"adder.go", "mul.go", "mul.go", "docs/extra.md", "TINY-PLAN.md"}
 		if !reflect.DeepEqual(scope.inputs[1].Allowed, want) {
 			t.Errorf("final scope check Allowed = %v, want %v (the run-level paths ride only the final check)", scope.inputs[1].Allowed, want)
 		}
-		if !reflect.DeepEqual(scope.inputs[0].Allowed, []string{"adder.go"}) {
-			t.Errorf("first scope check Allowed = %v, want %v (the run-level policy never widens a mid-plan check)", scope.inputs[0].Allowed, []string{"adder.go"})
+		if !reflect.DeepEqual(scope.inputs[0].Allowed, []string{"adder.go", "TINY-PLAN.md"}) {
+			t.Errorf("first scope check Allowed = %v, want %v (the run-level policy never widens a mid-plan check; the plan artifact rides every check)", scope.inputs[0].Allowed, []string{"adder.go", "TINY-PLAN.md"})
 		}
 	})
 }
@@ -1146,9 +1200,336 @@ func TestTinyWorkflowScopeGateReplay(t *testing.T) {
 	if len(scope.inputs) != 0 {
 		t.Errorf("write-scope gate ran %d times, want 0 (a pre-marker replay never dispatches the gate's activity)", len(scope.inputs))
 	}
+	// The acceptance commit rides inside the scope-gate branch — part of
+	// the same gated acceptance contract — so this replay never commits
+	// either, though its own marker is independent and stays armed.
+	if commits := commitRecorderFor(env); len(commits.inputs) != 0 {
+		t.Errorf("acceptance commit dispatched %d times, want 0 (a pre-scope-marker replay never reaches the commit inside the gated branch)", len(commits.inputs))
+	}
 	if len(suites.runs) != 2 {
 		t.Errorf("suite ran %d times, want 2 (preflight + the accepted round — the suite gate predates this marker and stays on)", len(suites.runs))
 	}
+	env.AssertExpectations(t)
+}
+
+// TestTinyWorkflowAcceptanceCommit pins the acceptance-commit contract
+// (tinySubtaskCommitChangeID): at each sub-task's acceptance point — the
+// suite green, the reviewer approved, the scope gate clean — exactly one
+// commit dispatch carries the run's authorship flag and names the accepted
+// sub-task, so accepted work is a durable commit the moment the loop moves
+// on, before the accepted union advances. Replay safety: a history recorded
+// before the marker replays without the dispatch (commands its history does
+// not hold would wedge), while the scope gate's own marker stays
+// independent; and a diff the gate rejects parks ahead of any commit — the
+// commit rides the acceptance point, never a violating one.
+func TestTinyWorkflowAcceptanceCommit(t *testing.T) {
+	// acceptingRun wires the shared two-subtask happy path with the run's
+	// authorship on; the subtests execute it (or its marked variant) and
+	// read the recorders.
+	acceptingRun := func(t *testing.T) (*testsuite.TestWorkflowEnvironment, *agentRecorder, *reviewerRecorder, *commitRecorder, *scopeRecorder) {
+		t.Helper()
+		env, agents, reviews, _, scope := stubTinyRun(t)
+		agents.script = []agentStep{
+			{result: activities.AgentRunResult{Text: twoSubtaskProsePlan}},
+			{result: activities.AgentRunResult{Text: twoSubtaskPlan}},
+			{result: activities.AgentRunResult{Text: "step one done"}},
+			{result: activities.AgentRunResult{Text: "step two done"}},
+		}
+		// The plan review approves up front; the sub-task rounds repeat it.
+		reviews.stub = []activities.ReviewResult{{Approved: true}}
+		return env, agents, reviews, commitRecorderFor(env), scope
+	}
+
+	t.Run("each accepted sub-task commits once at its acceptance point", func(t *testing.T) {
+		env, agents, reviews, commits, scope := acceptingRun(t)
+		env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+			Return("wings/issue-42-1", nil).Once()
+
+		in := baseInput()
+		in.Flow = "tiny"
+		in.Authorship = true
+		env.ExecuteWorkflow(TinyWorkflow, in)
+		if err := env.GetWorkflowError(); err != nil {
+			t.Fatalf("workflow error: %v", err)
+		}
+		var branch string
+		if err := env.GetWorkflowResult(&branch); err != nil {
+			t.Fatalf("workflow result: %v", err)
+		}
+		if branch != "wings/issue-42-1" {
+			t.Errorf("branch = %q, want the finalize deliverable", branch)
+		}
+		if len(commits.inputs) != 2 {
+			t.Fatalf("acceptance commit dispatched %d times, want 2 (exactly one per accepted sub-task)", len(commits.inputs))
+		}
+		for i, want := range []activities.CommitAcceptedWorkInput{
+			{WorktreePath: agents.worktree, Authorship: true, Message: "wings: tiny subtask 1 accepted"},
+			{WorktreePath: agents.worktree, Authorship: true, Message: "wings: tiny subtask 2 accepted"},
+		} {
+			if commits.inputs[i] != want {
+				t.Errorf("acceptance commit %d = %+v, want %+v (the run's worktree, the wings authorship flag, the sub-task-naming message)", i, commits.inputs[i], want)
+			}
+		}
+		// The commit rode behind each acceptance's scope gate: two checks,
+		// one commit each, in the same order.
+		if len(scope.inputs) != 2 {
+			t.Errorf("write-scope gate ran %d times, want 2 (the commit dispatches only at the acceptance points the gate cleared)", len(scope.inputs))
+		}
+		// The empty-diff detector's base (ReviewInput.BaseHead) follows the
+		// sanctioned commits: reviews before the first acceptance carry the
+		// recorded base (empty here — the stub records none), the review
+		// after it carries the commit's returned HEAD.
+		if len(reviews.inputs) != 3 {
+			t.Fatalf("reviewer ran %d times, want 3 (plan + one per sub-task)", len(reviews.inputs))
+		}
+		if got := reviews.inputs[1].BaseHead; got != "" {
+			t.Errorf("first sub-task review BaseHead = %q, want the recorded base — its commit had not fired yet (the review clears the acceptance)", got)
+		}
+		if got := reviews.inputs[2].BaseHead; got != "stubhead111" {
+			t.Errorf("second sub-task review BaseHead = %q, want the first acceptance commit's HEAD (the detector's base advances with the sanctioned commit)", got)
+		}
+		env.AssertExpectations(t)
+	})
+
+	t.Run("a pre-marker replay never commits", func(t *testing.T) {
+		env, _, _, commits, scope := acceptingRun(t)
+		env.OnGetVersion(tinySubtaskCommitChangeID, workflow.DefaultVersion, 1).Return(workflow.DefaultVersion)
+		env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+			Return("wings/issue-42-1", nil).Once()
+
+		in := baseInput()
+		in.Flow = "tiny"
+		in.Authorship = true
+		env.ExecuteWorkflow(TinyWorkflow, in)
+		if err := env.GetWorkflowError(); err != nil {
+			t.Fatalf("workflow error: %v", err)
+		}
+		if len(commits.inputs) != 0 {
+			t.Errorf("acceptance commit dispatched %d times, want 0 (a pre-marker replay accepts exactly as the history recorded it — no commit commands)", len(commits.inputs))
+		}
+		// The markers are independent: this replay pins only the commit
+		// marker off, so the scope gate still fires at both acceptances.
+		if len(scope.inputs) != 2 {
+			t.Errorf("write-scope gate ran %d times, want 2 (the scope marker is independent of the acceptance-commit marker)", len(scope.inputs))
+		}
+		env.AssertExpectations(t)
+	})
+
+	t.Run("a scope-violating acceptance never commits", func(t *testing.T) {
+		env, _, _, commits, scope := acceptingRun(t)
+		scope.res = activities.ScopeResult{Violations: []string{"extra.go: outside this flow's allowed paths"}}
+
+		in := baseInput()
+		in.Flow = "tiny"
+		in.Authorship = true
+		env.ExecuteWorkflow(TinyWorkflow, in)
+		err := env.GetWorkflowError()
+		for _, want := range []string{ErrAwaitingMaintainer.Error(), "tiny subtask 1 left its write scope", "extra.go: outside this flow's allowed paths"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("park error %q should contain %q", err, want)
+			}
+		}
+		if len(scope.inputs) != 1 {
+			t.Errorf("write-scope gate ran %d times, want 1 (the park is the first sub-task's acceptance check)", len(scope.inputs))
+		}
+		if len(commits.inputs) != 0 {
+			t.Errorf("acceptance commit dispatched %d times, want 0 — the commit rides the acceptance point behind the gate, and this diff never cleared it", len(commits.inputs))
+		}
+		env.AssertExpectations(t)
+	})
+}
+
+// TestTinyWorkflowScopeGatePlanArtifact pins the plan-artifact exemption at
+// the workflow seam (tinyPlanArtifactPath): the planner writes TINY-PLAN.md
+// into the same worktree every sub-task's gate checks — untracked, no
+// sub-task's target, not in the run's AllowedPaths — so the flow's own
+// delivery rode every check's allowed set or the gate parked the run
+// deterministically from the first acceptance on (dino-tiny-bootstrap). The
+// REAL VerifyWriteScopeActivity judges these runs against a real git
+// fixture worktree, never a stub verdict: a diff of exactly the plan
+// artifact plus the in-scope targets completes, and an out-of-scope extra
+// file in the same worktree still parks with the existing reason text.
+func TestTinyWorkflowScopeGatePlanArtifact(t *testing.T) {
+	// realScopeRun wires the two-subtask happy path against a real git
+	// fixture worktree whose untracked diff is exactly the planner's
+	// TINY-PLAN.md plus the first sub-task's target — the incident's face —
+	// plus any extra files the caller stages. The scope recorder forwards
+	// to the real activity, so the run parks or completes on the gate's own
+	// judgment. The workflow is not executed here: the subtests control the
+	// terminal outcome (finalize rides the completing one).
+	realScopeRun := func(t *testing.T, extra map[string]string) (*testsuite.TestWorkflowEnvironment, *scopeRecorder) {
+		t.Helper()
+		repo := tinyScopeFixtureRepo(t, map[string]string{"README.md": "base\n"})
+		// The planner's delivery and the sub-task's new target land as
+		// untracked files, exactly as the plan contract and a first
+		// implementation round leave them.
+		files := map[string]string{
+			"TINY-PLAN.md": twoSubtaskProsePlan,
+			"adder.go":     "package main\n",
+		}
+		for name, content := range extra {
+			files[name] = content
+		}
+		for name, content := range files {
+			if err := os.WriteFile(filepath.Join(repo, name), []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		env := newTestEnv(t)
+		env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+			Return(activities.WorktreeOutput{WorktreePath: repo}, nil)
+		agents := &agentRecorder{env: env, worktree: repo}
+		agents.record()
+		reviews := &reviewerRecorder{env: env}
+		reviews.record()
+		stubTestPhase(env)
+		scope := &scopeRecorder{env: env}
+		scope.recordReal()
+		commitRecorderFor(env)
+		env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+		agents.script = []agentStep{
+			{result: activities.AgentRunResult{Text: twoSubtaskProsePlan}},
+			{result: activities.AgentRunResult{Text: twoSubtaskPlan}},
+			{result: activities.AgentRunResult{Text: "step one done"}},
+			{result: activities.AgentRunResult{Text: "step two done"}},
+		}
+		// The plan review approves up front; the sub-task rounds repeat it.
+		reviews.stub = []activities.ReviewResult{{Approved: true}}
+		return env, scope
+	}
+
+	t.Run("the plan artifact rides the allowed set and the acceptance does not park", func(t *testing.T) {
+		env, scope := realScopeRun(t, nil)
+		env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+			Return("wings/issue-42-1", nil).Once()
+		env.ExecuteWorkflow(TinyWorkflow, baseInputWithFlow())
+		if err := env.GetWorkflowError(); err != nil {
+			t.Fatalf("workflow error: %v", err)
+		}
+		var branch string
+		if err := env.GetWorkflowResult(&branch); err != nil {
+			t.Fatalf("workflow result: %v", err)
+		}
+		if branch != "wings/issue-42-1" {
+			t.Errorf("branch = %q, want the finalize deliverable — the run must reach finalize, not park on its own plan artifact", branch)
+		}
+		if len(scope.inputs) != 2 {
+			t.Fatalf("write-scope gate ran %d times, want 2 (one per acceptance point)", len(scope.inputs))
+		}
+		// The real gate judged the real diff, so the pin is the allowed set
+		// it received: the sub-task's targets stacked on the accepted
+		// union, with the plan artifact riding every check.
+		for i, want := range [][]string{
+			{"adder.go", "TINY-PLAN.md"},
+			{"adder.go", "mul.go", "TINY-PLAN.md"},
+		} {
+			if !reflect.DeepEqual(scope.inputs[i].Allowed, want) {
+				t.Errorf("scope check %d Allowed = %v, want %v (the flow's own plan artifact rides every check)", i, scope.inputs[i].Allowed, want)
+			}
+		}
+		env.AssertExpectations(t)
+	})
+
+	t.Run("an out-of-scope extra file still parks with the existing reason", func(t *testing.T) {
+		env, scope := realScopeRun(t, map[string]string{"extra.go": "package main\n"})
+		env.ExecuteWorkflow(TinyWorkflow, baseInputWithFlow())
+		err := env.GetWorkflowError()
+		for _, want := range []string{
+			ErrAwaitingMaintainer.Error(),
+			"tiny subtask 1 left its write scope",
+			"extra.go: outside this flow's allowed paths",
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("park error %q should contain %q", err, want)
+			}
+		}
+		if len(scope.inputs) != 1 {
+			t.Errorf("write-scope gate ran %d times, want 1 (the park is the first sub-task's acceptance check)", len(scope.inputs))
+		}
+		env.AssertExpectations(t)
+	})
+}
+
+// tinyScopeFixtureRepo turns a temp dir into a git repository with one
+// base commit carrying the given files — the worktree-shaped fixture the
+// real write-scope gate diffs against in the workflow-level pins.
+func tinyScopeFixtureRepo(t *testing.T, files map[string]string) string {
+	t.Helper()
+	repo := t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	git("init", "-q")
+	for name, content := range files {
+		p := filepath.Join(repo, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git("add", "-A")
+	git("-c", "user.name=wings", "-c", "user.email=wings@local", "commit", "-q", "-m", "base")
+	return repo
+}
+
+// baseInputWithFlow is the tiny run's base input — baseInput's flow set —
+// for tests that execute TinyWorkflow without further overrides.
+func baseInputWithFlow() PipelineInput {
+	in := baseInput()
+	in.Flow = "tiny"
+	return in
+}
+
+// TestTinyWorkflowParkNamesPreservedBranch pins park durability's surfacing
+// (Q1 ruling A): cleanup always runs after a park, and its
+// preserveAbortedWork snapshot carries the worktree onto the per-issue
+// aborted/ branch — so the park reason, the one record the operator reads,
+// must name that branch and never read as work loss. The park here is the
+// incident's: a green suite and an approving review, then the write-scope
+// gate's verdict — and the record names aborted/tiny-issue-42, the
+// flow-scoped branch the deferred cleanup commits the worktree onto.
+func TestTinyWorkflowParkNamesPreservedBranch(t *testing.T) {
+	env, agents, reviews, suites, scope := stubTinyRun(t)
+	scope.res = activities.ScopeResult{Violations: []string{"extra.go: outside this flow's allowed paths"}}
+	agents.script = []agentStep{
+		{result: activities.AgentRunResult{Text: twoSubtaskProsePlan}},
+		{result: activities.AgentRunResult{Text: twoSubtaskPlan}},
+		{result: activities.AgentRunResult{Text: "step one done"}},
+	}
+	// The plan review approves up front; the sub-task round's approval is
+	// what admits the scope gate.
+	reviews.stub = []activities.ReviewResult{{Approved: true}}
+	suites.script = []suiteStep{
+		{result: activities.TestResult{Passed: true, Logs: "ok"}},
+		{result: activities.TestResult{Passed: true, Logs: "ok"}},
+	}
+
+	err := runTinyErr(t, env)
+	for _, want := range []string{
+		ErrAwaitingMaintainer.Error(),
+		"tiny subtask 1 left its write scope",
+		"extra.go: outside this flow's allowed paths",
+		"Work preserved on branch aborted/tiny-issue-42",
+		"`wings continue` restarts from it",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("park error %q should contain %q", err, want)
+		}
+	}
+	if len(agents.inputs) != 3 {
+		t.Errorf("agent ran %d times, want 3 (plan, parse, step — the park rides the acceptance gate)", len(agents.inputs))
+	}
+	if len(scope.inputs) != 1 {
+		t.Errorf("write-scope gate ran %d times, want 1", len(scope.inputs))
+	}
+	// The same record that names the park reason also promises the snapshot:
+	// the deferred cleanup dispatch is the preserveAbortedWork trigger.
 	env.AssertExpectations(t)
 }
 

@@ -416,6 +416,19 @@ func TinyWorkflow(ctx workflow.Context, input PipelineInput) (string, error) {
 	}
 	run.logger.Info("Plan atomized", "Subtasks", len(subtasks))
 
+	// The finalize contract adapts to the acceptance commits: with them
+	// armed, every accepted sub-task rides the run branch as a commit, so
+	// the last acceptance leaves a clean tree — finalize must then still
+	// preserve the branch under the run's preserved prefix (the branch's
+	// committed state IS the deliverable) instead of reading the clean
+	// face as the no-op "nothing to deliver" and stranding the deliverable
+	// under the aborted/ snapshot (WorktreeInput.PreserveCleanTree).
+	// Pre-marker replays keep the recorded face: nothing commits until
+	// finalize.
+	if run.tinyScopeGate && tinySubtaskCommitEnabled(run.ctx) {
+		run.worktreeInput.PreserveCleanTree = true
+	}
+
 	// Phase 2 — one atomic loop per sub-task, in the plan's order. The
 	// approved plan rides along: the coding model's conversation opens on
 	// the first tiny-step with the plan in its prompt (planner context
@@ -519,13 +532,17 @@ func (r *pipelineRun) salvageTinyParse(captured string, repair, targets bool) ([
 // coding model's conversation opens there (the planner stage runs its own
 // session now), and every later round in the chain inherits the plan from
 // that first prompt.
-// The last sub-task's reviews are the run's terminal review — its
-// worktree diff
-// carries every earlier sub-task's accepted work, so it alone sees the
-// cumulative diff of the whole plan — and they resolve as RoleFinalReview:
+// The last sub-task's reviews are the run's terminal review, and they
+// resolve as RoleFinalReview:
 // the provider.reviewer chain when tiny.final_review is on (see
 // activities.reviewerEnv), else the serving provider directly. Every
-// earlier sub-task's reviews resolve as the plain reviewer.
+// earlier sub-task's reviews resolve as the plain reviewer. Each review
+// sees its own sub-task's diff against the last acceptance point: under
+// the acceptance-commit marker (tinySubtaskCommitChangeID) every accepted
+// sub-task is a commit on the run branch, so no review carries the whole
+// plan's cumulative diff — each earlier sub-task was reviewed and approved
+// at its own acceptance — while a pre-marker replay keeps the recorded
+// cumulative shape, nothing committing until finalize.
 func (r *pipelineRun) tinyStep(st template.TinySubtask, index, total int, command, plan string) error {
 	r.logger.Info("Tiny subtask starting", "ID", st.ID, "Index", index, "Of", total, "Description", st.Description)
 	var planCtx []string
@@ -585,6 +602,38 @@ func (r *pipelineRun) tinyStep(st template.TinySubtask, index, total int, comman
 				if err := r.tinyScopeCheck(st, index, total); err != nil {
 					return err
 				}
+				// The acceptance commit (tinySubtaskCommitChangeID): the
+				// fully reviewed, approved, and scope-clean sub-task's
+				// diff becomes a durable commit on the run branch right
+				// here, authored wings <wings@local> and named for the
+				// sub-task, before the accepted union advances. A park or
+				// a crash past this point can no longer read as work loss
+				// — the work lives on the branch the cleanup's aborted/
+				// snapshot carries — and the scope gate's diff-vs-HEAD
+				// base advances with the commit, so the next sub-task's
+				// check judges only the work not yet accepted.
+				if tinySubtaskCommitEnabled(r.ctx) {
+					var head string
+					if err := workflow.ExecuteActivity(r.ctx, activities.CommitAcceptedWorkActivity,
+						activities.CommitAcceptedWorkInput{
+							WorktreePath: r.worktree.WorktreePath,
+							Authorship:   r.input.Authorship,
+							Message:      fmt.Sprintf("wings: tiny subtask %d accepted", st.ID),
+						}).Get(r.ctx, &head); err != nil {
+						return fmt.Errorf("commit accepted subtask %d: %w", st.ID, err)
+					}
+					// The empty-diff detector's base advances with the
+					// sanctioned commit (reviewBaseHead): without it, the
+					// first acceptance moves HEAD past the recorded base
+					// and every later legitimately-empty round — a no-op
+					// round on the now-clean tree — would read as the
+					// blind state the detector halts on, its own premise
+					// ("rounds are barred from committing") no longer
+					// holding for commits this flow itself sanctioned.
+					if head != "" {
+						r.reviewBaseHead = head
+					}
+				}
 				r.tinyScopeAccepted = append(r.tinyScopeAccepted, st.TargetFiles...)
 			}
 			r.logger.Info("Tiny subtask accepted", "ID", st.ID, "Index", index, "Of", total)
@@ -615,19 +664,33 @@ func (r *pipelineRun) tinyStep(st template.TinySubtask, index, total int, comman
 	}
 }
 
+// tinyPlanArtifactPath is the tiny planner's delivery artifact — TINY-PLAN.md
+// at the worktree root (the amended tiny_plan output contract). The plan
+// phase writes it into the same worktree every sub-task's gate checks, so
+// the flow's own delivery rides every check's allowed set (tinyScopeCheck):
+// the gate must never park on the plan artifact the flow itself seeded the
+// worktree with.
+const tinyPlanArtifactPath = "TINY-PLAN.md"
+
 // tinyScopeCheck runs a sub-task's structural write-scope gate at the
-// acceptance point, on the shared checkWriteScope machinery. The diff is
-// taken against HEAD and nothing commits before finalize, so it is
-// cumulative: the allowed set is this sub-task's declared target files plus
-// every earlier accepted sub-task's — accepted work is never retro-flagged
-// — and the final sub-task, whose diff carries the whole plan's accepted
-// work, adds the run's AllowedPaths policy on top. A violating diff parks
-// the run for the maintainer with the offending paths named; the gate never
-// strips.
+// acceptance point, on the shared checkWriteScope machinery. The allowed
+// set is this sub-task's declared target files plus every earlier accepted
+// sub-task's — accepted work is never retro-flagged — plus the flow's own
+// plan artifact (tinyPlanArtifactPath) on every check, before and after the
+// final one alike: the planner wrote it into this worktree before any
+// sub-task ran, and the flow's delivery must never trip its own gate. The
+// final sub-task, whose diff carries the whole plan's accepted work, adds
+// the run's AllowedPaths policy on top. The diff is taken against HEAD,
+// which the marker-gated acceptance commit (tinySubtaskCommitChangeID)
+// advances at each accepted sub-task, so every check judges exactly the
+// work no earlier acceptance has committed, with the union still governing
+// the pre-commit diff it runs against. A violating diff parks the run for
+// the maintainer with the offending paths named; the gate never strips.
 func (r *pipelineRun) tinyScopeCheck(st template.TinySubtask, index, total int) error {
-	allowed := make([]string, 0, len(r.tinyScopeAccepted)+len(st.TargetFiles)+len(r.input.AllowedPaths))
+	allowed := make([]string, 0, len(r.tinyScopeAccepted)+len(st.TargetFiles)+len(r.input.AllowedPaths)+1)
 	allowed = append(allowed, r.tinyScopeAccepted...)
 	allowed = append(allowed, st.TargetFiles...)
+	allowed = append(allowed, tinyPlanArtifactPath)
 	if index == total {
 		allowed = append(allowed, r.input.AllowedPaths...)
 	}
@@ -667,6 +730,26 @@ const tinyScopeChangeID = "tiny-subtask-scope-gate"
 
 func tinyScopeGateEnabled(ctx workflow.Context) bool {
 	return workflow.GetVersion(ctx, tinyScopeChangeID, workflow.DefaultVersion, 1) == 1
+}
+
+// tinySubtaskCommitChangeID gates the tiny per-sub-task acceptance commit
+// behind its own version marker, for the same replay reason as
+// tinyScopeChangeID: committing at the acceptance point issues a command
+// the recorded histories never hold — the CommitAcceptedWorkActivity
+// dispatch — so a run whose history was recorded before this marker and
+// replayed by an upgraded worker would wedge issuing commands its history
+// does not hold. Pre-marker replays accept without committing, exactly as
+// the code that recorded them did: the gate's diff-vs-HEAD base stays at
+// the run's creation commit for them, which the accepted union in
+// tinyScopeCheck still governs. The commit rides inside the scope-gate
+// branch on purpose — it is part of the gated acceptance contract, running
+// after the check that must stay clean and before the accepted union
+// advances — so a pre-scope-marker replay (whose acceptance never held a
+// commit either) is covered by the branch it cannot enter.
+const tinySubtaskCommitChangeID = "tiny-subtask-acceptance-commit"
+
+func tinySubtaskCommitEnabled(ctx workflow.Context) bool {
+	return workflow.GetVersion(ctx, tinySubtaskCommitChangeID, workflow.DefaultVersion, 1) == 1
 }
 
 // tinyParseSalvageChangeID gates the parse stage's tool-parse salvage
@@ -822,7 +905,7 @@ type planArtifactRead struct {
 func (r *pipelineRun) readPlanArtifact() (string, error) {
 	var out planArtifactRead
 	if err := workflow.SideEffect(r.ctx, func(ctx workflow.Context) interface{} {
-		data, err := os.ReadFile(filepath.Join(r.worktree.WorktreePath, "TINY-PLAN.md"))
+		data, err := os.ReadFile(filepath.Join(r.worktree.WorktreePath, tinyPlanArtifactPath))
 		switch {
 		case err == nil:
 			return planArtifactRead{Text: string(data)}

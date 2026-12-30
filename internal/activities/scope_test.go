@@ -208,3 +208,59 @@ func TestVerifyWriteScopeActivity(t *testing.T) {
 		}
 	})
 }
+
+// TestVerifyWriteScopeActivityPlanArtifact pins the plan-artifact
+// exemption's activity face — the regression that parked
+// dino-tiny-bootstrap at its first acceptance. The tiny planner writes
+// TINY-PLAN.md into the same worktree every sub-task's gate checks (the
+// tiny_plan contract): untracked, no sub-task's target, and not in the
+// run's AllowedPaths — the flow's own delivery tripped its own gate. The
+// flow's allowed set (the sub-task's targets plus the plan artifact) must
+// admit exactly that diff against a real git worktree, and the same
+// worktree with an extra out-of-scope file must still violate.
+func TestVerifyWriteScopeActivityPlanArtifact(t *testing.T) {
+	// The incident's diff face: a committed base, the planner's TINY-PLAN.md
+	// and the sub-task's new target file untracked on top.
+	repo := gitRepoWithCommit(t, map[string]string{"main.go": "package main\n"})
+	files := map[string]string{
+		"TINY-PLAN.md": "Sub-task 1 (implement, adder.go): add the adder.\n",
+		"adder.go":     "package main\n",
+	}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(repo, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("the plan artifact and the sub-task's targets pass", func(t *testing.T) {
+		res, err := VerifyWriteScopeActivity(context.Background(), ScopeCheckInput{
+			WorktreePath: repo,
+			// The tiny flow's allowed set at the first acceptance: the
+			// sub-task's targets plus the flow's own plan artifact.
+			Allowed: []string{"adder.go", "TINY-PLAN.md"},
+		})
+		if err != nil {
+			t.Fatalf("VerifyWriteScopeActivity: %v", err)
+		}
+		if len(res.Violations) != 0 {
+			t.Errorf("violations = %v, want none — the flow's own plan artifact must never trip its own gate", res.Violations)
+		}
+	})
+
+	t.Run("an out-of-scope extra file in the same worktree still violates", func(t *testing.T) {
+		if err := os.WriteFile(filepath.Join(repo, "extra.go"), []byte("package main\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		res, err := VerifyWriteScopeActivity(context.Background(), ScopeCheckInput{
+			WorktreePath: repo,
+			Allowed:      []string{"adder.go", "TINY-PLAN.md"},
+		})
+		if err != nil {
+			t.Fatalf("VerifyWriteScopeActivity: %v", err)
+		}
+		want := []string{"extra.go: outside this flow's allowed paths"}
+		if len(res.Violations) != len(want) || res.Violations[0] != want[0] {
+			t.Errorf("violations = %v, want exactly %v — only the out-of-scope file flags, the plan artifact and the target stay clean", res.Violations, want)
+		}
+	})
+}

@@ -197,11 +197,23 @@ type pipelineRun struct {
 	approvalLoopFix bool
 
 	// tinyScopeAccepted accumulates the target files of every accepted
-	// tiny sub-task. The gate's diff is against HEAD — nothing commits
-	// before finalize — so it is cumulative: each check compares against
-	// this union plus the current sub-task's targets, and accepted work is
+	// tiny sub-task. The gate's diff is against HEAD, which the
+	// marker-gated acceptance commit (tinySubtaskCommitChangeID) advances
+	// at each accepted sub-task: each check compares against this union
+	// plus the current sub-task's targets — the union governing the
+	// pre-commit diff the check runs against — and accepted work is
 	// never retro-flagged (see pipelineRun.tinyScopeCheck).
 	tinyScopeAccepted []string
+
+	// reviewBaseHead is the empty-diff detector's base for review rounds
+	// (ReviewInput.BaseHead): the worktree's recorded starting sha
+	// (WorktreeOutput.BaseHead, set at creation), advanced by the tiny
+	// flow's acceptance commit to each accepted sub-task's post-commit
+	// HEAD. Without the advance the sanctioned commits themselves would
+	// read as the blind state the detector halts on — HEAD past base with
+	// an empty diff — where they are the run's own design. Every other
+	// flow never moves HEAD mid-run, so the field stays the recorded base.
+	reviewBaseHead string
 
 	// lastEdit is the completion time of this run's last jailed agent
 	// round — any round may have edited the worktree. lastSuite is the
@@ -665,6 +677,7 @@ func (r *pipelineRun) createWorktree() error {
 		return fmt.Errorf("create worktree: %w", err)
 	}
 	r.worktree = worktree
+	r.reviewBaseHead = worktree.BaseHead
 	return nil
 }
 
@@ -709,7 +722,11 @@ func (r *pipelineRun) park(reason string) error {
 // would re-check suiteStale, and on a not-ran outcome re-fire the
 // force-run a second time at the terminal transition — a second suite
 // execution, and a record whose "did not execute" line could be followed
-// by a fresh attempt's "green".
+// by a fresh attempt's "green". The reason is also where park durability
+// is made explicit: parkRaw appends the per-issue aborted/ branch the
+// deferred cleanup snapshots the worktree onto, so the park record — the
+// run result the operator reads — names where the work lives and never
+// reads as work loss.
 func (r *pipelineRun) parkRaw(reason string) error {
 	// The labyrinth failed stamp rides the park site: any run that stops
 	// without completing its implementation stamps failed, including one
@@ -717,6 +734,20 @@ func (r *pipelineRun) parkRaw(reason string) error {
 	// legal in labyrinth's any-transition machine). Fail-open: the write
 	// sites absorb their own errors (task-log note), never control flow.
 	r.labyrinthStamp("failed", "", "")
+	// Park durability: the deferred cleanup commits every non-finalized
+	// run's worktree onto the per-issue aborted/ branch
+	// (preserveAbortedWork), and the accepted sub-task commits
+	// (tinySubtaskCommitChangeID) ride that branch too. Name it in the
+	// reason — the one record the operator actually reads. A park before
+	// the worktree was created has nothing to snapshot and keeps the bare
+	// reason; a name the input cannot derive (an invalid issue id)
+	// degrades the same way — fail-open, never control flow.
+	if r.worktree.WorktreePath != "" {
+		if aborted, err := activities.AbortedBranchNameFor(r.worktreeInput.IssueID, r.worktreeInput.Flow); err == nil {
+			reason += "\n\nWork preserved on branch " + aborted +
+				" (the deferred cleanup commits the worktree there; `wings continue` restarts from it)"
+		}
+	}
 	return fmt.Errorf("%w: %s", ErrAwaitingMaintainer, reason)
 }
 
@@ -1640,9 +1671,11 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 			// entirely.
 			SelfTest:    r.selfTestCmd(opts),
 			SelfTestCmd: r.selfTestCmdVal,
-			// The worktree's starting sha — the empty-diff detector's
-			// anchor (ReviewInput.BaseHead); empty when unrecorded.
-			BaseHead: r.worktree.BaseHead,
+			// The empty-diff detector's base — the worktree's starting
+			// sha, advanced by the tiny flow's sanctioned acceptance
+			// commits so those commits never read as blind
+			// (ReviewInput.BaseHead); empty when unrecorded.
+			BaseHead: r.reviewBaseHead,
 			// The deliverable-base anchor — the review collection's
 			// branch-diff fallback (ReviewInput.BaseDeliverableAnchor);
 			// empty when unrecorded, which disables the fallback.
