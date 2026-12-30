@@ -701,7 +701,11 @@ func TestRunJailedReviewerActivityAnchorExemptions(t *testing.T) {
 // merge-base of its branch against the repository's checked-out branch as
 // BaseDeliverableAnchor, computed while the run's branch tip stands
 // (before the aborted ref is deleted); a fresh run records none (its
-// merge-base degenerates to BaseHead).
+// merge-base degenerates to BaseHead). When the checked-out branch itself
+// carries the starting tip — the checkout stayed on the resumed aborted
+// branch — the anchor falls back to the repository's default branch; when
+// the default base carries the work too, the anchor stays empty and the
+// truthful park stays reachable.
 func TestCreateWorktreeActivityRecordsDeliverableAnchor(t *testing.T) {
 	ctx := context.Background()
 
@@ -784,6 +788,95 @@ func TestCreateWorktreeActivityRecordsDeliverableAnchor(t *testing.T) {
 		}
 		if out.BaseHead == "" {
 			t.Error("BaseHead = empty, want the fresh branch's starting sha")
+		}
+	})
+
+	t.Run("a continued run whose checkout stayed on the aborted branch falls back to the default branch", func(t *testing.T) {
+		fakeHome(t)
+		// The continued-run shape in the operator's natural posture: the
+		// main checkout never leaves the preserved/aborted branch — the
+		// resumed work was just committed or inspected there. The
+		// merge-base against that checkout branch degenerates to the
+		// branch tip itself, so the whole-branch diff would be empty by
+		// construction and the finished work would park unseen; the
+		// anchor must fall back to the repository's default branch.
+		repo := gitRepoWithCommit(t, map[string]string{"README.md": "base\n"})
+		base := fixtureBaseBranch(t, repo)
+		fixtureGit(t, repo, "checkout", "-q", "-b", "aborted/issue-42")
+		if err := os.WriteFile(filepath.Join(repo, "preserved.go"), []byte("package preserved\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		fixtureGit(t, repo, "add", "-A")
+		fixtureGit(t, repo, "-c", "user.name=wings", "-c", "user.email=wings@local", "commit", "-q", "-m", "wings: workflow closed without approval")
+		out, err := runGit(ctx, "-C", repo, "merge-base", "aborted/issue-42", base)
+		if err != nil {
+			t.Fatalf("merge-base: %v", err)
+		}
+		wantAnchor := strings.TrimSpace(out)
+		// Deliberately no checkout back to the base branch — the
+		// degenerate posture the fallback exists for.
+
+		created, err := CreateWorktreeActivity(ctx, WorktreeInput{
+			RepoPath:   repo,
+			TaskQueue:  "wings",
+			IssueID:    "42",
+			BranchName: "feat/issue-42-123",
+			BaseBranch: "aborted/issue-42",
+		})
+		if err != nil {
+			t.Fatalf("CreateWorktreeActivity: %v", err)
+		}
+		if created.BaseDeliverableAnchor == "" || created.BaseDeliverableAnchor == created.BaseHead {
+			t.Errorf("BaseDeliverableAnchor = %q (BaseHead %q), want a non-degenerate anchor — the checkout branch carries the starting tip, so the anchor must come from the repo's default branch", created.BaseDeliverableAnchor, created.BaseHead)
+		}
+		if created.BaseDeliverableAnchor != wantAnchor {
+			t.Errorf("BaseDeliverableAnchor = %q, want the merge-base %q against the repo's default branch %s", created.BaseDeliverableAnchor, wantAnchor, base)
+		}
+		// End to end: the whole-branch diff the anchor enables surfaces
+		// the preserved commit in the CREATED worktree — the run reaches
+		// a reviewer instead of parking empty-diff.
+		diff, _, err := collectReviewDiff(ctx, created.WorktreePath, created.BaseDeliverableAnchor)
+		if err != nil {
+			t.Fatalf("collectReviewDiff: %v", err)
+		}
+		if !strings.Contains(diff, "package preserved") {
+			t.Errorf("collected diff = %q, want the preserved deliverable through the fallen-back anchor", diff)
+		}
+	})
+
+	t.Run("a continued run whose work is already in the default base records no anchor", func(t *testing.T) {
+		fakeHome(t)
+		// The maintainer hand-merged the preserved work into the default
+		// branch before continuing: the resumed tip lives in the base
+		// too, so every merge-base degenerates. The anchor stays empty —
+		// the park's "already satisfied by the base" stays truthful —
+		// and the creation itself must still succeed.
+		repo := gitRepoWithCommit(t, map[string]string{"README.md": "base\n"})
+		base := fixtureBaseBranch(t, repo)
+		fixtureGit(t, repo, "checkout", "-q", "-b", "aborted/issue-42")
+		if err := os.WriteFile(filepath.Join(repo, "preserved.go"), []byte("package preserved\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		fixtureGit(t, repo, "add", "-A")
+		fixtureGit(t, repo, "-c", "user.name=wings", "-c", "user.email=wings@local", "commit", "-q", "-m", "wings: workflow closed without approval")
+		fixtureGit(t, repo, "checkout", "-q", base)
+		fixtureGit(t, repo, "merge", "-q", "--ff-only", "aborted/issue-42")
+
+		created, err := CreateWorktreeActivity(ctx, WorktreeInput{
+			RepoPath:   repo,
+			TaskQueue:  "wings",
+			IssueID:    "42",
+			BranchName: "feat/issue-42-123",
+			BaseBranch: "aborted/issue-42",
+		})
+		if err != nil {
+			t.Fatalf("CreateWorktreeActivity: %v", err)
+		}
+		if created.BaseDeliverableAnchor != "" {
+			t.Errorf("BaseDeliverableAnchor = %q, want empty — the work is genuinely already in the default base and the anchor must not invent a diff", created.BaseDeliverableAnchor)
+		}
+		if created.BaseHead == "" {
+			t.Error("BaseHead = empty, want the continued branch's starting tip")
 		}
 	})
 }
