@@ -43,6 +43,11 @@ func registerPipelineActivities(env *testsuite.TestWorkflowEnvironment) {
 	env.RegisterActivity(activities.ReproFirstGateActivity)
 	env.RegisterActivity(activities.VerifyWriteScopeActivity)
 	env.RegisterActivity(activities.FinalizeWorktreeActivity)
+	// The tiny flow's per-sub-task acceptance commit rides the worker's
+	// registration shape (worker_run.go registers it beside finalize) — a
+	// completing tiny run dispatches it at every acceptance point, so the
+	// tests stub it (commitRecorderFor) rather than reach the real git face.
+	env.RegisterActivity(activities.CommitAcceptedWorkActivity)
 	env.RegisterActivity(activities.CleanupWorktreeActivity)
 	// The dependency activities ride under their pinned string names (the
 	// worker's registration shape) — the environment refuses an OnActivity

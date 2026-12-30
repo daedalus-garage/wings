@@ -31,13 +31,18 @@ type ScopeResult struct {
 // lists, and never strips: a violating diff parks the run for the
 // maintainer, who decides whether the files belong.
 //
-// The diff is taken against the worktree's HEAD: the run's branch points at
-// its creation commit until finalize renames it — the jail bars every agent
-// from git writes, so HEAD is the base the run started from. ponytail: a
-// bypass that committed mid-run would hide those commits from this gate.
+// The diff is taken against the worktree's HEAD. The jail bars every agent
+// from git writes, so HEAD moves only at workflow-sanctioned commits: the
+// tiny flow commits each accepted sub-task at its acceptance point
+// (CommitAcceptedWorkActivity, behind its own version marker) and finalize
+// commits the approved deliverable — each check therefore judges exactly
+// the work no sanctioned acceptance point has committed yet. ponytail: a
+// bypass that committed outside those sanctioned points would hide those
+// commits from this gate.
 func VerifyWriteScopeActivity(ctx context.Context, input ScopeCheckInput) (ScopeResult, error) {
-	// Tracked changes against the base (staged and unstaged — the finalize
-	// commit comes later) plus untracked new files, which `git diff` never
+	// Tracked changes against the base (staged and unstaged — the
+	// sanctioned acceptance and finalize commits come later) plus untracked
+	// new files, which `git diff` never
 	// lists. The untracked listing excludes wings's own sandbox
 	// artifacts (the same trio the repo template's .gitignore carries):
 	// the jail drops .ai-jail into every worktree it runs in, and a target
