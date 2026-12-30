@@ -614,6 +614,16 @@ func handsServeGrants(ctx context.Context, worktreePath string, env []string, ca
 		}
 		args = append(args, "--rw-map", m.Source+":"+m.Dest)
 	}
+	// The -l run's task text rides the daemon jail read-only too — the
+	// same demotion the one-shot argv builder appends (jailed.go), so
+	// hands rounds carry the identical guard. Source and destination are
+	// identical on purpose: the standing prompt line names the
+	// worktree-relative path. The file exists from worktree creation,
+	// before any ensure, so the grant key stays stable across a run's
+	// rounds; absent file (a run without -l) appends nothing.
+	if taskFile := taskRecheckPath(worktreePath); taskFilePresent(taskFile) {
+		args = append(args, "--map", taskFile+":"+taskFile)
+	}
 	// Project jail override mounts and deny-paths ride the daemon's jail
 	// so every hands round served by it carries them. Dest is resolved
 	// under the worktree root; the source is a host path (validated at

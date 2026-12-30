@@ -269,7 +269,7 @@ func issueIDGate(issueID string) error {
 // -cli/--cli, overrides the config's jailed agent for this run. Unless
 // detach is set, it then blocks until the pipeline finishes.
 func startPipeline(cfg config.Config, configPath, workflowName, repoPath, issueID, prompt string, detach bool, branchPrefix, agent string) error {
-	return startPipelineFolders(cfg, configPath, workflowName, repoPath, issueID, prompt, "", "", "", 0, detach, false, nil, branchPrefix, agent, nil, "")
+	return startPipelineFolders(cfg, configPath, workflowName, repoPath, issueID, prompt, "", "", "", 0, "", detach, false, nil, branchPrefix, agent, nil, "")
 }
 
 // startPipelineFolders is startPipeline with the run's validated folder
@@ -280,8 +280,10 @@ func startPipeline(cfg config.Config, configPath, workflowName, repoPath, issueI
 // -l/--labyrinth task reference the run's workflow stamps its status from
 // (Request.LabyrinthTask; the prompt it resolves was already folded into
 // prompt by the dispatch) beside its numeric task id
-// (Request.LabyrinthTaskID; stamped for `wings list`'s TASK column), and,
-// when set, the workflow id the run is
+// (Request.LabyrinthTaskID; stamped for `wings list`'s TASK column) and
+// the resolved task text itself (Request.LabyrinthTaskText; the worktree
+// creation writes it into the scratch file the jailed rounds re-read
+// mid-run), and, when set, the workflow id the run is
 // chained behind (-dep/--depends). (Split so startPipeline's existing
 // signature — and the tests pinning it — stays untouched.) The dispatch
 // itself is internal/runstart.Start (htmx-ui pt2's Q4=C seam, shared with
@@ -291,7 +293,7 @@ func startPipeline(cfg config.Config, configPath, workflowName, repoPath, issueI
 // run instead of dead-ending on the seam's refusal — and the worker
 // daemon auto-start, in the same order the preflights always ran — repo
 // confirm before anything touches a daemon file.
-func startPipelineFolders(cfg config.Config, configPath, workflowName, repoPath, issueID, prompt, taskFile, taskPath, labyrinthTask string, labyrinthTaskID int, detach, skipPreflight bool, depSkip *bool, branchPrefix, agent string, folders []string, depends string) error {
+func startPipelineFolders(cfg config.Config, configPath, workflowName, repoPath, issueID, prompt, taskFile, taskPath, labyrinthTask string, labyrinthTaskID int, labyrinthTaskText string, detach, skipPreflight bool, depSkip *bool, branchPrefix, agent string, folders []string, depends string) error {
 	// The cheap submit gates first, exactly where they always ran: a bad
 	// issue id or wire conflict must not cost a repo prompt or spawn a
 	// worker daemon.
@@ -304,13 +306,17 @@ func startPipelineFolders(cfg config.Config, configPath, workflowName, repoPath,
 		TaskPath:        taskPath,
 		LabyrinthTask:   labyrinthTask,
 		LabyrinthTaskID: labyrinthTaskID,
-		BranchPrefix:    branchPrefix,
-		Agent:           agent,
-		Folders:         folders,
-		Depends:         depends,
-		Warn:            os.Stdout,
-		SkipPreflight:   skipPreflight,
-		DepSkip:         depSkip,
+		// The resolved task text beside the ref: rides to the workflow
+		// input, whose worktree creation writes the scratch file the
+		// jailed rounds re-read mid-run.
+		LabyrinthTaskText: labyrinthTaskText,
+		BranchPrefix:      branchPrefix,
+		Agent:             agent,
+		Folders:           folders,
+		Depends:           depends,
+		Warn:              os.Stdout,
+		SkipPreflight:     skipPreflight,
+		DepSkip:           depSkip,
 	}
 	if err := runstart.Validate(cfg, req); err != nil {
 		return err
@@ -827,6 +833,12 @@ func continuePipeline(cfg config.Config, workflowID, prompt string, detach bool,
 		// original run's labyrinth task in `wings list`'s TASK column,
 		// frozen at start like the fields around it.
 		LabyrinthTaskID: prev.LabyrinthTaskID,
+		// The resolved task text rides beside the inherited ref too: the
+		// continued run's fresh worktree carries the same scratch snapshot
+		// the original run's rounds re-read, frozen at start like the
+		// fields around it (the continue prompt is the operator's new
+		// instruction, never the task text).
+		LabyrinthTaskText: prev.LabyrinthTaskText,
 		// The continued run keeps the policy the aborted attempt started
 		// with — its contract, frozen at start.
 		AllowedPaths: prev.AllowedPaths,

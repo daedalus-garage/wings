@@ -614,6 +614,10 @@ func startRun(ctx workflow.Context, input PipelineInput) (*pipelineRun, func(), 
 		// jail edits (feature-dev, dev-only) set it, so every other
 		// flow keeps the fail-safe discard of any out-of-scope jail
 		// edit `git add -A` gives for free.
+		// The -l run's resolved task text: the worktree creation writes
+		// the scratch file the jailed rounds re-read mid-run (empty for
+		// every other run — nothing written, nothing mounted).
+		LabyrinthTaskText: input.LabyrinthTaskText,
 	}
 	r.vis = visibilityEnabled(ctx)
 	r.starvedStatus = starvedStatusEnabled(ctx)

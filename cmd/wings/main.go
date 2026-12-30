@@ -320,6 +320,7 @@ func main() {
 				usageFail("%v", err)
 			}
 			labyrinthTaskID := 0
+			labyrinthTaskText := ""
 			if configPath.labyrinthRef != "" {
 				if !cfg.Labyrinth.Enabled {
 					usageFail("-l/--labyrinth requires labyrinth.enabled: true in the config")
@@ -328,6 +329,11 @@ func main() {
 				if err != nil {
 					usageFail("%v", err)
 				}
+				// The resolved task text, captured before the tiny input
+				// gate can shrink the prompt: the verbatim snapshot rides
+				// beside the prompt so the run's worktree carries it in
+				// the scratch file the jailed rounds re-read.
+				labyrinthTaskText = prompt
 			}
 			folders, err := resolveFolderGrants(configPath.folders, configPath.taskFile)
 			if err != nil {
@@ -350,7 +356,7 @@ func main() {
 					exitf("%v", err)
 				}
 			}
-			err = startPipelineFolders(cfg, configPath.configPath, workflowName, args[1], args[2], prompt, configPath.taskFile, configPath.taskPath, configPath.labyrinthRef, labyrinthTaskID, configPath.detach,
+			err = startPipelineFolders(cfg, configPath.configPath, workflowName, args[1], args[2], prompt, configPath.taskFile, configPath.taskPath, configPath.labyrinthRef, labyrinthTaskID, labyrinthTaskText, configPath.detach,
 				configPath.skipPreflight, configPath.depSkip, resolveBranchPrefix(configPath.branchPrefix, cfg.BranchPrefix), configPath.agentCLI, folders, configPath.depends)
 			if err != nil {
 				fail("run", err)

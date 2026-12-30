@@ -15,10 +15,12 @@ import (
 // re-stamps the task started, which only works if the ref rides the new
 // input — the numeric task id resolved beside the ref at submit rides the
 // restart too (`wings list`'s TASK column keeps naming the original run's
-// labyrinth task down the chain), and the project override stays frozen at
-// start, so a continue cannot retarget the stamps at another labyrinth
-// project. A plain prior (every pre-field chain) restarts with every field
-// empty, stamping nothing.
+// labyrinth task down the chain), the resolved task text rides beside the
+// ref, so the continued run's fresh worktree carries the same scratch
+// snapshot the original run's rounds re-read, and the project override
+// stays frozen at start, so a continue cannot retarget the stamps at
+// another labyrinth project. A plain prior (every pre-field chain)
+// restarts with every field empty, stamping nothing.
 func TestContinuePipelineLabyrinthThreading(t *testing.T) {
 	repo := initGitRepo(t)
 	git := func(args ...string) {
@@ -36,7 +38,7 @@ func TestContinuePipelineLabyrinthThreading(t *testing.T) {
 	// continueRun dispatches a continue of workflow wf whose history
 	// carries a prior input with (or without) the recorded labyrinth
 	// fields, and returns the input the restart was dispatched with.
-	continueRun := func(t *testing.T, ref, project string, taskID int) workflows.PipelineInput {
+	continueRun := func(t *testing.T, ref, project string, taskID int, text string) workflows.PipelineInput {
 		t.Helper()
 		in := workflows.PipelineInput{
 			RepoPath:   repo,
@@ -48,6 +50,7 @@ func TestContinuePipelineLabyrinthThreading(t *testing.T) {
 		in.LabyrinthTask = ref
 		in.LabyrinthProject = project
 		in.LabyrinthTaskID = taskID
+		in.LabyrinthTaskText = text
 		history := startedInputEvent(t, in)
 		fake := &continueFrontend{histories: map[string][]*historypb.HistoryEvent{"wf": {history}}}
 		cfg := serveContinueFake(t, fake)
@@ -63,12 +66,15 @@ func TestContinuePipelineLabyrinthThreading(t *testing.T) {
 	}
 
 	t.Run("the aborted attempt's ref rides beside the TaskFile record", func(t *testing.T) {
-		got := continueRun(t, "task-9", "proj-x", 307)
+		got := continueRun(t, "task-9", "proj-x", 307, "resolved task text")
 		if got.LabyrinthTask != "task-9" {
 			t.Errorf("dispatched LabyrinthTask = %q, want task-9 — the continued run's opening dispatch stamps the task started only when the ref rides the restart", got.LabyrinthTask)
 		}
 		if got.LabyrinthTaskID != 307 {
 			t.Errorf("dispatched LabyrinthTaskID = %d, want 307 — the numeric id rides beside the inherited ref, so the continued run's WingsLabyrinthTask attribute keeps naming the chain's task", got.LabyrinthTaskID)
+		}
+		if got.LabyrinthTaskText != "resolved task text" {
+			t.Errorf("dispatched LabyrinthTaskText = %q, want the inherited text — the continued run's fresh worktree carries the same scratch snapshot the original run's rounds re-read", got.LabyrinthTaskText)
 		}
 		if got.LabyrinthProject != "proj-x" {
 			t.Errorf("dispatched LabyrinthProject = %q, want proj-x — the override is frozen at start, never re-consulted", got.LabyrinthProject)
@@ -79,9 +85,9 @@ func TestContinuePipelineLabyrinthThreading(t *testing.T) {
 	})
 
 	t.Run("a plain prior continues stamping nothing", func(t *testing.T) {
-		got := continueRun(t, "", "", 0)
-		if got.LabyrinthTask != "" || got.LabyrinthProject != "" || got.LabyrinthTaskID != 0 {
-			t.Errorf("dispatched labyrinth fields = (%q, %q, %d), want all empty — a chain without the flag stamps nothing", got.LabyrinthTask, got.LabyrinthProject, got.LabyrinthTaskID)
+		got := continueRun(t, "", "", 0, "")
+		if got.LabyrinthTask != "" || got.LabyrinthProject != "" || got.LabyrinthTaskID != 0 || got.LabyrinthTaskText != "" {
+			t.Errorf("dispatched labyrinth fields = (%q, %q, %d, %q), want all empty — a chain without the flag stamps nothing", got.LabyrinthTask, got.LabyrinthProject, got.LabyrinthTaskID, got.LabyrinthTaskText)
 		}
 	})
 }

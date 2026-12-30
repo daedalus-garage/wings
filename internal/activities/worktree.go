@@ -77,7 +77,44 @@ type WorktreeInput struct {
 	// clean tree delivers nothing new, and the branch goes home with the
 	// in-flight name.
 	PreserveCleanTree bool
+	// LabyrinthTaskText is the resolved -l/--labyrinth task text
+	// (PipelineInput.LabyrinthTaskText), written at creation into the
+	// git-excluded scratch file the run's jailed rounds re-read mid-run
+	// (taskRecheckPath — the submit-time snapshot; post-submit labyrinth
+	// edits never reach it, spec 004's snapshot semantics). Empty — a run
+	// without the flag, or an input predating the field — writes nothing.
+	LabyrinthTaskText string
 }
+
+// taskScratchDir is the scratch dir holding the -l run's resolved task
+// text: the same dir hands stages its state in (handsScratchDir), so one
+// excludeAgentArtifacts line keeps both out of git's sight, and a hands
+// run merely finds the task file beside its own state.
+const taskScratchDir = handsScratchDir
+
+// taskRecheckPath is the worktree path of the resolved -l task text: the
+// fixed, worktree-relative location every jailed round maps in read-only
+// and re-reads the task at — the path the standing prompt line names
+// (the round's working directory is the worktree root, so the
+// worktree-relative spelling is what the agent addresses).
+func taskRecheckPath(worktreePath string) string {
+	return filepath.Join(worktreePath, taskScratchDir, "task.md")
+}
+
+// taskFilePresent reports whether the -l task snapshot exists in the
+// worktree — the gate every mount and standing prompt line rides: a run
+// without -l never has the file, so its argv and prompts stay
+// byte-identical. Any stat failure reads as absent.
+func taskFilePresent(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// taskRecheckNote is the standing prompt line telling a jailed round
+// where the run's task text lives. It rides every round of a -l run (the
+// file's presence is the gate), so a mid-work round whose prompt the
+// shrink or context-window gates trimmed can still recheck the task.
+const taskRecheckNote = "The run's task text (title, brief, full description) is mounted read-only at .dh/task.md — read or grep it there any round your prompt no longer carries the task; the file is the submit-time snapshot and never changes mid-run."
 
 // WorktreeOutput reports the location of a created worktree.
 type WorktreeOutput struct {
@@ -633,6 +670,22 @@ func CreateWorktreeActivity(ctx context.Context, input WorktreeInput) (WorktreeO
 	}
 	if out, err := runGit(ctx, addArgs...); err != nil {
 		return WorktreeOutput{}, fmt.Errorf("git worktree add %s: %w: %s", worktreePath, err, out)
+	}
+	// The -l run's resolved task text, written into the git-excluded
+	// scratch dir before anything can read it: the in-run recheck artifact
+	// every jailed round maps in read-only (taskRecheckPath — the standing
+	// prompt line names the path). The exclusion is unconditional here —
+	// hands runs add the same line later (stageHandsProvider), and
+	// excludeAgentArtifacts appends only once. A failed write fails the
+	// creation loudly: a run whose rounds cannot recheck the task is
+	// better restarted than silently un-checked.
+	if input.LabyrinthTaskText != "" {
+		if err := excludeAgentArtifacts(worktreePath, taskScratchDir); err != nil {
+			return WorktreeOutput{}, fmt.Errorf("prepare task scratch dir: %w", err)
+		}
+		if err := os.WriteFile(taskRecheckPath(worktreePath), []byte(input.LabyrinthTaskText), 0o644); err != nil {
+			return WorktreeOutput{}, fmt.Errorf("write task recheck file: %w", err)
+		}
 	}
 	// The deliverable-base anchor, recorded before the aborted ref is
 	// deleted (the deleted ref is never the anchor — the merge-base is
