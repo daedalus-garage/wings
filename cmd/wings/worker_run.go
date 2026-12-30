@@ -805,6 +805,8 @@ func runWorker(cfg config.Config, workerType string) error {
 		w.RegisterActivity(activities.RunJailedReviewerActivity)
 		w.RegisterActivity(activities.RelayPoolLivenessActivity)
 		w.RegisterActivity(activities.DiffDigestActivity)
+		w.RegisterActivity(activities.ChangedFilesActivity)
+		w.RegisterActivity(activities.ProductionDiffDigestActivity)
 		w.RegisterActivity(activities.RunNativeTestsActivity)
 		w.RegisterActivity(activities.ResolveTestCommandActivity)
 		w.RegisterActivity(activities.RunSelfTestActivity)

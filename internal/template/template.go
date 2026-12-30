@@ -900,9 +900,10 @@ type triageData struct {
 // the producing agent's reply) in — one routing verdict out. The round is
 // read-only: it classifies each failing test as allowed-to-fail
 // (intended-new, stale expectation ⇒ the tester moves it forward green) or
-// not-allowed (a real issue ⇒ REBUILD routes the dev rebuild), on the same
-// verdict vocabulary every review round parses (REBUILD /
-// CHANGES_REQUESTED / NEEDS_MAINTAINER — APPROVED does not exist here).
+// not-allowed (a real issue ⇒ IMPLEMENTATION_DEFECT routes the dev
+// rebuild), on its own typed vocabulary (TEST_DEFECT / IMPLEMENTATION_
+// DEFECT / INFRA_FAILURE / MAINTAINER_REQUIRED — parseReviewVerdict maps
+// the words onto the standing routes; APPROVED does not exist here).
 // bugDir is the configured out-of-scope-bug filing folder; empty drops the
 // bug policy (the classification seat still reads the repo and test logs,
 // so it carries the same out-of-scope outlet as every other seat).

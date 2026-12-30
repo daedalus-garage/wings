@@ -43,6 +43,17 @@ func registerPipelineActivities(env *testsuite.TestWorkflowEnvironment) {
 	env.RegisterActivity(activities.RunTestSuiteActivity)
 	env.RegisterActivity(activities.ReproFirstGateActivity)
 	env.RegisterActivity(activities.VerifyWriteScopeActivity)
+	// The phase write-scope gate's capture (ChangedFilesActivity) and the
+	// MISROUTED_PHASE breaker's digest (ProductionDiffDigestActivity),
+	// registered the way the worker registers them: a dispatch no test
+	// mocks runs the real activity, which fails on the stub worktree path
+	// (/wt/issue-42) best-effort — exactly the fail-open posture an
+	// unregistered dispatch has always produced (a failed capture returns
+	// a nil baseline, which skips the round's scope check, and resets the
+	// breaker). Tests pinning the gates' scripted faces record their own
+	// OnActivity answers (triage_verdicts_test.go).
+	env.RegisterActivity(activities.ChangedFilesActivity)
+	env.RegisterActivity(activities.ProductionDiffDigestActivity)
 	env.RegisterActivity(activities.FinalizeWorktreeActivity)
 	// The tiny flow's per-sub-task acceptance commit rides the worker's
 	// registration shape (worker_run.go registers it beside finalize) — a
