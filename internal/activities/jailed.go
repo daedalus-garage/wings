@@ -3022,10 +3022,13 @@ func groupSnapshot(pgid int) string {
 
 // apiExhaustionMarkers are the phrases provider APIs (and their CLIs) emit
 // when the account is out of quota, rate-limited, or the service is
-// overloaded. Matching them labels the halt so operators can tell "resume
-// with `wings continue` later" apart from a code failure.
+// overloaded, plus the relay pool's concurrency-cap face (every dev-class
+// managed key at its cap — the same transient capacity state in the
+// jail's other vocabulary). Matching them labels the halt so operators can
+// tell "resume with `wings continue` later" apart from a code failure.
 var apiExhaustionMarkers = []string{
 	"rate limit", "rate_limit", "quota", "credit balance", "insufficient", "usage limit", "402", "429", "overloaded",
+	"concurrency cap",
 }
 
 // apiErrorTextMarkers are the plain-text faces of an API-level failure —
