@@ -382,6 +382,76 @@ func TestFeatureDevWorkflowTriageInfraFailureRecovers(t *testing.T) {
 	env.AssertExpectations(t)
 }
 
+// TestFeatureDevWorkflowTriageMaintainerRequiredParks pins the typed
+// MAINTAINER_REQUIRED verdict at the entry gate: the classification round's
+// maintainer halt parks the run for a maintainer instead of handing the red
+// to the tester or dev. MAINTAINER_REQUIRED is the one typed verdict whose
+// standing route is the park itself (it sets NeedsMaintainer), so no fix
+// round, no rebuild, and no recovery ride it — the breaker never even gets a
+// second red to compare.
+func TestFeatureDevWorkflowTriageMaintainerRequiredParks(t *testing.T) {
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	rec := &agentRecorder{env: env, script: []agentStep{
+		{result: activities.AgentRunResult{Text: "stub agent output", SessionID: "dev-s1"}},
+		{result: activities.AgentRunResult{Text: "tester reply", SessionID: "test-s1"}},
+	}}
+	rec.record()
+	rev := &reviewerRecorder{env: env, script: []reviewStep{
+		{result: activities.ReviewResult{TriageVerdict: "MAINTAINER_REQUIRED", Comments: "the intent is stated nowhere"}},
+	}, stub: []activities.ReviewResult{{Approved: true}}}
+	rev.record()
+
+	_, suiteRec := stubTestPhase(env)
+	// Green preflight baseline, then the entry red the classification
+	// judges maintainer-owned.
+	suiteRec.script = []suiteStep{
+		{result: activities.TestResult{Passed: true, Logs: "ok"}},
+		{result: activities.TestResult{Passed: false, Logs: "--- FAIL: TestReal"}},
+	}
+
+	env.SetTestTimeout(30 * time.Second)
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, baseInput())
+
+	err := env.GetWorkflowError()
+	if err == nil {
+		t.Fatal("want workflow error from the MAINTAINER_REQUIRED park")
+	}
+	for _, want := range []string{
+		ErrAwaitingMaintainer.Error(),
+		"test-phase entry classification halted the run",
+		"the intent is stated nowhere",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("park error %q should contain %q", err, want)
+		}
+	}
+	// No tester fix round: the maintainer park precedes any phase-2 round
+	// past entry. Implement and tests ran, then the entry classification.
+	if len(rec.inputs) != 2 {
+		t.Errorf("agent ran %d times, want 2 (implement, tests; no fix round after the park)", len(rec.inputs))
+	}
+	if got := rec.inputs[0].Role; got != activities.RoleDev {
+		t.Errorf("first round Role = %q, want %q", got, activities.RoleDev)
+	}
+	if got := rec.inputs[1].Role; got != activities.RoleTest {
+		t.Errorf("second round Role = %q, want %q", got, activities.RoleTest)
+	}
+	// Exactly one classification round: the triage round. There is no code
+	// gate review (the run never reaches a green suite to review) and no
+	// hand-off review ("stub agent output" is not a test-only hand-off).
+	if len(rev.inputs) != 1 || rev.inputs[0].Role != activities.RoleTriage {
+		t.Errorf("reviewer inputs = %+v, want exactly the one triage round", rev.inputs)
+	}
+	if len(suiteRec.runs) != 2 {
+		t.Errorf("suite ran %d times, want 2 (baseline and the entry red)", len(suiteRec.runs))
+	}
+	env.AssertExpectations(t)
+}
+
 // TestFeatureDevWorkflowRebuildEditScopeRoutesBack pins the dev direction
 // of the phase write scope: a rebuild round (the triage
 // IMPLEMENTATION_DEFECT route's dev round) that writes a test file routes
