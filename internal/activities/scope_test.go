@@ -9,6 +9,12 @@ import (
 	"testing"
 )
 
+// testFilePatterns is the tests' name for the production test-file policy:
+// the scope and digest tests judge paths against exactly the set the flows
+// carry (repro.go TestPathPatterns is the single source), so the alias
+// keeps the two from drifting.
+var testFilePatterns = TestPathPatterns
+
 // TestMatchPathPolicy pins the glob semantics the write-scope policy and
 // the test-path policy both lean on: a trailing slash matches the whole
 // subtree, a pattern containing a slash matches the full path, and a bare

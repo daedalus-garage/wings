@@ -400,7 +400,11 @@ func TestFeatureDevWorkflowTriageMaintainerRequiredParks(t *testing.T) {
 	}}
 	rec.record()
 	rev := &reviewerRecorder{env: env, script: []reviewStep{
-		{result: activities.ReviewResult{TriageVerdict: "MAINTAINER_REQUIRED", Comments: "the intent is stated nowhere"}},
+		// The standing booleans mirror the parse mapping (agentstream.go
+		// parseReviewVerdict): MAINTAINER_REQUIRED arrives at the workflow
+		// already mapped onto NeedsMaintainer, exactly as a real
+		// RunJailedReviewerActivity output does.
+		{result: activities.ReviewResult{TriageVerdict: "MAINTAINER_REQUIRED", NeedsMaintainer: true, Comments: "the intent is stated nowhere"}},
 	}, stub: []activities.ReviewResult{{Approved: true}}}
 	rev.record()
 
