@@ -395,4 +395,96 @@ enrolled) parks the run fast — a maintainer decision; `pool_dry`
 (every eligible entry dry, disabled, expired, or at cap) is a waiting
 state — the run holds for revival the way a quota heartbeat does.
 
+### Per-project ai-jail customization
+
+A project can customize the jail every one of its rounds runs in through
+the config's `ai_jail:` section, or through a repo-staged
+`.wings/aijail.yaml` — the file wins outright whenever it exists, resolved
+once at submit and frozen into the run input. Neither present means no
+overrides: every jailed round rides the jail's defaults plus the per-round
+provider, metrics, and loopback egress derived from the round env.
+
+The `ai_jail:` section (every field optional):
+
+- `allow_hosts`: plain egress grants (`--allow-host`) — bare host names,
+  no scheme, port, path, or userinfo; a literal link-local/metadata
+  address is rejected at load (ai-jail denies it under both flags).
+  Plain `--allow-host` denies private-resolving targets; use
+  `allow_private_hosts` for those.
+- `allow_private_hosts`: egress to literal-IP targets that resolve
+  private/CGNAT (`--allow-private-host`), the same bare-host shape.
+- `forward_ports`: host loopback ports forwarded into the jail
+  (`--forward-port`) — a metrics relay, an operator's local gateway, or a
+  package relay the round must dial. Each a valid port 1-65535.
+- `mounts`: host directories mounted read-write into the round's sandbox
+  (`--rw-map <source>:<dest>`) — source is a host path (absolute or
+  `~/…`, never the filesystem root) that must exist at submit and lie
+  outside the repo (an in-repo mount would hand the rounds a write window
+  on the host checkout — its own `.wings/aijail.yaml` included — so
+  in-repo write scope extends through folder grants, never a mount);
+  dest is a worktree-relative folder.
+- `deny_paths`: worktree-relative paths the jail must not expose
+  (`--deny-path`) — secrets or credentials a round must never read. Each
+  entry a clean worktree-relative path or glob: no `..`, no leading `/`,
+  no colon.
+- `package_relay`: the http(s) URL of a package relay (no userinfo) that
+  dev and test-dev jailed rounds stage their per-ecosystem proxy env
+  against; the relay's host joins the same filtered-egress derivation as
+  the round env (loopback rides the forwarded port, private/CGNAT gets
+  `--allow-private-host`, anything else plain `--allow-host`). Empty
+  stages no relay and grants no relay egress. Reviewer and hands rounds
+  never stage it. A configured-but-unreachable relay fails fast.
+
+The repo-staged `.wings/aijail.yaml` carries these same fields at the top
+level — no `ai_jail:` nesting, and not a full wings config:
+
+```yaml
+deny_paths:
+  - .env
+  - credentials/**
+package_relay: http://127.0.0.1:3128
+```
+
+Decoding is strict (an unknown key fails the load) and every grant is
+validated at config load, so a malformed grant fails at submit instead of
+partway into a round. The grants ride every jailed round of the run —
+implementation, fix, rebuild, reviewer, and hands alike — on top of the
+per-round egress. A jailed round's death-face failure reason — the
+generic death wrap, its exhaustion twin, and the clean-exit api-error
+face — is only the ANSI-stripped final output line, capped at 300 bytes:
+no multi-line tail, no access-report banner, no escape bytes. The
+input-denied face keeps its own redacted multi-line diagnostic tail
+instead (credential values masked).
+
+**Package fetch through the relay.** `package_relay` stages
+`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` into the round, so the project's
+package manager fetches dependencies through the relay. Go needs no extra
+grant: ai-jail already mounts the module cache (`$HOME/go/pkg/mod`), so
+modules fetched through the relay persist across rounds on the host, and
+`go mod vendor` keeps a copy under `vendor/` in the worktree so later
+rounds build with no network at all:
+
+```yaml
+ai_jail:
+  package_relay: http://127.0.0.1:3128
+```
+
+Flutter's pub cache is not among the jail's default mounts, so map the
+host cache in and point dart at the mounted path, keeping fetched
+packages across rounds (`.dart_tool` and `pubspec.lock` ride the worktree
+as usual):
+
+```yaml
+ai_jail:
+  package_relay: http://127.0.0.1:3128
+  mounts:
+    - source: ~/.pub-cache
+      dest: .wings-pub-cache
+```
+
+The sandbox sees the host cache at `.wings-pub-cache` inside the
+worktree; run `PUB_CACHE="$PWD/.wings-pub-cache" flutter pub get` (pin it
+in the repo's build scripts or the run's brief) so fetches go through the
+relay and land in the mounted cache.
+
 `wings` or `wings --help` prints full usage.

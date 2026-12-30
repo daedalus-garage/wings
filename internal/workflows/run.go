@@ -1286,6 +1286,7 @@ func (r *pipelineRun) runAgent(prompt string, stage string, role activities.Sess
 			SessionID:    *session,
 			Role:         role,
 			Folders:      r.input.Folders,
+			Jail:         r.input.Jail,
 			ExtraArgs:    r.input.ExtraArgs,
 			FreshRetry:   freshRetry,
 			RetryAttempt: retryAttempt,
@@ -1680,6 +1681,10 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 			// branch-diff fallback (ReviewInput.BaseDeliverableAnchor);
 			// empty when unrecorded, which disables the fallback.
 			BaseDeliverableAnchor: r.worktree.BaseDeliverableAnchor,
+			// The per-project ai-jail customization: reviewer rounds receive
+			// the grants but stage no package relay (relay scope is dev +
+			// test-dev only).
+			Jail: r.input.Jail,
 			// Api-error fresh start, latched by the exhaustion branch below.
 			FreshRetry: freshRetry,
 			// The input-denied retry's rider (ErrAgentInputDenied

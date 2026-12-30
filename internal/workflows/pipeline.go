@@ -195,6 +195,15 @@ type PipelineInput struct {
 	// none by design. Empty — no grants, or a run whose input predates the
 	// field — mounts nothing, replay-safe like every other input field.
 	Folders []string
+	// Jail is the per-project ai-jail customization resolved at submit
+	// (config ai_jail, or the project's .wings/aijail.yaml — the file wins;
+	// see runstart.LoadJailOverrides). Nil means no overrides: every jailed
+	// round of the run rides the jail's defaults plus the per-round
+	// provider, metrics, and loopback egress. Set, every grant rides every
+	// jailed round of the run; the package-relay staging rides only the
+	// dev and test-dev process rounds — reviewer and hands rounds never
+	// stage a relay. Frozen at start like the other policy fields.
+	Jail *config.JailOverrides
 	// DependsOn chains this run behind another (`run -dep/--depends`,
 	// fresh runs only): the run waits — in the pending status, before any
 	// worktree, branch, or round exists — until the dependency reaches an

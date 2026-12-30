@@ -1039,7 +1039,8 @@ exit 1`)
 // an exit-time print, so an agent-authored diff or review prose quoting it
 // mid-output must not mint the class — only a round that ENDS on the face
 // is classified by it. A quoting round stays the ordinary bounded failure
-// (the generic wrap, carrying the quoted output).
+// (the generic wrap, whose reason is its final output line alone — the
+// quoted prose itself never rides).
 func TestRunJailedInputDeniedMarkerMidOutputNotForged(t *testing.T) {
 	newStubLog(t)
 	stubBin(t, "ai-jail", `echo 'the diff touches jail.go'
@@ -1060,8 +1061,11 @@ exit 1`)
 	if !strings.Contains(err.Error(), "ai-jail agent run:") {
 		t.Errorf("an unclassified round keeps the generic wrap: %q", err)
 	}
-	if !strings.Contains(err.Error(), "Cancelled a request for input") {
-		t.Errorf("generic failure should still carry the quoted output: %q", err)
+	if !strings.Contains(err.Error(), "round failed for its own reasons") {
+		t.Errorf("generic failure should carry its final output line — the reason's whole variable portion: %q", err)
+	}
+	if strings.Contains(err.Error(), "Cancelled a request for input") {
+		t.Errorf("mid-output prose must not ride the reason — the final line is its only output: %q", err)
 	}
 }
 
@@ -1358,9 +1362,10 @@ func TestRunJailedGenuineFailureNotRescued(t *testing.T) {
 // place an agent could have echoed the request's own credentials (an
 // environment dump quoting ANTHROPIC_API_KEY, a provider error quoting a
 // bearer token, an endpoint with the key in its userinfo), so no rendered
-// error carries a credential value — each sentinel shape renders masked,
-// the surrounding diagnostic survives verbatim, and a short fixture word
-// like "sk-test" is not a credential shape and stays untouched.
+// error carries a credential value. Feature D narrowed the reason to the
+// final output line, so the surviving edge is pinned too: a credential
+// value ON that line still renders masked — redactSecrets runs on the
+// stripped line the reason carries.
 func TestRunJailedFailureOutputNeverCarriesCredentialValue(t *testing.T) {
 	const sentinelKey = "sk-longfixturedeadbeef42"
 	const sentinelBearer = "Bearer tokensecretabc123"
@@ -1368,7 +1373,7 @@ func TestRunJailedFailureOutputNeverCarriesCredentialValue(t *testing.T) {
 	const sentinelURL = "https://keylongsecret99@relay.example/v1"
 	out := "diagnostic evidence kept: 401 Missing Authentication header\n" +
 		sentinelKey + "\n" + sentinelBearer + "\n" + sentinelHeader + "\n" +
-		sentinelURL + "\nand sk-test is not a credential shape\n"
+		"and sk-test is not a credential shape\n" + sentinelURL + "\n"
 
 	cases := []struct {
 		name     string
@@ -1376,16 +1381,23 @@ func TestRunJailedFailureOutputNeverCarriesCredentialValue(t *testing.T) {
 		cleanEnv bool
 		body     string
 		wantKind APIErrorKind
+		// wantMasked is the masked shape the reason's final line must
+		// carry; empty when the case's final line carries no credential
+		// (the clean-exit wrap ends on its litellm marker).
+		wantMasked string
 	}{
 		{"exhausted text wrap", "claude", false,
-			"printf 'credit balance too low\n" + out + "' >&2; exit 1", APIExhausted},
+			"printf 'credit balance too low\n" + out + "' >&2; exit 1", APIExhausted,
+			"https://***REDACTED***@relay.example/v1"},
 		{"generic failure wrap", "claude", false,
-			"printf '" + out + "' >&2; exit 1", 0},
+			"printf '" + out + "' >&2; exit 1", 0,
+			"https://***REDACTED***@relay.example/v1"},
 		{"clean-exit exhaustion wrap", "opencode", true,
 			// The clean-exit classification reads the final non-empty line
 			// only, so the round must end on its marker — the sentinels ride
 			// the output body the wrap redacts.
-			"printf '" + out + "litellm.ratelimiterror: 429\n'; exit 0", APIExhausted},
+			"printf '" + out + "litellm.ratelimiterror: 429\n'; exit 0", APIExhausted,
+			""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -1414,17 +1426,8 @@ func TestRunJailedFailureOutputNeverCarriesCredentialValue(t *testing.T) {
 					t.Errorf("rendered error carries the credential sentinel %q: %q", secret, msg)
 				}
 			}
-			for _, want := range []string{
-				"sk-***REDACTED***",
-				"bearer ***REDACTED***",
-				"ANTHROPIC_API_KEY=***REDACTED***",
-				"https://***REDACTED***@relay.example/v1",
-				"401 Missing Authentication header",
-				"sk-test is not a credential shape",
-			} {
-				if !strings.Contains(msg, want) {
-					t.Errorf("rendered error %q should contain %q — the diagnostic survives, only the credential value is masked", msg, want)
-				}
+			if c.wantMasked != "" && !strings.Contains(msg, c.wantMasked) {
+				t.Errorf("rendered error %q should mask the credential value riding the final line as %q — redactSecrets runs on the stripped line the reason carries", msg, c.wantMasked)
 			}
 		})
 	}
@@ -1464,8 +1467,14 @@ func TestRunJailedUnverifiedCliFacesClassifyNothing(t *testing.T) {
 					t.Errorf("unverified CLI face must not classify as %v: %v", family, err)
 				}
 			}
-			if !strings.Contains(err.Error(), c.line) {
-				t.Errorf("error %q should carry the evidence verbatim — the classification is nothing, the diagnostic stays", err)
+			// The evidence line rides mid-output, so it never reaches the
+			// reason: the wrap carries the final line alone — the stub's own
+			// last line — and never the quoted face.
+			if !strings.Contains(err.Error(), "round failed for its own reasons") {
+				t.Errorf("error %q should carry the final output line — the reason's whole variable portion", err)
+			}
+			if strings.Contains(err.Error(), c.line) {
+				t.Errorf("error %q carries the mid-output evidence line — the final-line rule keeps unverified prose out of the reason", err)
 			}
 		})
 	}

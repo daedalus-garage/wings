@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1276,6 +1279,63 @@ type LabyrinthConfig struct {
 	Project string `yaml:"project"`
 }
 
+// JailMount is one read-write host folder mapped into the jailed round's
+// sandbox: ai-jail's --rw-map <source>:<dest> mount spec. Source is a host
+// path (absolute, or ~/… expanded against the worker's home), dest is a
+// worktree-relative folder. Neither side may contain a colon (it would make
+// the SOURCE:DEST split ambiguous), and dest may not be the filesystem root
+// or escape the worktree root.
+type JailMount struct {
+	// Source is the host directory to mount in read-write. Absolute or
+	// ~/…; never the filesystem root, never a colon.
+	Source string `yaml:"source"`
+	// Dest is the worktree-relative folder the source lands at inside the
+	// jail. Worktree-relative: not absolute, not ~-prefixed, no ".."
+	// escape, no empty or dot segments, never a colon.
+	Dest string `yaml:"dest"`
+}
+
+// JailOverrides is the per-project ai-jail customization (config
+// ai_jail, or the project's .wings/aijail.yaml — the file wins on overlap,
+// see Q4). Every field is optional; an absent or all-empty section leaves
+// the jail's defaults untouched. The grants here ride every jailed round
+// of the run — implementation, fix, rebuild, reviewer, and hands alike —
+// on top of the per-round provider, metrics, and loopback egress derived
+// from the round env (jailEgressHosts). The section is load-validated: an
+// unknown key fails via the strict decoder, and a malformed grant fails at
+// config load instead of partway into a run.
+type JailOverrides struct {
+	// AllowHosts grants plain egress to these hosts (--allow-host): bare
+	// host names, no scheme, port, path, or userinfo. Plain --allow-host
+	// denies private-resolving targets; use AllowPrivateHosts for those.
+	AllowHosts []string `yaml:"allow_hosts"`
+	// AllowPrivateHosts grants egress to literal-IP targets that resolve
+	// private/CGNAT (--allow-private-host): the same bare-host shape as
+	// allow_hosts, admitted because plain --allow-host refuses them.
+	AllowPrivateHosts []string `yaml:"allow_private_hosts"`
+	// ForwardPorts forwards these host loopback ports into the jail
+	// (--forward-port): a metrics relay, an operator's local gateway, or a
+	// package relay the round must dial. Each a valid port 1-65535.
+	ForwardPorts []int `yaml:"forward_ports"`
+	// Mounts maps host directories read-write into the round's sandbox
+	// (--rw-map <source>:<dest>): one mount per entry. The source is a host
+	// path, the dest a worktree-relative folder.
+	Mounts []JailMount `yaml:"mounts"`
+	// DenyPaths names worktree-relative paths the jail must not expose
+	// (--deny-path): secrets, credentials, or other host-side files a round
+	// must never read. Each entry a non-empty path.
+	DenyPaths []string `yaml:"deny_paths"`
+	// PackageRelay, when set, is the package-relay URL (ai_jail.package_relay,
+	// http/https, no userinfo) dev and test-dev jailed rounds stage their
+	// per-ecosystem proxy env against, and whose host joins the round's
+	// filtered-egress grants through the same derivation the round env
+	// rides (loopback via the forwarded port, private/CGNAT via
+	// --allow-private-host, anything else via --allow-host). Empty (the
+	// default) stages no relay and grants no relay egress. Reviewer and
+	// hands rounds never stage it.
+	PackageRelay string `yaml:"package_relay"`
+}
+
 // DependencyConfig governs what a run does when its `depends_on`
 // dependency stops without approval. The release default is on (the skip
 // verb, uniform across this section's keys and the CLI's --dep-skip): a
@@ -2149,6 +2209,12 @@ type Config struct {
 	// narration (caveat, not validated — a prose-only replacement parks
 	// every run on the missing artifact).
 	Prompt string `yaml:"prompt"`
+	// AIJail is the per-project ai-jail customization (config ai_jail).
+	// Nil — the section absent — leaves every jail round on its defaults.
+	// Set, every grant rides every jailed round of the run on top of the
+	// per-round provider, metrics, and loopback egress. File-wins over this
+	// section when the project also stages .wings/aijail.yaml (runstart).
+	AIJail *JailOverrides `yaml:"ai_jail"`
 }
 
 // BugFilingDir returns the effective worktree-relative folder unscoped bug
@@ -2411,6 +2477,7 @@ type renderConfig struct {
 	Labyrinth              LabyrinthConfig     `yaml:"labyrinth"`
 	Metrics                metricsRender       `yaml:"metrics"`
 	Prompt                 string              `yaml:"prompt"`
+	AIJail                 *JailOverrides      `yaml:"ai_jail,omitempty"`
 }
 
 // RenderYAML renders the config as YAML covering every field of the struct,
@@ -2453,6 +2520,7 @@ func (c Config) RenderYAML() (string, error) {
 		Labyrinth:              c.Labyrinth,
 		Metrics:                metricsRenderOf(c.Metrics),
 		Prompt:                 c.Prompt,
+		AIJail:                 c.AIJail,
 	})
 	return string(out), err
 }
@@ -3516,6 +3584,169 @@ func (c Config) validate(path string) error {
 	if c.AIMemory.StateDir != "" {
 		if _, err := ResolveMirror("ai_memory state_dir", c.AIMemory.StateDir); err != nil {
 			return fmt.Errorf("config %s: ai_memory: %w", path, err)
+		}
+	}
+	// The per-project ai-jail customization: validate every grant so a
+	// typo fails load instead of partway into a round.
+	if c.AIJail != nil {
+		if err := validateJailOverrides("ai_jail", c.AIJail); err != nil {
+			return fmt.Errorf("config %s: ai_jail: %w", path, err)
+		}
+	}
+	return nil
+}
+
+// validateJailOverrides validates a per-project ai-jail override set: bare
+// hosts, in-range ports, and mount source/dest pairs safe to compose into
+// ai-jail's --rw-map <source>:<dest> spec.
+func validateJailOverrides(what string, j *JailOverrides) error {
+	for i, h := range j.AllowHosts {
+		if err := validateJailHost(fmt.Sprintf("%s allow_hosts[%d]", what, i), h); err != nil {
+			return err
+		}
+	}
+	for i, h := range j.AllowPrivateHosts {
+		if err := validateJailHost(fmt.Sprintf("%s allow_private_hosts[%d]", what, i), h); err != nil {
+			return err
+		}
+	}
+	for i, p := range j.ForwardPorts {
+		if p < 1 || p > 65535 {
+			return fmt.Errorf("%s forward_ports[%d]: %d out of range 1-65535", what, i, p)
+		}
+	}
+	for i, m := range j.Mounts {
+		if err := validateJailMount(fmt.Sprintf("%s mounts[%d]", what, i), m); err != nil {
+			return err
+		}
+	}
+	for i, p := range j.DenyPaths {
+		if err := validateJailDenyPath(fmt.Sprintf("%s deny_paths[%d]", what, i), p); err != nil {
+			return err
+		}
+	}
+	if j.PackageRelay != "" {
+		u, err := url.Parse(j.PackageRelay)
+		if err != nil || u.Scheme == "" || u.Host == "" {
+			return fmt.Errorf("%s package_relay: %q is not an absolute URL with a host", what, j.PackageRelay)
+		}
+		if u.Scheme != "http" && u.Scheme != "https" {
+			return fmt.Errorf("%s package_relay %q: scheme must be http or https", what, j.PackageRelay)
+		}
+		// Structurally enforced at submit: a userinfo-carrying relay URL
+		// would ride the run input and workflow history before any round
+		// could reject it — credentials never enter history, argv, or logs.
+		if u.User != nil {
+			return fmt.Errorf("%s package_relay %q: userinfo not allowed — credentials must never enter history, argv, or logs", what, j.PackageRelay)
+		}
+	}
+	return nil
+}
+
+// LoadJailFile reads a project's .wings/aijail.yaml in its documented
+// shape — a JailOverrides document with the fields at the top level, no
+// ai_jail: nesting and not a full wings config — and returns it, or
+// (nil, nil) when the file is absent. Decoding is strict (an unknown key
+// fails the load) and the result is load-validated exactly like the
+// config's ai_jail section, so a malformed grant fails at submit instead
+// of partway into a run. A present-but-empty file decodes to an empty
+// override set: the file wins outright over the config's ai_jail section
+// (Q4), an empty file included.
+func LoadJailFile(path string) (*JailOverrides, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	var j JailOverrides
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	// An empty document (a present file with no fields, comments only
+	// included) is an empty override set — Decoder signals it as io.EOF,
+	// not as a decode error.
+	if err := dec.Decode(&j); err != nil && !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	if err := validateJailOverrides("ai_jail", &j); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return &j, nil
+}
+
+// validateJailHost rejects anything that is not a bare host name: no
+// scheme, port, path, or userinfo. Private-resolving targets are legal
+// here — allow_private_hosts exists precisely because plain --allow-host
+// refuses them.
+func validateJailHost(what, host string) error {
+	if host == "" {
+		return fmt.Errorf("%s: must not be empty", what)
+	}
+	u, err := url.Parse("https://" + host)
+	if err != nil {
+		return fmt.Errorf("%s %q: invalid host: %w", what, host, err)
+	}
+	if u.Path != "" || u.Scheme != "https" || u.User != nil || u.Opaque != "" {
+		return fmt.Errorf("%s %q: must be a bare host name (no scheme, port, path, or userinfo)", what, host)
+	}
+	if _, _, err := net.SplitHostPort(u.Host); err == nil {
+		return fmt.Errorf("%s %q: must be a bare host name, not host:port", what, host)
+	}
+	// A literal link-local/metadata address (169.254/16 incl. the cloud
+	// metadata endpoint, fe80::/10) has no grant: ai-jail denies it under
+	// both --allow-host and --allow-private-host, so admitting it here
+	// would only emit a dead flag. Rejected at load, mirroring the
+	// derivation's link-local branch (activities' jailEgressHosts).
+	if addr, err := netip.ParseAddr(u.Hostname()); err == nil && addr.IsLinkLocalUnicast() {
+		return fmt.Errorf("%s %q is a link-local address, which ai-jail denies under both --allow-host and --allow-private-host", what, host)
+	}
+	return nil
+}
+
+// validateJailMount validates one --rw-map <source>:<dest> pair: the source
+// is a host path (absolute or ~/…, never root, never a colon) and the dest
+// is a worktree-relative folder (never a colon).
+func validateJailMount(what string, m JailMount) error {
+	if m.Source == "" {
+		return fmt.Errorf("%s mount source: must not be empty", what)
+	}
+	if _, err := ResolveMirror(what+" mount source", m.Source); err != nil {
+		return err
+	}
+	if err := validateWorktreeRelDir(what+" mount dest", m.Dest); err != nil {
+		return err
+	}
+	if strings.ContainsRune(m.Source, ':') || strings.ContainsRune(m.Dest, ':') {
+		return fmt.Errorf("%s: mount source and dest must not contain %q — composed into the jail's --rw-map <source>:<dest>", what, ":")
+	}
+	return nil
+}
+
+// validateJailDenyPath validates one deny_paths entry: a clean
+// worktree-relative path or glob — not absolute, no ~ prefix, no ".."
+// escape, never a colon (the entry composes into the jail's --deny-path
+// argv). Glob metacharacters pass through filepath.Clean untouched, so
+// the clean check holds for globs and plain paths alike.
+func validateJailDenyPath(what, p string) error {
+	if p == "" {
+		return fmt.Errorf("%s: must not be empty", what)
+	}
+	if strings.HasPrefix(p, "~") {
+		return fmt.Errorf("%s %q must be worktree-relative; ~ is not expanded — deny_paths names worktree paths only", what, p)
+	}
+	if filepath.IsAbs(p) {
+		return fmt.Errorf("%s %q must be worktree-relative, not absolute", what, p)
+	}
+	if strings.ContainsRune(p, ':') {
+		return fmt.Errorf("%s %q must not contain %q — composed into the jail's --deny-path argv", what, p, ":")
+	}
+	if p != filepath.Clean(p) {
+		return fmt.Errorf("%s %q must be a clean path — normalize to %q", what, p, filepath.Clean(p))
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(p), "/") {
+		if seg == ".." {
+			return fmt.Errorf("%s %q must not escape the worktree root (..)", what, p)
 		}
 	}
 	return nil

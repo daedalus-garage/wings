@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -528,6 +529,62 @@ func probeRecorderFor(env *testsuite.TestWorkflowEnvironment) *digestRecorder {
 	return r
 }
 
+// TestWorkflowDispatchPinsJail pins that the submit-time ai-jail overrides
+// ride every jailed dispatch verbatim: each agent round and each reviewer
+// round receives the exact Jail from PipelineInput (content-identical — the
+// test seam's data converter re-materializes every input), so the grants the
+// run configured surface inside every sandbox.
+func TestWorkflowDispatchPinsJail(t *testing.T) {
+	t.Setenv(config.BugDirEnv, "")
+	env := newTestEnv(t)
+
+	jail := &config.JailOverrides{
+		AllowHosts:   []string{"granted.example"},
+		ForwardPorts: []int{9090},
+	}
+	in := baseInput()
+	in.Jail = jail
+
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil).Once()
+
+	rec := &agentRecorder{env: env}
+	rec.record()
+
+	rev := &reviewerRecorder{env: env, stub: []activities.ReviewResult{{Approved: true}}}
+	rev.record()
+
+	stubTestPhase(env)
+
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("wings/issue-42-1", nil).Once()
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).
+		Return(nil).Once()
+
+	env.ExecuteWorkflow(FeatureDevWorkflow, in)
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+
+	if len(rec.inputs) < 1 {
+		t.Fatalf("agent never ran, want at least one round carrying Jail")
+	}
+	for i, ai := range rec.inputs {
+		if !reflect.DeepEqual(ai.Jail, jail) {
+			t.Errorf("agent round %d Jail = %+v, want the input's overrides verbatim", i, ai.Jail)
+		}
+	}
+	if len(rev.inputs) < 1 {
+		t.Fatalf("reviewer never ran, want at least one round carrying Jail")
+	}
+	for i, ri := range rev.inputs {
+		if !reflect.DeepEqual(ri.Jail, jail) {
+			t.Errorf("reviewer round %d Jail = %+v, want the input's overrides verbatim", i, ri.Jail)
+		}
+	}
+	env.AssertExpectations(t)
+}
+
 func TestFeatureDevWorkflowHappyPath(t *testing.T) {
 	// The expected prompts below pin the no-bug-dir rendering; a worker host
 	// with bug_filing enabled exports WINGS_BUG_DIR into this process.
@@ -910,6 +967,64 @@ func TestFeatureDevWorkflowGuidanceSignal(t *testing.T) {
 	// Guidance must not leak into rounds it was not sent for.
 	if strings.Contains(rec.inputs[1].Prompt, "OPERATOR GUIDANCE") {
 		t.Errorf("guidance leaked into the tests prompt: %q", rec.inputs[1].Prompt)
+	}
+	env.AssertExpectations(t)
+}
+
+// TestAppendModeGuidedRoundCarriesFrozenJail pins the append face of the
+// frozen grants: `run -a` lands as the "guide" signal (cmd/wings's
+// guidePipeline), and the guidance itself carries no jail — the fix round
+// it drives dispatches exactly the overrides submit froze, nothing
+// re-resolved from a since-changed .wings/aijail.yaml, nothing minted by
+// the append.
+func TestAppendModeGuidedRoundCarriesFrozenJail(t *testing.T) {
+	t.Setenv(config.BugDirEnv, "")
+	env := newTestEnv(t)
+	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
+		Return(activities.WorktreeOutput{WorktreePath: "/wt/issue-42"}, nil)
+
+	rec := &agentRecorder{env: env}
+	rec.record()
+
+	// Code review rejects once — the operator appends right then — and
+	// approves on the second look; test review approves.
+	var reviewCalls int
+	env.OnActivity(activities.RunJailedReviewerActivity, mock.Anything, mock.Anything).
+		Run(func(args mock.Arguments) {
+			reviewCalls++
+			if reviewCalls == 1 {
+				env.SignalWorkflow("guide", "also add a benchmark")
+			}
+		}).
+		Return(func(ctx context.Context, in activities.ReviewInput) (activities.ReviewResult, error) {
+			if reviewCalls == 1 {
+				return activities.ReviewResult{Approved: false, Comments: "rename foo to bar"}, nil
+			}
+			return activities.ReviewResult{Approved: true}, nil
+		})
+
+	stubTestPhase(env)
+	env.OnActivity(activities.FinalizeWorktreeActivity, mock.Anything, mock.Anything).
+		Return("wings/issue-42-3", nil).Once()
+	env.OnActivity(activities.CleanupWorktreeActivity, mock.Anything, mock.Anything).Return(nil).Once()
+
+	jail := &config.JailOverrides{AllowHosts: []string{"granted.example"}, ForwardPorts: []int{9090}}
+	in := baseInput()
+	in.Jail = jail
+	env.ExecuteWorkflow(FeatureDevWorkflow, in)
+
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	if len(rec.inputs) != 3 {
+		t.Fatalf("agent ran %d times, want 3 (implement, tests, the guided fix round)", len(rec.inputs))
+	}
+	fix := rec.inputs[2]
+	if !strings.Contains(fix.Prompt, "OPERATOR GUIDANCE") {
+		t.Fatalf("round 3 is not the guided fix round: %q", fix.Prompt)
+	}
+	if !reflect.DeepEqual(fix.Jail, jail) {
+		t.Errorf("guided fix round Jail = %+v, want the submit-frozen overrides verbatim — the append mints zero jail of its own", fix.Jail)
 	}
 	env.AssertExpectations(t)
 }

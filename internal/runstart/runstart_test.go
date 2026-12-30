@@ -1352,3 +1352,157 @@ func TestStartDispatchLabyrinth(t *testing.T) {
 		}
 	})
 }
+
+// TestRunStartJailOverridesQ4 pins submit-time ai-jail override resolution:
+// the project's .wings/aijail.yaml wins over the config's ai_jail: section
+// (Q4: the file replaces, it does not merge), an absent file leaves the
+// config's section, and neither source leaves nil. A malformed grant in the
+// file fails at submit before any dispatch.
+func TestRunStartJailOverridesQ4(t *testing.T) {
+	cfgYAML := "agent: claude\n" +
+		"ai_jail:\n" +
+		"  allow_hosts:\n" +
+		"    - example.com\n" +
+		"  deny_paths:\n" +
+		"    - .env\n"
+	// The file's documented shape: the JailOverrides fields at the top
+	// level, no ai_jail: nesting (config.LoadJailFile decodes the
+	// overrides directly, strict).
+	fileYAML := "allow_hosts:\n" +
+		"    - relay.internal\n" +
+		"package_relay: http://127.0.0.1:9090\n"
+
+	baseReq := func(repo string) Request {
+		return Request{
+			WorkflowName: "feature-dev",
+			RepoPath:     repo,
+			IssueID:      "iss1",
+			Prompt:       "do it",
+		}
+	}
+
+	t.Run("the .wings/aijail.yaml file wins over the config section", func(t *testing.T) {
+		repo := gitRepo(t, "main")
+		if err := os.MkdirAll(filepath.Join(repo, ".wings"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, ".wings", "aijail.yaml"), []byte(fileYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// The clean-tree gate refuses before override resolution, so the
+		// file must be committed for Start to reach it.
+		gitRun(t, repo, "add", "-A")
+		gitRun(t, repo, "commit", "-m", "aijail overrides")
+		fake := &fakeFrontend{}
+		cfg := startFakeConfig(t, fake, cfgYAML)
+		if _, err := Start(cfg, baseReq(repo)); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		in := dispatchInput(t, fake.starts[0])
+		if in.Jail == nil {
+			t.Fatalf("input Jail = nil, want the file's overrides")
+		}
+		if !slices.Equal(in.Jail.AllowHosts, []string{"relay.internal"}) {
+			t.Errorf("input Jail.AllowHosts = %v, want [relay.internal] — the file's grant, not the config's example.com", in.Jail.AllowHosts)
+		}
+		if in.Jail.PackageRelay != "http://127.0.0.1:9090" {
+			t.Errorf("input Jail.PackageRelay = %q, want the file's relay URL", in.Jail.PackageRelay)
+		}
+		if len(in.Jail.DenyPaths) != 0 {
+			t.Errorf("input Jail.DenyPaths = %v, want none — the file replaces the config section", in.Jail.DenyPaths)
+		}
+	})
+
+	t.Run("an absent file leaves the config section", func(t *testing.T) {
+		repo := gitRepo(t, "main")
+		fake := &fakeFrontend{}
+		cfg := startFakeConfig(t, fake, cfgYAML)
+		if _, err := Start(cfg, baseReq(repo)); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		in := dispatchInput(t, fake.starts[0])
+		if in.Jail == nil || !slices.Equal(in.Jail.AllowHosts, []string{"example.com"}) ||
+			!slices.Equal(in.Jail.DenyPaths, []string{".env"}) {
+			t.Errorf("input Jail = %+v, want the config's ai_jail section", in.Jail)
+		}
+	})
+
+	t.Run("neither source leaves nil", func(t *testing.T) {
+		repo := gitRepo(t, "main")
+		fake := &fakeFrontend{}
+		cfg := startFake(t, fake)
+		if _, err := Start(cfg, baseReq(repo)); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		in := dispatchInput(t, fake.starts[0])
+		if in.Jail != nil {
+			t.Errorf("input Jail = %+v, want nil", in.Jail)
+		}
+	})
+
+	t.Run("a malformed grant in the file fails at submit", func(t *testing.T) {
+		repo := gitRepo(t, "main")
+		if err := os.MkdirAll(filepath.Join(repo, ".wings"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, ".wings", "aijail.yaml"), []byte("allow_hosts:\n  - example.com:8080\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// The clean-tree gate refuses before override resolution, so the
+		// file must be committed for Start to reach the grant validation.
+		gitRun(t, repo, "add", "-A")
+		gitRun(t, repo, "commit", "-m", "malformed aijail overrides")
+		fake := &fakeFrontend{}
+		cfg := startFakeConfig(t, fake, "")
+		_, err := Start(cfg, baseReq(repo))
+		if err == nil {
+			t.Fatal("Start(malformed jail file) = nil error, want the validation refusal")
+		}
+		// The well-shaped file decodes cleanly — the refusal must be the
+		// grant validation, never the strict decode.
+		if !strings.Contains(err.Error(), "must be a bare host name") {
+			t.Errorf("Start(malformed jail file) error = %v, want the host grant's validation refusal", err)
+		}
+		if len(fake.starts) != 0 {
+			t.Errorf("the malformed file dispatched %d starts, want 0", len(fake.starts))
+		}
+	})
+}
+
+// TestLoadJailOverrides pins the file reader itself: a missing file yields
+// (nil, nil); a present file decodes the overrides' top-level fields; an
+// out-of-range grant fails grant validation instead of returning nil.
+func TestLoadJailOverrides(t *testing.T) {
+	dir := t.TempDir()
+	got, err := LoadJailOverrides(filepath.Join(dir, ".wings", "aijail.yaml"))
+	if err != nil || got != nil {
+		t.Errorf("LoadJailOverrides(missing) = %v, %v, want nil, nil", got, err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(dir, ".wings"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".wings", "aijail.yaml"), []byte("allow_private_hosts:\n    - 10.0.0.5\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err = LoadJailOverrides(filepath.Join(dir, ".wings", "aijail.yaml"))
+	if err != nil {
+		t.Fatalf("LoadJailOverrides(present): %v", err)
+	}
+	if got == nil || !slices.Equal(got.AllowPrivateHosts, []string{"10.0.0.5"}) {
+		t.Errorf("LoadJailOverrides(present) = %v, %v, want the file's grants", got, err)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, ".wings", "aijail.yaml"), []byte("forward_ports:\n    - 70000\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = LoadJailOverrides(filepath.Join(dir, ".wings", "aijail.yaml"))
+	if err == nil {
+		t.Fatal("LoadJailOverrides(out-of-range port) = nil error, want a refusal")
+	}
+	// The well-shaped file decodes cleanly — the refusal must be the grant
+	// validation, never the strict decode.
+	if !strings.Contains(err.Error(), "out of range 1-65535") {
+		t.Errorf("LoadJailOverrides(out-of-range port) error = %v, want the port's validation refusal", err)
+	}
+}

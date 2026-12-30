@@ -5474,3 +5474,116 @@ func TestLoadMaxRequestsPerMinuteValidation(t *testing.T) {
 		}
 	}
 }
+
+// TestJailOverridesParsesAIJailSection pins the typed ai_jail: section:
+// every field optional, the section present decodes into JailOverrides,
+// and an absent section leaves AIJail nil.
+func TestJailOverridesParsesAIJailSection(t *testing.T) {
+	cfg, err := Load(writeConfig(t, `ai_jail:
+  allow_hosts:
+    - example.com
+  allow_private_hosts:
+    - 10.0.0.5
+  forward_ports:
+    - 8080
+  mounts:
+    - source: /home/operator/share
+      dest: bookkeeping
+  deny_paths:
+    - .env
+  package_relay: http://127.0.0.1:8080
+`))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	j := cfg.AIJail
+	if j == nil {
+		t.Fatal("cfg.AIJail = nil, want the ai_jail section")
+	}
+	if !slices.Equal(j.AllowHosts, []string{"example.com"}) {
+		t.Errorf("AllowHosts = %v, want [example.com]", j.AllowHosts)
+	}
+	if !slices.Equal(j.AllowPrivateHosts, []string{"10.0.0.5"}) {
+		t.Errorf("AllowPrivateHosts = %v, want [10.0.0.5]", j.AllowPrivateHosts)
+	}
+	if !slices.Equal(j.ForwardPorts, []int{8080}) {
+		t.Errorf("ForwardPorts = %v, want [8080]", j.ForwardPorts)
+	}
+	if len(j.Mounts) != 1 || j.Mounts[0].Source != "/home/operator/share" || j.Mounts[0].Dest != "bookkeeping" {
+		t.Errorf("Mounts = %+v, want one /home/operator/share:bookkeeping", j.Mounts)
+	}
+	if !slices.Equal(j.DenyPaths, []string{".env"}) {
+		t.Errorf("DenyPaths = %v, want [.env]", j.DenyPaths)
+	}
+	if j.PackageRelay != "http://127.0.0.1:8080" {
+		t.Errorf("PackageRelay = %q, want http://127.0.0.1:8080", j.PackageRelay)
+	}
+}
+
+func TestJailOverridesAbsentSection(t *testing.T) {
+	cfg, err := Load(writeConfig(t, "agent: claude\n"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.AIJail != nil {
+		t.Errorf("cfg.AIJail = %+v, want nil when ai_jail is absent", cfg.AIJail)
+	}
+}
+
+func TestJailOverridesUnknownKeyFails(t *testing.T) {
+	_, err := Load(writeConfig(t, "ai_jail:\n  bogus: 1\n"))
+	if err == nil {
+		t.Fatal("Load on unknown ai_jail key = nil error, want a strict-decode failure")
+	}
+	if !strings.Contains(err.Error(), "bogus") {
+		t.Errorf("error %q should name the offending key", err)
+	}
+}
+
+// TestJailOverridesValidation pins submit-time validation of every grant:
+// bare hosts, in-range ports, mount source/dest pairs, non-empty deny
+// paths, and an absolute relay URL. Each invalid class rejects the load on
+// its own with the offending field named.
+func TestJailOverridesValidation(t *testing.T) {
+	header := "ai_jail:\n"
+	valid := header +
+		"  allow_hosts:\n" +
+		"    - example.com\n" +
+		"  forward_ports:\n" +
+		"    - 8080\n"
+	if _, err := Load(writeConfig(t, valid)); err != nil {
+		t.Fatalf("Load valid ai_jail: %v", err)
+	}
+
+	invalid := []struct {
+		name string
+		field string // the indented block under ai_jail:
+		want string
+	}{
+		{"allow host carries port", "  allow_hosts:\n    - example.com:8080\n", "bare host name"},
+		{"allow host carries scheme", "  allow_hosts:\n    - https://example.com\n", "bare host name"},
+		{"allow host empty", "  allow_hosts:\n    - \"\"\n", "must not be empty"},
+		{"allow private host carries path", "  allow_private_hosts:\n    - 10.0.0.5/24\n", "bare host name"},
+		{"forward port zero", "  forward_ports:\n    - 0\n", "out of range 1-65535"},
+		{"forward port too large", "  forward_ports:\n    - 65536\n", "out of range 1-65535"},
+		{"mount source relative", "  mounts:\n    - source: relative/path\n      dest: bookkeeping\n", "absolute host path"},
+		{"mount source is root", "  mounts:\n    - source: /\n      dest: bookkeeping\n", "filesystem root"},
+		{"mount dest absolute", "  mounts:\n    - source: /host\n      dest: /abs\n", "worktree-relative, not absolute"},
+		{"mount dest escapes", "  mounts:\n    - source: /host\n      dest: ../x\n", "must not escape the worktree root"},
+		{"mount dest tilde", "  mounts:\n    - source: /host\n      dest: ~/x\n", "~ is not expanded"},
+		{"deny path empty", "  deny_paths:\n    - \"\"\n", "must not be empty"},
+		{"package relay no host", "  package_relay: http://\n", "not an absolute URL with a host"},
+		{"package relay no scheme", "  package_relay: 127.0.0.1:8080\n", "not an absolute URL with a host"},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(writeConfig(t, header+tc.field))
+			if err == nil {
+				t.Fatalf("Load (%s) = nil error, want a rejection", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("Load (%s) error = %v, want a rejection naming %q", tc.name, err, tc.want)
+			}
+		})
+	}
+}
