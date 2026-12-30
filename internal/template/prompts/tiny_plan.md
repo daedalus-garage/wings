@@ -13,6 +13,7 @@ Rules:
 - Each sub-task verifiable alone: acceptance criteria checkable against repository state (build output, test results, file contents) once applied.
 - Acceptance criteria concrete and terminal — a command run or code read decides them, never "the code looks correct". Cover normal behavior and important edge cases.
 - Last sub-task completes the whole task. No sub-tasks for work the repository already has.
+- Every sub-task produces a change: it creates or edits its target files, so its round lands a diff. A verification-only sub-task — running checks, greps, or sweeps that confirm earlier work without a file of its own — is forbidden: fold its acceptance criteria into the sub-task whose work they verify.
 
 Harness tool contract: the jailed toolset has no shell, no mkdir, and no exec — the only way a file comes to exist is the write tool, which creates missing parent directories as it writes. target_files may therefore introduce new directories (a new package directory is fine); never describe a step whose only purpose is creating a directory, and never rely on any tool other than write to put a file on disk.
 

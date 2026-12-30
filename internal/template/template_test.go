@@ -949,6 +949,8 @@ func TestReviewPlanDiff(t *testing.T) {
 		"Verifying the plan against the repository is this review's job",
 		"this is the plan-review phase, so you write no code, change no files, and judge the plan only",
 		"APPROVED when the plan is sound for the task",
+		"every sub-task producing its own change: a verification-only sub-task",
+		"name it and demand its acceptance criteria be folded into the sub-task whose work they verify",
 		"CHANGES_REQUESTED names the plan's defects precisely",
 		"NEEDS_MAINTAINER stays reserved for a task that cannot be completed as stated at all",
 		"the plan in the focus above",
@@ -1182,7 +1184,7 @@ func TestTinyPrompts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("TinyPlan: %v", err)
 	}
-	for _, want := range []string{"ship the widget", "write the plan to TINY-PLAN.md at the worktree root", "the prose afterward is narration", "Do not emit JSON, arrays, or code fences"} {
+	for _, want := range []string{"ship the widget", "write the plan to TINY-PLAN.md at the worktree root", "the prose afterward is narration", "Do not emit JSON, arrays, or code fences", "Every sub-task produces a change", "A verification-only sub-task — running checks, greps, or sweeps that confirm earlier work without a file of its own — is forbidden"} {
 		if !strings.Contains(plan, want) {
 			t.Errorf("TinyPlan = %q, want it to contain %q", plan, want)
 		}
