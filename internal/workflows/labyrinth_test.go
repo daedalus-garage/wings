@@ -333,6 +333,7 @@ func TestTinyWorkflowLabyrinthStamps(t *testing.T) {
 	_, suites := stubTestPhase(env)
 	scope := &scopeRecorder{env: env}
 	scope.record()
+	commitRecorderFor(env)
 
 	// The two-subtask convergence script from the tiny happy path: plan,
 	// parse, step 1 (red then green through two reviews), step 2 (green).
