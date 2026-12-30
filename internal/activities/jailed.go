@@ -1908,6 +1908,18 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 	if selected == "pi" && role != RolePlanner && !reviewRole(role) {
 		prompt += piEditGuardrail
 	}
+	// The -l run's standing task-recheck line, appended per invocation
+	// like the pi guardrail above (a provider-failover retry re-enters
+	// with the original prompt and re-appends once). The scratch file's
+	// presence is the gate — a run without -l never has one, so its
+	// prompts stay byte-identical — and it lands before the window
+	// preflight, so the estimate covers the line. The line rides every
+	// round (implementing, reviewer, planner, hands alike): a mid-work
+	// round whose prompt the shrink or context gates trimmed rechecks the
+	// task from the file the line names.
+	if taskFile := taskRecheckPath(worktreePath); taskFilePresent(taskFile) {
+		prompt += "\n\n" + taskRecheckNote
+	}
 	// Round-start window preflight (see windowPreflight): the prompt is
 	// final here — the role overrides and the pi guardrail above have
 	// landed, and everything the callers append (folders note, aider
@@ -2300,6 +2312,24 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 			return jailResult{}, fmt.Errorf("prepare folder mountpoint %s: %w", m.Dest, err)
 		}
 		args = append(args, "--rw-map", m.Source+":"+m.Dest)
+	}
+	// The -l run's task text, mapped read-only over its own worktree path:
+	// the whole worktree already rides --worktree read-write, so the map's
+	// only job is demoting this one file — no round clobbers the snapshot
+	// a later round rechecks (and the git exclusion keeps any stray write
+	// out of the branch regardless). Source and destination are identical
+	// on purpose, the pi/codex state-mount pattern: the standing prompt
+	// line names the worktree-relative path, and that is where the file
+	// must appear. Absent file (a run without -l) appends nothing — the
+	// argv stays byte-identical.
+	// ponytail: --map with a file (not directory) source is assembled but
+	// never probed against a real ai-jail — this sandbox has no binary;
+	// the directory form is proven (aiMemoryJailMounts). If the first live
+	// -l round dies at execve on this map, drop the demotion and let the
+	// worktree's read-write mount carry the file — the recheck channel
+	// keeps working, only the write guard is lost.
+	if taskFile := taskRecheckPath(worktreePath); taskFilePresent(taskFile) {
+		args = append(args, "--map", taskFile+":"+taskFile)
 	}
 	// Per-project ai-jail override mounts and deny-paths ride this round's
 	// jail so every grant the run configured is present inside the sandbox.

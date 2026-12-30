@@ -115,11 +115,18 @@ type Request struct {
 	// a run without the flag — stamps nothing. Optional pass-through
 	// beside LabyrinthTask, validated nowhere.
 	LabyrinthTaskID int
-	BranchPrefix    string
-	Agent           string
-	Folders         []string
-	Depends         string
-	Warn            io.Writer
+	// LabyrinthTaskText carries the resolved -l/--labyrinth task text the
+	// CLI composed at submit (the title, brief, and full description the
+	// prompt embeds). It rides beside the ref so the run's worktree
+	// creation writes the submit-time snapshot into the git-excluded
+	// scratch file every jailed round re-reads mid-run. Optional
+	// pass-through beside LabyrinthTask, validated nowhere.
+	LabyrinthTaskText string
+	BranchPrefix      string
+	Agent             string
+	Folders           []string
+	Depends           string
+	Warn              io.Writer
 	// DirtyOK carries the CLI's affirmed dirty-repo confirm across the
 	// seam: Start skips checkCleanRepo when it is set, so an operator who
 	// answered "y" is not refused by the gate they just passed. The
@@ -514,6 +521,10 @@ func Start(cfg config.Config, req Request) (Run, error) {
 		LabyrinthTask:    req.LabyrinthTask,
 		LabyrinthTaskID:  req.LabyrinthTaskID,
 		LabyrinthProject: cfg.Labyrinth.Project,
+		// The resolved task text beside the ref: the worktree creation
+		// writes it to the scratch file the jailed rounds re-read (empty —
+		// a run without -l — writes nothing).
+		LabyrinthTaskText: req.LabyrinthTaskText,
 	})
 	if err != nil {
 		return Run{}, fmt.Errorf("start workflow: %w", err)

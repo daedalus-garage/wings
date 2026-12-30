@@ -1298,11 +1298,13 @@ func TestWarnFolderOverlap(t *testing.T) {
 // seam: the request's task ref rides the workflow input verbatim — it is
 // the run's per-run write gate, so a dropped field would silently turn a
 // stamped run into an unstamped one — the numeric task id resolved beside
-// the ref rides the input too (`wings list`'s TASK column), and the
-// config's labyrinth.project override is resolved into the input at start,
-// the way every frozen-at-start policy is. An unset ref leaves every field
-// empty: the dashboard's form submit and every run without the flag
-// dispatch no write gate at all.
+// the ref rides the input too (`wings list`'s TASK column), the resolved
+// task text rides beside the ref (the worktree creation writes it into
+// the scratch file the jailed rounds re-read mid-run), and the config's
+// labyrinth.project override is resolved into the input at start, the way
+// every frozen-at-start policy is. An unset ref leaves every field empty:
+// the dashboard's form submit and every run without the flag dispatch no
+// write gate at all.
 func TestStartDispatchLabyrinth(t *testing.T) {
 	t.Run("the ref, the id, and the project override ride the input verbatim", func(t *testing.T) {
 		repo := gitRepo(t, "main")
@@ -1310,12 +1312,13 @@ func TestStartDispatchLabyrinth(t *testing.T) {
 		cfg := startFakeConfig(t, fake, "labyrinth:\n  enabled: true\n  project: proj-x\n")
 
 		req := Request{
-			WorkflowName:    "feature-dev",
-			RepoPath:        repo,
-			IssueID:         "iss1",
-			Prompt:          "do it",
-			LabyrinthTask:   "task-9",
-			LabyrinthTaskID: 307,
+			WorkflowName:      "feature-dev",
+			RepoPath:          repo,
+			IssueID:           "iss1",
+			Prompt:            "do it",
+			LabyrinthTask:     "task-9",
+			LabyrinthTaskID:   307,
+			LabyrinthTaskText: "resolved task text",
 		}
 		if _, err := Start(cfg, req); err != nil {
 			t.Fatalf("Start: %v", err)
@@ -1326,6 +1329,9 @@ func TestStartDispatchLabyrinth(t *testing.T) {
 		}
 		if in.LabyrinthTaskID != 307 {
 			t.Errorf("input LabyrinthTaskID = %d, want 307 — the numeric id resolved beside the ref rides the input, or `wings list`'s TASK column loses the -l run", in.LabyrinthTaskID)
+		}
+		if in.LabyrinthTaskText != "resolved task text" {
+			t.Errorf("input LabyrinthTaskText = %q, want the resolved text verbatim — the worktree creation writes it into the scratch file the jailed rounds re-read mid-run", in.LabyrinthTaskText)
 		}
 		if in.LabyrinthProject != "proj-x" {
 			t.Errorf("input LabyrinthProject = %q, want the config override frozen at start", in.LabyrinthProject)
@@ -1347,8 +1353,8 @@ func TestStartDispatchLabyrinth(t *testing.T) {
 			t.Fatalf("Start: %v", err)
 		}
 		in := dispatchInput(t, fake.starts[0])
-		if in.LabyrinthTask != "" || in.LabyrinthProject != "" || in.LabyrinthTaskID != 0 {
-			t.Errorf("input labyrinth fields = (%q, %q, %d), want all empty — no ref stamps nothing", in.LabyrinthTask, in.LabyrinthProject, in.LabyrinthTaskID)
+		if in.LabyrinthTask != "" || in.LabyrinthProject != "" || in.LabyrinthTaskID != 0 || in.LabyrinthTaskText != "" {
+			t.Errorf("input labyrinth fields = (%q, %q, %d, %q), want all empty — no ref stamps nothing", in.LabyrinthTask, in.LabyrinthProject, in.LabyrinthTaskID, in.LabyrinthTaskText)
 		}
 	})
 }
