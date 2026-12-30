@@ -1744,6 +1744,35 @@ func stagePackageRelay(ctx context.Context, env []string, role SessionRole, rela
 	return env, nil
 }
 
+// stageJailEnv stages the ai_jail env map into the round env (sorted by
+// name, so the composed env is deterministic): one entry per name,
+// applied only when the round env lacks that name (roundEnvCarries gates
+// per name — the derivation treats GOPROXY entries as operator ambients,
+// and an operator's own private mirror or proxy must win over config).
+// Names are load-validated against the wings control knobs and the
+// provider scrub lists (validateJailEnvVar), so staging cannot bypass
+// them; a name outside the sandbox spawn gate (RoundEnvVars) stages
+// inertly — it never rides the --env passthrough. Hands rounds never
+// reach here (the caller gates on the resolved CLI): the hands serve
+// daemon composes its own env, and a staged value would leak into every
+// served hands round. The caller sequences this before jailEgressHosts,
+// so a staged GOPROXY's hosts join the filtered-egress grants through
+// the same derivation the round env rides — no new grant code.
+func stageJailEnv(env []string, staged map[string]string) []string {
+	names := make([]string, 0, len(staged))
+	for name := range staged {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		if roundEnvCarries(env, name) {
+			continue
+		}
+		env = setEnvVar(env, name, staged[name])
+	}
+	return env
+}
+
 // runJailedRound is runJailedKind's single invocation against one provider's
 // environment. A tracked round (non-empty role) also snapshots the CLI's
 // transcript dir before spawn and records any transcript the round's
@@ -1942,6 +1971,17 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 	// one (rejected at load), and this derivation runs before the hands
 	// diversion with the same value.
 	cliReviewer := reviewRole(role) && os.Getenv(config.ProviderReviewerAuthEnv) == config.ReviewerAuthCLI
+	// Per-project ai-jail overrides (ai_jail / .wings/aijail.yaml): the
+	// staged env lands before the egress derivation so a staged value
+	// (ai_jail env, GOPROXY today) yields its filtered-egress grants
+	// through the same derivation the round env rides — no new grant
+	// code. Hands-selected rounds stage nothing: the divert below runs
+	// the round on the hands serve daemon, which composes its own env,
+	// and a staged value here would leak into every served hands round.
+	jail := jailOverridesFromContext(ctx)
+	if jail != nil && selected != "hands" {
+		env = stageJailEnv(env, jail.Env)
+	}
 	hosts, privateHosts, ports, egressErr := jailEgressHosts(env, selected, captureEndpoint, cliReviewer)
 	if egressErr != nil {
 		return jailResult{}, egressErr
@@ -1958,8 +1998,8 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 	// egress grants join the derived union above the slot wait so a failover
 	// or relay probe failure fails the round before it queues a concurrency
 	// slot it can never use. Deduped against the derived provider, metrics,
-	// and loopback grants.
-	jail := jailOverridesFromContext(ctx)
+	// and loopback grants. The staged env already landed above the
+	// derivation (stageJailEnv); only the grant joins remain here.
 	if jail != nil {
 		for _, h := range jail.AllowHosts {
 			if !slices.Contains(hosts, h) {

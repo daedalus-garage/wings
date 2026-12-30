@@ -1334,6 +1334,22 @@ type JailOverrides struct {
 	// default) stages no relay and grants no relay egress. Reviewer and
 	// hands rounds never stage it.
 	PackageRelay string `yaml:"package_relay"`
+	// Env stages environment variables into jailed rounds (ai_jail.env,
+	// a name→value map; .wings/aijail.yaml carries the same key at the
+	// top level): each entry lands in the round env before the
+	// filtered-egress derivation runs, so a staged GOPROXY both reaches
+	// the sandbox through the existing --env passthrough and yields its
+	// egress grants automatically — the fix for a cold in-jail module
+	// fetch whose round env carries no GOPROXY. A staged value never
+	// clobbers: it applies only when the round env lacks that name, so an
+	// operator's ambient (a private mirror) wins over config. Hands
+	// rounds stage nothing (the hands serve daemon composes its own env).
+	// Load-validated: names prefixed WINGS_, the provider-derived names
+	// (ProviderEnvVars), PATH, and HOME are rejected — wings control
+	// knobs and the round env's curated passthrough surface are not
+	// stageable from config, so staging cannot become a path around the
+	// scrub lists — as are empty names and values containing newlines.
+	Env map[string]string `yaml:"env"`
 }
 
 // DependencyConfig governs what a run does when its `depends_on`
@@ -3639,6 +3655,35 @@ func validateJailOverrides(what string, j *JailOverrides) error {
 		if u.User != nil {
 			return fmt.Errorf("%s package_relay %q: userinfo not allowed — credentials must never enter history, argv, or logs", what, j.PackageRelay)
 		}
+	}
+	for name, value := range j.Env {
+		if err := validateJailEnvVar(fmt.Sprintf("%s env", what), name, value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateJailEnvVar validates one staged ai_jail env entry: a non-empty
+// name outside the blocklists — WINGS_ control knobs, the provider-derived
+// names (ProviderEnvVars), PATH and HOME (the round env's curated
+// passthrough; staging must not become a path around the scrub lists) —
+// and a single-line value.
+func validateJailEnvVar(what, name, value string) error {
+	if name == "" {
+		return fmt.Errorf("%s: an entry has an empty name", what)
+	}
+	if strings.HasPrefix(name, "WINGS_") {
+		return fmt.Errorf("%s %q: WINGS_ names are wings control knobs and cannot be staged", what, name)
+	}
+	if name == "PATH" || name == "HOME" {
+		return fmt.Errorf("%s %q: %s belongs to the round env's curated passthrough and cannot be staged", what, name, name)
+	}
+	if slices.Contains(ProviderEnvVars(), name) {
+		return fmt.Errorf("%s %q: provider-derived names cannot be staged", what, name)
+	}
+	if strings.ContainsAny(value, "\n\r") {
+		return fmt.Errorf("%s %q: value contains a newline", what, name)
 	}
 	return nil
 }
