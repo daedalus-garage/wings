@@ -2340,3 +2340,291 @@ func TestUIRunDetailReadsRenamedAgentRounds(t *testing.T) {
 		}
 	}
 }
+
+// TestUIRunDetailRunMetrics pins the run-detail page's run-level metrics:
+// the usage table's totals row sums the decoded per-round rows (Cached is
+// Σ cache-read tokens only — cache-write rides the ledger fold's In-rate
+// pricing and never a page cell; an n/a round contributes zero, never
+// n/a), the header derives run duration from the walk's own endpoints (the
+// close time for a closed run, the last-activity attribute for one still
+// running — nothing new is polled, so an unchanged history renders an
+// unchanged span), the Files cell renders the completion-time stamp only
+// (a history without one renders the dash, a genuine zero-count stamp does
+// not), the changes-requested count beside the verdict badge covers
+// genuine verdicts only (NoVerdict and its repair-layer annotation are
+// infrastructure failure, not requests), and the average round duration
+// averages the agentic rounds' wall spans (suite nodes are a different
+// kind of work). A history recorded before the stamp existed decodes with
+// the new fields zero and renders the dash faces.
+func TestUIRunDetailRunMetrics(t *testing.T) {
+	h := newUIHarness(t)
+	dc := converter.GetDefaultDataConverter()
+
+	// The two stamped header cells carry explanatory titles; the pins
+	// quote the spans whole. The titles are static template text, so they
+	// render verbatim — html/template escapes only pipeline values.
+	const (
+		filesFace = `<span class="lbl">Files</span><span class="mono" title="the completion-time stamp: deletions and renames count inside changed">`
+		avgFace   = `<span class="lbl">Avg round</span><span class="mono" title="mean wall span over the run's agent and review rounds — suite executions excluded">`
+	)
+
+	stampPayload := func(t *testing.T, v any) *commonpb.Payload {
+		t.Helper()
+		p, err := dc.ToPayload(v)
+		if err != nil {
+			t.Fatalf("encode %T: %v", v, err)
+		}
+		return p
+	}
+	// metricsRun stages one execution the detail walk reads: the describe
+	// (ids, status enum, start, an optional close — zero means live — and
+	// the indexed fields) plus the run-id-keyed history.
+	metricsRun := func(t *testing.T, id, runID string, st enums.WorkflowExecutionStatus, start, closed time.Time, fields map[string]*commonpb.Payload, hist []*historypb.HistoryEvent) {
+		t.Helper()
+		info := &workflowpb.WorkflowExecutionInfo{
+			Execution: &commonpb.WorkflowExecution{WorkflowId: id, RunId: runID},
+			TaskQueue: "listq",
+			Status:    st,
+			StartTime: timestamppb.New(start),
+		}
+		if !closed.IsZero() {
+			info.CloseTime = timestamppb.New(closed)
+		}
+		if len(fields) > 0 {
+			info.SearchAttributes = &commonpb.SearchAttributes{IndexedFields: fields}
+		}
+		h.fake.describes[id] = &workflowservice.DescribeWorkflowExecutionResponse{WorkflowExecutionInfo: info}
+		h.fake.wfHistory[runID] = hist
+	}
+	agentRound := func(t *testing.T, id int64, at time.Time, span time.Duration, result any) []*historypb.HistoryEvent {
+		t.Helper()
+		return []*historypb.HistoryEvent{
+			uiScheduled(t, id, at, "RunJailedClaudeActivity", activities.AgentRunInput{Agent: "pi", Role: activities.RoleDev}),
+			completedEvent(t, id, at.Add(span), result),
+		}
+	}
+	reviewRound := func(t *testing.T, id int64, at time.Time, span time.Duration, result any) []*historypb.HistoryEvent {
+		t.Helper()
+		return []*historypb.HistoryEvent{
+			uiScheduled(t, id, at, "RunJailedReviewerActivity", activities.ReviewInput{Agent: "claude"}),
+			completedEvent(t, id, at.Add(span), result),
+		}
+	}
+	suiteNode := func(t *testing.T, id int64, at time.Time, span time.Duration, typ string) []*historypb.HistoryEvent {
+		t.Helper()
+		return []*historypb.HistoryEvent{
+			uiScheduled(t, id, at, typ, nil),
+			completedEvent(t, id, at.Add(span), activities.TestResult{Passed: true, Command: "go test ./..."}),
+		}
+	}
+	fileStamp := func(t *testing.T, id int64, at time.Time, counts activities.DeliverableFileCounts) []*historypb.HistoryEvent {
+		t.Helper()
+		return []*historypb.HistoryEvent{
+			uiScheduled(t, id, at, "CountDeliverableFilesActivity", activities.DeliverableCountInput{WorktreePath: "/wt", Anchor: "base0"}),
+			completedEvent(t, id, at.Add(time.Second), counts),
+		}
+	}
+
+	t.Run("the totals row sums tokens in, out, and the cached side", func(t *testing.T) {
+		base := time.Now().Add(-time.Hour)
+		hist := []*historypb.HistoryEvent{uiStartedEvent(t, workflows.PipelineInput{IssueID: "11"})}
+		hist = append(hist, agentRound(t, 4, base, 2*time.Minute,
+			activities.AgentRunResult{Usage: activities.Usage{InputTokens: 100, OutputTokens: 50, CacheReadTokens: 20, CacheWriteTokens: 7}})...)
+		hist = append(hist, agentRound(t, 6, base.Add(3*time.Minute), time.Minute,
+			activities.AgentRunResult{Text: "no usage captured"})...) // the n/a row
+		hist = append(hist, reviewRound(t, 8, base.Add(5*time.Minute), 4*time.Minute,
+			activities.ReviewResult{Approved: true, Usage: activities.Usage{InputTokens: 30, OutputTokens: 10, CacheReadTokens: 5, CacheWriteTokens: 3}})...)
+		metricsRun(t, "listq-tot", "run-tot", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, base.Add(-time.Minute), time.Time{}, nil, hist)
+
+		out := h.get(t, "/runs/listq-tot/run-tot")
+		for _, want := range []string{
+			`data-th="Tokens in">130</td>`,     // 100 + 0 (the n/a row) + 30
+			`data-th="Tokens out">60</td>`,     // 50 + 0 + 10
+			`data-th="Cached">cached: 25</td>`, // Σ cache-read: 20 + 0 + 5
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("the totals row lacks %q:\n%s", want, out)
+			}
+		}
+		if strings.Contains(out, "cached: 35") {
+			t.Errorf("the totals row folded the cache-write sides in (7 + 3) — cached is cache-read only:\n%s", out)
+		}
+		if !strings.Contains(out, ">n/a</td>") {
+			t.Errorf("the zero-usage round lost its n/a row face:\n%s", out)
+		}
+	})
+
+	t.Run("the header derives run duration — a closed run counts to its close time", func(t *testing.T) {
+		start := time.Now().Add(-2 * time.Hour)
+		closed := start.Add(time.Hour) // the run's wall: 1h → "1.0h"
+		// A stale last-activity attribute must not win over the close.
+		metricsRun(t, "listq-dur", "run-dur", enums.WORKFLOW_EXECUTION_STATUS_COMPLETED, start, closed, map[string]*commonpb.Payload{
+			workflows.WingsStatusAttr:  stampPayload(t, workflows.StatusApproved),
+			workflows.LastActivityAttr: stampPayload(t, start.Add(5*time.Minute)),
+		}, []*historypb.HistoryEvent{uiStartedEvent(t, workflows.PipelineInput{IssueID: "12"})})
+		h.fake.history["run-dur"] = greenClose(t, "feat/metrics")
+
+		out := h.get(t, "/runs/listq-dur/run-dur")
+		if want := `<span class="lbl">Duration</span><span class="mono">1.0h</span>`; !strings.Contains(out, want) {
+			t.Errorf("the closed run's duration cell lacks %q:\n%s", want, out)
+		}
+		if strings.Contains(out, `<span class="lbl">Duration</span><span class="mono">5m0s</span>`) {
+			t.Errorf("the closed run's duration read the stale last-activity attribute over the close time:\n%s", out)
+		}
+	})
+
+	t.Run("the header derives run duration — a running run counts to the last-activity attribute", func(t *testing.T) {
+		start := time.Now().Add(-2 * time.Hour)
+		metricsRun(t, "listq-live-dur", "run-live-dur", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, start, time.Time{}, map[string]*commonpb.Payload{
+			workflows.WingsStatusAttr:  stampPayload(t, workflows.StatusRunning),
+			workflows.LastActivityAttr: stampPayload(t, start.Add(5*time.Minute)), // the span so far: 5m
+		}, []*historypb.HistoryEvent{uiStartedEvent(t, workflows.PipelineInput{IssueID: "13"})})
+
+		out := h.get(t, "/runs/listq-live-dur/run-live-dur")
+		if want := `<span class="lbl">Duration</span><span class="mono">5m0s</span>`; !strings.Contains(out, want) {
+			t.Errorf("the running run's duration cell lacks %q:\n%s", want, out)
+		}
+		// Nothing new is polled: an unchanged history renders an unchanged
+		// span, so the body fragment's repeat dedupes to 204.
+		if code, body := h.poll(t, "/runs/listq-live-dur/run-live-dur/body"); code != http.StatusOK {
+			t.Fatalf("first body poll = %d: %q", code, body)
+		}
+		if code, _ := h.poll(t, "/runs/listq-live-dur/run-live-dur/body"); code != http.StatusNoContent {
+			t.Errorf("unchanged detail poll = %d, want 204 — the derived duration must not churn per render", code)
+		}
+	})
+
+	t.Run("the files face renders the completion-time stamp only", func(t *testing.T) {
+		base := time.Now().Add(-time.Hour)
+		started := uiStartedEvent(t, workflows.PipelineInput{IssueID: "14"})
+		dash := filesFace + "-</span>"
+
+		// A history with no stamp — a run that never reached completion —
+		// renders the dash.
+		hist := append([]*historypb.HistoryEvent{started},
+			agentRound(t, 4, base.Add(time.Minute), time.Minute, activities.AgentRunResult{Text: "work"})...)
+		metricsRun(t, "listq-f0", "run-f0", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, base, time.Time{}, nil, hist)
+		if out := h.get(t, "/runs/listq-f0/run-f0"); !strings.Contains(out, dash) {
+			t.Errorf("a history with no stamp must render the Files dash; got:\n%s", out)
+		}
+
+		// A stamped run renders its figures.
+		hist = append(hist, fileStamp(t, 6, base.Add(3*time.Minute), activities.DeliverableFileCounts{Created: 2, Changed: 3})...)
+		metricsRun(t, "listq-f1", "run-f1", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, base, time.Time{}, nil, hist)
+		if out := h.get(t, "/runs/listq-f1/run-f1"); !strings.Contains(out, filesFace+"2 created · 3 changed</span>") {
+			t.Errorf("the stamped run lost its Files figures:\n%s", out)
+		}
+
+		// The walk is chronological: a later stamp wins.
+		hist = append(hist, fileStamp(t, 8, base.Add(4*time.Minute), activities.DeliverableFileCounts{Created: 4, Changed: 5})...)
+		metricsRun(t, "listq-f2", "run-f2", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, base, time.Time{}, nil, hist)
+		if out := h.get(t, "/runs/listq-f2/run-f2"); !strings.Contains(out, "4 created · 5 changed") || strings.Contains(out, "2 created") {
+			t.Errorf("the latest stamp must win:\n%s", out)
+		}
+
+		// A genuine zero-count stamp (an approved no-op round) is found
+		// work, not a missing stamp: the zeros render, never the dash.
+		noOp := append([]*historypb.HistoryEvent{started},
+			agentRound(t, 4, base.Add(time.Minute), time.Minute, activities.AgentRunResult{Text: "no-op"})...)
+		noOp = append(noOp, fileStamp(t, 6, base.Add(3*time.Minute), activities.DeliverableFileCounts{})...)
+		metricsRun(t, "listq-f3", "run-f3", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, base, time.Time{}, nil, noOp)
+		if out := h.get(t, "/runs/listq-f3/run-f3"); !strings.Contains(out, filesFace+"0 created · 0 changed</span>") {
+			t.Errorf("a zero-count stamp must render the zeros, not the dash:\n%s", out)
+		}
+	})
+
+	t.Run("the loop count covers genuine changes-requested verdicts only", func(t *testing.T) {
+		base := time.Now().Add(-time.Hour)
+		hist := []*historypb.HistoryEvent{uiStartedEvent(t, workflows.PipelineInput{IssueID: "15"})}
+		hist = append(hist, reviewRound(t, 4, base, 2*time.Minute, activities.ReviewResult{})...)                                 // the genuine request
+		hist = append(hist, agentRound(t, 6, base.Add(3*time.Minute), time.Minute, activities.AgentRunResult{Text: "fix"})...)    // the fix round
+		hist = append(hist, reviewRound(t, 8, base.Add(5*time.Minute), time.Minute, activities.ReviewResult{NoVerdict: true})...) // infra failure, not a request
+		hist = append(hist, agentRound(t, 10, base.Add(7*time.Minute), time.Minute, activities.AgentRunResult{Text: "fix"})...)
+		hist = append(hist, reviewRound(t, 12, base.Add(9*time.Minute), time.Minute,
+			activities.ReviewResult{NoVerdict: true, LikelyVerdict: "NEEDS_MAINTAINER"})...) // the repair layer's annotation, not a request
+		hist = append(hist, agentRound(t, 14, base.Add(11*time.Minute), time.Minute, activities.AgentRunResult{Text: "fix"})...)
+		hist = append(hist, reviewRound(t, 16, base.Add(13*time.Minute), time.Minute, activities.ReviewResult{Approved: true})...)
+		metricsRun(t, "listq-loop", "run-loop", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, base.Add(-time.Minute), time.Time{}, nil, hist)
+
+		out := h.get(t, "/runs/listq-loop/run-loop")
+		if want := ">changes requested × 1</span>"; !strings.Contains(out, want) {
+			t.Errorf("the loop count lacks %q — the two NoVerdict rounds are infrastructure failure, not requests:\n%s", want, out)
+		}
+	})
+
+	t.Run("a first-pass approval renders 0 — a failed round is not a request", func(t *testing.T) {
+		base := time.Now().Add(-time.Hour)
+		hist := []*historypb.HistoryEvent{uiStartedEvent(t, workflows.PipelineInput{IssueID: "16"})}
+		hist = append(hist,
+			uiScheduled(t, 4, base, "RunJailedReviewerActivity", activities.ReviewInput{Agent: "claude"}),
+			uiFailedEvent(4, base.Add(time.Minute), "the reviewer provider 500ed"))
+		hist = append(hist, reviewRound(t, 6, base.Add(3*time.Minute), time.Minute, activities.ReviewResult{Approved: true})...)
+		metricsRun(t, "listq-first", "run-first", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, base.Add(-time.Minute), time.Time{}, nil, hist)
+
+		out := h.get(t, "/runs/listq-first/run-first")
+		if want := ">changes requested × 0</span>"; !strings.Contains(out, want) {
+			t.Errorf("the first-pass run lacks %q:\n%s", want, out)
+		}
+	})
+
+	t.Run("the average round duration covers the agentic rounds only", func(t *testing.T) {
+		base := time.Now().Add(-time.Hour)
+		hist := []*historypb.HistoryEvent{uiStartedEvent(t, workflows.PipelineInput{IssueID: "17"})}
+		hist = append(hist, agentRound(t, 4, base, 2*time.Minute, activities.AgentRunResult{Text: "work"})...)                      // 2m
+		hist = append(hist, suiteNode(t, 6, base.Add(3*time.Minute), 10*time.Minute, "RunTestSuiteActivity")...)                    // excluded
+		hist = append(hist, reviewRound(t, 8, base.Add(14*time.Minute), 4*time.Minute, activities.ReviewResult{Approved: true})...) // 4m
+		hist = append(hist, suiteNode(t, 10, base.Add(19*time.Minute), 10*time.Minute, "RunNativeTestsActivity")...)                // excluded
+		metricsRun(t, "listq-avg", "run-avg", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, base.Add(-time.Minute), time.Time{}, nil, hist)
+
+		out := h.get(t, "/runs/listq-avg/run-avg")
+		if want := avgFace + "3m0s</span>"; !strings.Contains(out, want) {
+			t.Errorf("the avg-round cell lacks %q — (2m + 4m) / 2, the suite walls excluded:\n%s", want, out)
+		}
+		if strings.Contains(out, "6m30s") {
+			t.Errorf("the average folded the suite walls in ((2m + 10m + 4m + 10m) / 4 = 6m30s):\n%s", out)
+		}
+
+		// A history with no rounds renders the dash.
+		metricsRun(t, "listq-avg0", "run-avg0", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, base, time.Time{}, nil,
+			[]*historypb.HistoryEvent{uiStartedEvent(t, workflows.PipelineInput{IssueID: "18"})})
+		if out := h.get(t, "/runs/listq-avg0/run-avg0"); !strings.Contains(out, avgFace+"-</span>") {
+			t.Errorf("an empty-round history must render the Avg round dash:\n%s", out)
+		}
+	})
+
+	t.Run("a history recorded before the change renders the dash faces", func(t *testing.T) {
+		base := time.Now().Add(-time.Hour)
+		// The old payloads: bare JSON objects carrying only the fields the
+		// old results had — no cached sides, no stamp. Decoding must keep
+		// reading them with the new fields zero.
+		oldAgent := func(t *testing.T, id int64, at time.Time) []*historypb.HistoryEvent {
+			t.Helper()
+			return []*historypb.HistoryEvent{
+				uiScheduled(t, id, at, "RunJailedClaudeActivity", activities.AgentRunInput{Agent: "pi", Role: activities.RoleDev}),
+				completedEvent(t, id, at.Add(time.Minute), map[string]any{
+					"text":  "old work",
+					"usage": map[string]any{"inputTokens": 100, "outputTokens": 40},
+				}),
+			}
+		}
+		hist := []*historypb.HistoryEvent{uiStartedEvent(t, workflows.PipelineInput{IssueID: "19"})}
+		hist = append(hist, oldAgent(t, 4, base)...)
+		hist = append(hist, reviewRound(t, 6, base.Add(3*time.Minute), time.Minute, map[string]any{
+			"approved": true, "comments": "old approval",
+		})...)
+		metricsRun(t, "listq-old", "run-old", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, base.Add(-time.Minute), time.Time{},
+			map[string]*commonpb.Payload{workflows.LastActivityAttr: stampPayload(t, base.Add(5*time.Minute))}, hist)
+
+		out := h.get(t, "/runs/listq-old/run-old")
+		for _, want := range []string{
+			">100</td>", ">40</td>", // the rows decode as ever
+			`data-th="Cached">cached: 0</td>`, // the cached side decodes zero, not n/a
+			">changes requested × 0</span>",   // the approved old verdict
+			filesFace + "-</span>",            // no stamp existed to decode
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("the old history's page lacks %q:\n%s", want, out)
+			}
+		}
+	})
+}

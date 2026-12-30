@@ -177,6 +177,13 @@ type pipelineRun struct {
 	// with today's stamp-only behavior.
 	labyrinthEvidence bool
 
+	// deliverableCounts records whether this execution may dispatch the
+	// completion-time file-count collection at the finalize seam (the
+	// dash's Files stamp): the dispatch schedules an activity command a
+	// pre-marker history does not hold, so replaying one must keep it
+	// off. Memoized at startRun beside the other markers.
+	deliverableCounts bool
+
 	// reviewerSelfTest arms the test-review round's scoped suite self-run
 	// (runSelfTest, executed inside RunJailedReviewerActivity and rendered
 	// into the reviewer prompt). Sourced from PipelineInput.
@@ -622,6 +629,10 @@ func startRun(ctx workflow.Context, input PipelineInput) (*pipelineRun, func(), 
 	r.vis = visibilityEnabled(ctx)
 	r.starvedStatus = starvedStatusEnabled(ctx)
 	r.relayPoolProbe = workflow.GetVersion(ctx, relayPoolLivenessChangeID, workflow.DefaultVersion, 1) == 1
+	// The completion-time file-count stamp (the dash's Files face): the
+	// version marker keeps pre-marker replays byte-identical — a history
+	// recorded before the stamp schedules no count dispatch at finalize.
+	r.deliverableCounts = workflow.GetVersion(ctx, deliverableCountsChangeID, workflow.DefaultVersion, 1) == 1
 	r.suiteGate = suiteFreshnessEnabled(ctx)
 	r.swiftProbe = swiftReviewProbeEnabled(ctx)
 	// The labyrinth status stamps (spec 004): ref presence is the write
@@ -1135,6 +1146,14 @@ const (
 )
 
 const relayPoolLivenessChangeID = "relay-pool-live-backoff"
+
+// deliverableCountsChangeID gates the completion-time file-count stamp the
+// finalize seam dispatches before finalize's commit: the count activity's
+// result is the history stamp the dash's walk reads (the Q1 ruling), and a
+// pre-marker history — one recorded before the stamp existed — schedules no
+// such dispatch, so replaying one must keep the gate off. Memoized per
+// execution at startRun like every marker here.
+const deliverableCountsChangeID = "deliverable-file-counts"
 
 func (r *pipelineRun) relayPoolLiveness() relayPoolState {
 	if !r.relayPoolProbe {
@@ -2358,6 +2377,25 @@ func (r *pipelineRun) checkWriteScopeIn(allowed, frozen []string, parkReason str
 // throughout (the stamps' contract): a tip the repo cannot resolve or a
 // rejected write is logged and the run completes green.
 func (r *pipelineRun) finalize() (string, error) {
+	// The completion-time file counts (Q1): collected while the
+	// deliverable is still uncommitted — the HEAD listing must see it —
+	// with the reviewer-diff collection's shape (intent-to-add staging,
+	// index restored, deliverable-base fallback), so the counts describe
+	// the run's deliverable exactly as review measured it. The activity's
+	// recorded result is the stamp: the dash's walk reads the counts from
+	// history, never from a live worktree (unreachable after completion).
+	// Fail-open: a failed collection leaves its failure in history, not a
+	// completed result, so the dash renders the dash and the run completes.
+	if r.deliverableCounts {
+		var counts activities.DeliverableFileCounts
+		if err := workflow.ExecuteActivity(r.ctx, activities.CountDeliverableFilesActivity, activities.DeliverableCountInput{
+			WorktreePath: r.worktree.WorktreePath,
+			Anchor:       r.worktree.BaseDeliverableAnchor,
+		}).Get(r.ctx, &counts); err != nil {
+			r.logger.Warn("deliverable file counts failed; completing without the stamp (fail-open)",
+				"Worktree", r.worktree.WorktreePath, "Error", err)
+		}
+	}
 	var preservedBranch string
 	if err := workflow.ExecuteActivity(r.ctx, activities.FinalizeWorktreeActivity, r.worktreeInput).Get(r.ctx, &preservedBranch); err != nil {
 		return "", fmt.Errorf("finalize worktree: %w", err)

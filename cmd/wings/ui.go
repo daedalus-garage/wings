@@ -826,7 +826,9 @@ func (s *uiServer) runsView(w http.ResponseWriter, req *http.Request, tpl string
 // eyes' charts' job). NA renders the literal `n/a` for agents without
 // capture. Alias is the serving pool entry the round's provider calls rode
 // (D18 — the ledger fold's newest stamp for the round), "-" when the run
-// has no managed attribution.
+// has no managed attribution. Cached is the round's cache-read side
+// (Q2 — cache-write tokens ride the ledger fold's In-rate pricing and get
+// no page cell), summed into the totals row.
 type uiUsage struct {
 	Round    int
 	Role     string
@@ -834,6 +836,7 @@ type uiUsage struct {
 	Alias    string
 	In       int64
 	Out      int64
+	Cached   int64
 	Duration string
 	Cost     string
 	NA       bool
@@ -851,6 +854,7 @@ func usageRow(round int, role, agent string, u activities.Usage) uiUsage {
 		Agent:    agent,
 		In:       u.InputTokens,
 		Out:      u.OutputTokens,
+		Cached:   u.CacheReadTokens,
 		Duration: dur(u.Duration),
 		NA:       u == (activities.Usage{}),
 	}
@@ -881,17 +885,50 @@ type uiRunDetail struct {
 	// stop's reason (the cancellation close's details payload,
 	// stopCanceled) — the three closed faces whose cause the badge alone
 	// drops; all empty when the walk found none.
-	ParkCause   string
-	FailCause   string
-	StopCause   string
-	Issue       string
-	Repo        string
-	Flow        string
-	Branch      string
-	Queue       string
-	DependsOn   string
-	Started     string
-	LastAt      string
+	ParkCause string
+	FailCause string
+	StopCause string
+	Issue     string
+	Repo      string
+	Flow      string
+	Branch    string
+	Queue     string
+	DependsOn string
+	Started   string
+	LastAt    string
+	// Duration is the run's wall time derived from the walk's own
+	// endpoints — the close time for a closed run, the walk's last event
+	// time (the LastActivity attribute) for one still running, so an
+	// unchanged history renders an unchanged span. AvgRound is the mean
+	// wall span over the run's agentic rounds (agent and review; suite
+	// nodes excluded — a different kind of work), the same per-round face
+	// the rail renders, averaged. Empty renders the dash (no events, no
+	// rounds). Both derive at render; nothing new is polled.
+	Duration string
+	AvgRound string
+	// FilesCreated and FilesChanged are the completion-time stamp's
+	// figures (the Q1 ruling: deletions and renames counted inside
+	// changed), decoded from the count activity's recorded result — the
+	// latest stamp wins on the walk's chronological pass. FilesFound
+	// separates a genuine zero-count stamp (an approved no-op round) from
+	// a run that never completed and so carries no stamp at all: the dash
+	// renders for the latter only.
+	FilesCreated int
+	FilesChanged int
+	FilesFound   bool
+	// ChangesRequested counts the review rounds whose verdict was
+	// CHANGES_REQUESTED (the Q3 ruling: genuine requests only — NoVerdict
+	// and repair-layer rounds are infrastructure failure, not requests).
+	// Derived at render from the verdict the walk already computes; zero
+	// means first-pass approval.
+	ChangesRequested int
+	// TotalIn/TotalOut/TotalCached are the usage table's totals row — the
+	// sums of the decoded per-round rows (Cached = Σ CacheReadTokens per
+	// Q2). Source is history only; rounds whose usage decoded NA
+	// contribute zero, never n/a.
+	TotalIn     int64
+	TotalOut    int64
+	TotalCached int64
 	TemporalURL string
 	Nodes       []uiNode
 	Usage       []uiUsage
@@ -1047,11 +1084,21 @@ func (s *uiServer) detail(workflowID, runID string) (uiRunDetail, error) {
 		}
 	}
 	d.DependsOn = vis.DependsOn
-	d.Started = clockOrDate(info.GetStartTime().AsTime())
+	start := info.GetStartTime().AsTime()
+	d.Started = clockOrDate(start)
+	// The run-duration endpoints: the close time for a closed run, else
+	// the walk's last event time (the same face Last activity renders).
+	// Derived at render — an unchanged history renders an unchanged span,
+	// so the byte-identical-across-polls stance holds.
+	var last time.Time
 	if closed := info.GetCloseTime(); closed.IsValid() {
-		d.LastAt = clockOrDate(closed.AsTime())
+		last = closed.AsTime()
 	} else {
-		d.LastAt = clockOrDate(vis.LastAt)
+		last = vis.LastAt
+	}
+	d.LastAt = clockOrDate(last)
+	if !last.IsZero() {
+		d.Duration = dur(last.Sub(start))
 	}
 	in := s.runInput(c, workflowID, runID)
 	d.Issue, d.Repo, d.Flow = in.IssueID, in.RepoPath, in.Flow
@@ -1081,8 +1128,15 @@ func (s *uiServer) detail(workflowID, runID string) (uiRunDetail, error) {
 	// and names the key each rode (D18).
 	roundAliases := roundLedgerAliases(ledger, ledgerTaskID(workflowID))
 
+	// The average-round accumulation: every agentic round's wall span,
+	// the same face the rail's per-round nodes render (suite nodes never
+	// route through addRound), summed for the header's mean.
+	var roundSpanSum time.Duration
+	roundSpanN := 0
 	addRound := func(role, agent, actID, outcome, badge string, span time.Duration, u uiUsage) {
 		roundN++
+		roundSpanSum += span
+		roundSpanN++
 		u.Round = roundN
 		u.Role, u.Agent = role, agent
 		u.Alias = roundAliases[actID]
@@ -1134,6 +1188,14 @@ func (s *uiServer) detail(workflowID, runID string) (uiRunDetail, error) {
 						u = usageRow(0, "", "", r.Usage)
 						u.Cost = roundCostCell(roundCosts, sc.actID)
 						outcome, badge = reviewVerdict(r)
+						// The changes-requested loop count (Q3): genuine
+						// requests only — reviewVerdict maps NoVerdict and
+						// its repair-layer annotation to their own faces,
+						// so they contribute zero here; zero is the
+						// first-pass approval.
+						if outcome == "CHANGES_REQUESTED" {
+							d.ChangesRequested++
+						}
 						d.ReviewFound = true
 						d.ReviewVd, d.ReviewBadge = outcome, badge
 						d.ReviewBody = r.Comments
@@ -1157,6 +1219,18 @@ func (s *uiServer) detail(workflowID, runID string) (uiRunDetail, error) {
 					}
 				}
 				d.Nodes = append(d.Nodes, tn)
+			case "CountDeliverableFilesActivity":
+				// The completion-time file stamp (Q1): the latest decoded
+				// result wins on this chronological walk. A result recorded
+				// before the stamp existed never reaches this case, so its
+				// history renders the dash (FilesFound stays false).
+				if len(ps) > 0 {
+					var fc activities.DeliverableFileCounts
+					if dc.FromPayload(ps[0], &fc) == nil {
+						d.FilesCreated, d.FilesChanged = fc.Created, fc.Changed
+						d.FilesFound = true
+					}
+				}
 			}
 		case ev.GetActivityTaskFailedEventAttributes() != nil:
 			a := ev.GetActivityTaskFailedEventAttributes()
@@ -1186,6 +1260,20 @@ func (s *uiServer) detail(workflowID, runID string) (uiRunDetail, error) {
 				}
 			}
 		}
+	}
+	// The usage totals (Q2): the sums over the decoded per-round rows —
+	// Cached sums the cache-read side only. NA rows are zero-valued, so
+	// they contribute zero to every sum, never n/a.
+	for _, u := range d.Usage {
+		d.TotalIn += u.In
+		d.TotalOut += u.Out
+		d.TotalCached += u.Cached
+	}
+	// The header's average round duration (Q4): the mean wall span over
+	// the run's agentic rounds — the same per-round face the rail
+	// renders. A history with no rounds renders the dash.
+	if roundSpanN > 0 {
+		d.AvgRound = dur(roundSpanSum / time.Duration(roundSpanN))
 	}
 	// The rounds table's total prices from the same ledger fold the
 	// section below renders — the dash until prices exist, never the
