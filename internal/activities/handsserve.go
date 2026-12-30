@@ -508,6 +508,11 @@ func processAlive(pid int) bool {
 // leg surfaces at its own preflight instead. The active env's derivation
 // stays fatal: it is the serving channel.
 func handsServeGrants(ctx context.Context, worktreePath string, env []string, captureEndpoint string, folders []string) ([]string, string, error) {
+	// The run's per-project ai-jail overrides ride the daemon's jail so
+	// every hands round served by it carries them. Tests that call
+	// ensureHandsServeDaemon directly pass context.Background(), which
+	// carries no overrides: the daemon serves on the jail's defaults.
+	jail := jailOverridesFromContext(ctx)
 	var hosts, privateHosts []string
 	var ports []int
 	addEgress := func(e []string) error {
@@ -557,6 +562,26 @@ func handsServeGrants(ctx context.Context, worktreePath string, env []string, ca
 	if err := addEgress(env); err != nil {
 		return nil, "", err
 	}
+	// Project jail overrides (ai_jail / .wings/aijail.yaml): the grants
+	// join the derived egress union so the daemon's jail carries exactly
+	// what this run's rounds need. Deduped against the derived grants.
+	if jail != nil {
+		for _, h := range jail.AllowHosts {
+			if !slices.Contains(hosts, h) {
+				hosts = append(hosts, h)
+			}
+		}
+		for _, h := range jail.AllowPrivateHosts {
+			if !slices.Contains(privateHosts, h) {
+				privateHosts = append(privateHosts, h)
+			}
+		}
+		for _, p := range jail.ForwardPorts {
+			if !slices.Contains(ports, p) {
+				ports = append(ports, p)
+			}
+		}
+	}
 	mounts, err := handsJailMounts(worktreePath)
 	if err != nil {
 		return nil, "", err
@@ -588,6 +613,22 @@ func handsServeGrants(ctx context.Context, worktreePath string, env []string, ca
 			return nil, "", fmt.Errorf("prepare folder mountpoint %s: %w", m.Dest, err)
 		}
 		args = append(args, "--rw-map", m.Source+":"+m.Dest)
+	}
+	// Project jail override mounts and deny-paths ride the daemon's jail
+	// so every hands round served by it carries them. Dest is resolved
+	// under the worktree root; the source is a host path (validated at
+	// config load).
+	if jail != nil {
+		for _, m := range jail.Mounts {
+			dest := filepath.Join(worktreePath, m.Dest)
+			if err := os.MkdirAll(dest, 0o755); err != nil {
+				return nil, "", fmt.Errorf("prepare jail mount mountpoint %s: %w", dest, err)
+			}
+			args = append(args, "--rw-map", m.Source+":"+dest)
+		}
+		for _, p := range jail.DenyPaths {
+			args = append(args, "--deny-path", p)
+		}
 	}
 	// The .claude/settings* masks ride unconditionally — the same three
 	// the one-shot round builder appends to every jailed argv (jailed.go):
@@ -914,7 +955,11 @@ func stagedDialTarget(env []string) string {
 // agentArgs parameters stay in the signature for the shared jailed-round
 // call face but carry nothing on this path — the session travels only in
 // resumeSession and the request field.
-func runHandsServeRound(ctx context.Context, env []string, role SessionRole, worktreePath, prompt string, folders []string, extraArgs []string, agentArgs []string, roundTag, resumeSession, captureEndpoint string) (jailResult, error) {
+func runHandsServeRound(ctx context.Context, env []string, role SessionRole, worktreePath, prompt string, folders []string, extraArgs []string, agentArgs []string, roundTag, resumeSession, captureEndpoint string, jail *config.JailOverrides) (jailResult, error) {
+	// Embed the run's per-project ai-jail overrides in ctx so
+	// ensureHandsServeDaemon -> handsServeGrants reads them and composes
+	// the daemon's jail grants. A nil jail is a no-op.
+	ctx = withJailOverrides(ctx, jail)
 	start := time.Now()
 	claimRound(ctx, worktreePath, "hands", role, "")
 	if err := stageHandsProvider(env, worktreePath); err != nil {

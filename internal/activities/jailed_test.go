@@ -2,10 +2,12 @@ package activities
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -4158,10 +4160,11 @@ func TestCodexRoundIntegrationClassification(t *testing.T) {
 // class, joins the provider family through the apiErrorTextMarkers scan:
 // ErrAPIExhausted on the chain with the exhaustion kind on the typed face
 // (failover, quota heartbeats, park past the ceiling — the documented
-// `wings continue` contract). The color escapes ride the face verbatim
-// — the match is a lowercased substring they cannot break — and the
-// rendered reason leads with the death line itself, not with ai-jail's
-// access-report banner.
+// `wings continue` contract). The reason's variable portion is the
+// ANSI-stripped death face alone (Feature D): no escape bytes render into
+// it and ai-jail's access-report banner stays out entirely — the match is
+// a lowercased substring the raw escapes cannot break, and the strip runs
+// before the reason composes.
 func TestOpencodeRoundAPIErrorFace(t *testing.T) {
 	scrubBugFilingEnv(t)
 	opencodeTestEnv(t)
@@ -4183,24 +4186,25 @@ exit 1`)
 	if kind, ok := apiErrorKind(err); !ok || kind != APIExhausted {
 		t.Errorf("apiErrorKind = (%d, %v), want (APIExhausted, true) — the kind rides the typed face to the workflow dispatch", kind, ok)
 	}
-	face := "\x1b[91m\x1b[1mError: Provider returned error\x1b[0m"
-	if !strings.Contains(err.Error(), "exit status 1: "+face+": ") {
-		t.Errorf("rendered reason %q should lead with the death face right after the wrap prefix, before any banner content", err.Error())
+	if !strings.Contains(err.Error(), "exit status 1: Error: Provider returned error") {
+		t.Errorf("rendered reason %q should lead with the stripped death face right after the wrap prefix", err.Error())
 	}
-	if !strings.Contains(err.Error(), "[ERROR] OPEN: host environment variable PATH") {
-		t.Errorf("rendered reason %q should keep the banner content below the death face for diagnosis", err.Error())
+	if strings.Contains(err.Error(), "\x1b") {
+		t.Errorf("rendered reason %q carries an escape sequence — the strip runs before the reason composes", err.Error())
+	}
+	if strings.Contains(err.Error(), "[ERROR] OPEN") {
+		t.Errorf("rendered reason %q carries the access-report banner — the reason is the death face only", err.Error())
 	}
 }
 
 // TestJailedRoundFailureLeadsWithDeathLine pins the reason composition of
-// the failed-round wraps on a face matching no marker (the plain wrap, and
-// its exhaustion twin beside it): the rendered failure leads with the
-// round's final output line ahead of the failureTail remainder, so a round
-// that died at its first provider call leads its workflow failure reason
-// with the death face instead of ai-jail's access-report banner — the
-// [ERROR]-tagged advisory lines read as a jail failure when they lead, and
-// the actual cause is the last line. The banner stays in the message below
-// the death line for diagnosis.
+// the failed-round wraps on a face matching no marker (the plain wrap): the
+// reason's variable portion is the round's final output line alone
+// (Feature D), so a round that died at its first provider call leads its
+// workflow failure reason with the death face instead of ai-jail's
+// access-report banner — the [ERROR]-tagged advisory lines read as a jail
+// failure when they lead, and the actual cause is the last line. The banner
+// does not ride at all: the diagnosis lives in the round's captured output.
 func TestJailedRoundFailureLeadsWithDeathLine(t *testing.T) {
 	scrubBugFilingEnv(t)
 	opencodeTestEnv(t)
@@ -4219,11 +4223,11 @@ exit 1`)
 	if errors.Is(err, ErrAPIExhausted) {
 		t.Fatalf("error = %v must carry no ErrAPIExhausted — a face matching no marker stays the plain wrap this pin composes", err)
 	}
-	if !strings.HasPrefix(err.Error(), "ai-jail agent run: exit status 1: Error: unrecognized death face: ") {
+	if !strings.HasPrefix(err.Error(), "ai-jail agent run: exit status 1: Error: unrecognized death face") {
 		t.Errorf("plain wrap %q should lead with the death line right after the wrap prefix", err.Error())
 	}
-	if !strings.Contains(err.Error(), "[ERROR] OPEN: host environment variable PATH") {
-		t.Errorf("plain wrap %q should keep the banner content below the death line for diagnosis", err.Error())
+	if strings.Contains(err.Error(), "[ERROR] OPEN") {
+		t.Errorf("plain wrap %q carries the access-report banner — the reason is the death line only", err.Error())
 	}
 }
 
@@ -4527,4 +4531,438 @@ func TestTinyProviderSwitchDelayAndPreheat(t *testing.T) {
 			t.Errorf("lastServedHostPort = %q, want %q unchanged on a non-tiny run", lastServedHostPort, "other.example:443")
 		}
 	})
+}
+
+// flagValues returns the value following each occurrence of flag in args,
+// in order — the emitted segment of an ai-jail argv the stub recorded.
+func flagValues(args []string, flag string) []string {
+	var out []string
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == flag {
+			out = append(out, args[i+1])
+		}
+	}
+	return out
+}
+
+// resetJailLog truncates the stub invocation log so the next round's call
+// is the only one a read sees (the stub appends, it never rotates).
+func resetJailLog(t *testing.T) {
+	t.Helper()
+	if err := os.WriteFile(os.Getenv("STUB_LOG"), nil, 0o600); err != nil {
+		t.Fatalf("reset stub log: %v", err)
+	}
+}
+
+// TestJailedRoundPerProjectGrants pins the per-project ai-jail overrides
+// (config ai_jail, or .wings/aijail.yaml — the file wins at start, see
+// TestRunStartJailOverridesQ4) surfacing inside the sandbox: egress grants
+// join the derived provider/metrics/loopback union, deduped against it;
+// override mounts ride after the folder mounts and before "--"; deny-paths
+// ride last among the flags; nothing extra rides without overrides; and the
+// mount destination is planted under the worktree root.
+func TestJailedRoundPerProjectGrants(t *testing.T) {
+	scrubBugFilingEnv(t)
+	newStubLog(t)
+	stubBin(t, "ai-jail", "exit 0")
+
+	wt := gitRepo(t)
+	env := []string{
+		"PATH=/bin",
+		"HOME=" + wt,
+		"OPENAI_BASE_URL=https://api.example/v1",
+		"OPENAI_API_KEY=sk",
+		"OPENAI_MODEL=sonnet",
+	}
+
+	jail := &config.JailOverrides{
+		AllowHosts:        []string{"granted.example", "api.example"},
+		AllowPrivateHosts: []string{"10.0.0.5"},
+		ForwardPorts:      []int{9090},
+		Mounts:            []config.JailMount{{Source: "/host/share", Dest: "bookkeeping"}},
+		DenyPaths:         []string{".env"},
+	}
+
+	run := func(t *testing.T, ctx context.Context, role SessionRole, j *config.JailOverrides) []string {
+		t.Helper()
+		if j != nil {
+			ctx = withJailOverrides(ctx, j)
+		}
+		resetJailLog(t)
+		if _, err := runJailedRoundFolders(ctx, env, role, "claude", wt, "fix the bug", nil, nil, "", ""); err != nil {
+			t.Fatalf("runJailedRoundFolders: %v", err)
+		}
+		calls := readCalls(t, os.Getenv("STUB_LOG"))
+		if len(calls) != 1 {
+			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+		}
+		return calls[0].Args
+	}
+
+	t.Run("every grant rides the dev round's argv", func(t *testing.T) {
+		args := run(t, context.Background(), RoleDev, jail)
+
+		if len(args) < 2 || args[0] != "--worktree" || args[1] != "--no-save-config" {
+			t.Errorf("argv head = %v, want --worktree --no-save-config first", args)
+		}
+		// Derived grants lead (api.example from OPENAI_BASE_URL,
+		// api.anthropic.com as the anthropic channel default), then the
+		// project grants append — deduped, so api.example appears once.
+		if got := flagValues(args, "--allow-host"); !slices.Equal(got, []string{"api.example", "api.anthropic.com", "granted.example"}) {
+			t.Errorf("--allow-host = %v, want the derived union with the project grant appended, deduped", got)
+		}
+		if got := flagValues(args, "--allow-private-host"); !slices.Equal(got, []string{"10.0.0.5"}) {
+			t.Errorf("--allow-private-host = %v, want [10.0.0.5]", got)
+		}
+		if got := flagValues(args, "--forward-port"); !slices.Equal(got, []string{"9090"}) {
+			t.Errorf("--forward-port = %v, want [9090]", got)
+		}
+		wantMap := "/host/share:" + filepath.Join(wt, "bookkeeping")
+		if got := flagValues(args, "--rw-map"); !slices.Equal(got, []string{wantMap}) {
+			t.Errorf("--rw-map = %v, want the override mount planted under the worktree root", got)
+		}
+		if info, err := os.Stat(filepath.Join(wt, "bookkeeping")); err != nil || !info.IsDir() {
+			t.Errorf("bookkeeping stat err = %v, want the override mountpoint created before spawn", err)
+		}
+		if got := flagValues(args, "--deny-path"); !slices.Equal(got, []string{".env"}) {
+			t.Errorf("--deny-path = %v, want [.env]", got)
+		}
+		dash := slices.Index(args, "--")
+		if dash < 0 {
+			t.Fatalf("argv %v has no -- terminator", args)
+		}
+		mapIdx := slices.Index(args, "--rw-map")
+		denyIdx := slices.Index(args, "--deny-path")
+		if mapIdx < 0 || denyIdx < 0 || mapIdx >= denyIdx || denyIdx >= dash {
+			t.Errorf("schema order broken: rw-map=%d deny-path=%d --=%d in %v", mapIdx, denyIdx, dash, args)
+		}
+		// The tail is the unchanged agent composition: the fixed claude
+		// flag set from jailed.go rides after the -- terminator, and the
+		// grants add nothing to it.
+		if !slices.Equal(args[dash+1:], []string{"claude", "-p", "--dangerously-skip-permissions"}) {
+			t.Errorf("post--- argv = %v, want [claude -p --dangerously-skip-permissions]", args[dash+1:])
+		}
+		if calls := readCalls(t, os.Getenv("STUB_LOG")); len(calls) == 1 &&
+			(calls[0].Env["HTTP_PROXY"] != "" || calls[0].Env["HTTPS_PROXY"] != "") {
+			t.Errorf("stub env %v stages proxy vars with no package relay configured", calls[0].Env)
+		}
+	})
+
+	t.Run("no overrides rides the jail defaults", func(t *testing.T) {
+		args := run(t, context.Background(), RoleDev, nil)
+
+		if slices.Contains(args, "--deny-path") {
+			t.Errorf("default argv carries --deny-path: %v", args)
+		}
+		for i := 0; i+1 < len(args); i++ {
+			if args[i] == "--rw-map" && strings.Contains(args[i+1], "/host/share") {
+				t.Errorf("default argv mounts the override source: %v", args)
+			}
+		}
+		if got := flagValues(args, "--allow-host"); !slices.Equal(got, []string{"api.example", "api.anthropic.com"}) {
+			t.Errorf("--allow-host = %v, want the derived grants alone", got)
+		}
+	})
+
+	t.Run("an override set adds zero env riders", func(t *testing.T) {
+		// Invariant 1: overrides compose grant flags only — the --env
+		// riders stay exactly the round env's vouched set, with and
+		// without them.
+		base := run(t, context.Background(), RoleDev, nil)
+		with := run(t, context.Background(), RoleDev, jail)
+		if got, want := flagValues(with, "--env"), flagValues(base, "--env"); !slices.Equal(got, want) {
+			t.Errorf("--env riders with overrides = %v, want exactly the no-override set %v — an override set adds zero --env tokens", got, want)
+		}
+	})
+
+	t.Run("a worktree-planted aijail.yaml is never read", func(t *testing.T) {
+		// Invariant 2: the grants are submit-frozen — the round reads them
+		// from the dispatch input (staged on ctx), never re-resolves the
+		// worktree's .wings/aijail.yaml. A differing file planted inside
+		// the worktree must not change the argv.
+		if err := os.MkdirAll(filepath.Join(wt, ".wings"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		plant := "allow_hosts:\n  - planted.example\ndeny_paths:\n  - planted.env\n"
+		if err := os.WriteFile(filepath.Join(wt, ".wings", "aijail.yaml"), []byte(plant), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		args := run(t, context.Background(), RoleDev, &config.JailOverrides{AllowHosts: []string{"frozen.example"}})
+
+		got := flagValues(args, "--allow-host")
+		if !slices.Contains(got, "frozen.example") {
+			t.Errorf("--allow-host = %v, want the submit-frozen grant", got)
+		}
+		if slices.Contains(got, "planted.example") {
+			t.Errorf("--allow-host = %v, want no planted grant — the round reads the dispatch input, never the worktree's file", got)
+		}
+		if slices.Contains(args, "--deny-path") {
+			t.Errorf("argv = %v, want no --deny-path — the planted file's deny_paths must not ride", args)
+		}
+	})
+
+	t.Run("reviewer rounds take egress grants but never the package relay", func(t *testing.T) {
+		relayJail := &config.JailOverrides{
+			AllowHosts:   []string{"granted.example"},
+			PackageRelay: "http://127.0.0.1:1", // no listener: reviewer rounds must not dial it
+		}
+		args := run(t, context.Background(), RoleDevReview, relayJail)
+
+		calls := readCalls(t, os.Getenv("STUB_LOG"))
+		if calls[0].Env["HTTP_PROXY"] != "" || calls[0].Env["HTTPS_PROXY"] != "" {
+			t.Errorf("reviewer env %v stages the package relay proxy — reviewer rounds never stage a relay", calls[0].Env)
+		}
+		if got := flagValues(args, "--forward-port"); slices.Contains(got, "1") {
+			t.Errorf("--forward-port = %v must not carry the relay port on a reviewer round", got)
+		}
+		if got := flagValues(args, "--allow-host"); !slices.Equal(got, []string{"api.example", "api.anthropic.com", "granted.example"}) {
+			t.Errorf("--allow-host = %v, want the reviewer egress union with the project grant", got)
+		}
+	})
+}
+
+// TestJailedRoundPackageRelay pins the dev-round package relay staging
+// (Feature C): a reachable relay earns --forward-port egress plus the
+// per-ecosystem proxy env the jailed package manager fetches through; an
+// unreachable relay fails fast before the round queues; malformed relay
+// URLs are refused without dialing; reviewer rounds never stage a relay.
+func TestJailedRoundPackageRelay(t *testing.T) {
+	scrubBugFilingEnv(t)
+	newStubLog(t)
+	stubBin(t, "ai-jail", "exit 0")
+
+	wt := gitRepo(t)
+	baseEnv := []string{
+		"PATH=/bin",
+		"HOME=" + wt,
+		"OPENAI_BASE_URL=https://api.example/v1",
+		"OPENAI_API_KEY=sk",
+		"OPENAI_MODEL=sonnet",
+	}
+
+	run := func(t *testing.T, role SessionRole, jail *config.JailOverrides) []stubCall {
+		t.Helper()
+		ctx := context.Background()
+		if jail != nil {
+			ctx = withJailOverrides(ctx, jail)
+		}
+		resetJailLog(t)
+		res, err := runJailedRoundFolders(ctx, baseEnv, role, "claude", wt, "fix the bug", nil, nil, "", "")
+		if err != nil {
+			t.Fatalf("runJailedRoundFolders: %v", err)
+		}
+		_ = res
+		return readCalls(t, os.Getenv("STUB_LOG"))
+	}
+
+	t.Run("a reachable relay stages proxy env and a forward port", func(t *testing.T) {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer lis.Close()
+		port := lis.Addr().(*net.TCPAddr).Port
+		relay := "http://127.0.0.1:" + strconv.Itoa(port)
+
+		calls := run(t, RoleDev, &config.JailOverrides{PackageRelay: relay})
+		if len(calls) != 1 {
+			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+		}
+		if calls[0].Env["HTTP_PROXY"] != relay || calls[0].Env["HTTPS_PROXY"] != relay {
+			t.Errorf("proxy env = HTTP_PROXY=%q HTTPS_PROXY=%q, want both %q",
+				calls[0].Env["HTTP_PROXY"], calls[0].Env["HTTPS_PROXY"], relay)
+		}
+		if calls[0].Env["NO_PROXY"] != "127.0.0.1,localhost,::1" {
+			t.Errorf("NO_PROXY = %q, want the loopback exclusion set", calls[0].Env["NO_PROXY"])
+		}
+		if got := flagValues(calls[0].Args, "--forward-port"); !slices.Equal(got, []string{strconv.Itoa(port)}) {
+			t.Errorf("--forward-port = %v, want the relay's port [%s]", got, strconv.Itoa(port))
+		}
+	})
+
+	t.Run("reviewer rounds never stage the relay", func(t *testing.T) {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer lis.Close()
+		port := lis.Addr().(*net.TCPAddr).Port
+		relay := "http://127.0.0.1:" + strconv.Itoa(port)
+
+		calls := run(t, RoleDevReview, &config.JailOverrides{PackageRelay: relay})
+		if len(calls) != 1 {
+			t.Fatalf("ai-jail called %d times, want 1", len(calls))
+		}
+		if calls[0].Env["HTTP_PROXY"] != "" || calls[0].Env["HTTPS_PROXY"] != "" {
+			t.Errorf("reviewer env %v stages the package relay proxy", calls[0].Env)
+		}
+		if got := flagValues(calls[0].Args, "--forward-port"); slices.Contains(got, strconv.Itoa(port)) {
+			t.Errorf("--forward-port = %v must not carry the relay port on a reviewer round", got)
+		}
+	})
+
+	t.Run("an unreachable relay fails fast", func(t *testing.T) {
+		_, err := runJailedRoundFolders(withJailOverrides(context.Background(),
+			&config.JailOverrides{PackageRelay: "http://127.0.0.1:1"}), baseEnv, RoleDev, "claude",
+			wt, "fix the bug", nil, nil, "", "")
+		if err == nil {
+			t.Fatal("runJailedRoundFolders(unreachable relay) = nil error, want errPackageRelayUnreachable")
+		}
+		if !errors.Is(err, errPackageRelayUnreachable) {
+			t.Errorf("error = %v, want errPackageRelayUnreachable", err)
+		}
+	})
+
+	t.Run("a relay without a port is refused before dialing", func(t *testing.T) {
+		_, err := runJailedRoundFolders(withJailOverrides(context.Background(),
+			&config.JailOverrides{PackageRelay: "http://127.0.0.1"}), baseEnv, RoleDev, "claude",
+			wt, "fix the bug", nil, nil, "", "")
+		if err == nil || !strings.Contains(err.Error(), "must include a port") {
+			t.Errorf("error = %v, want a missing-port refusal", err)
+		}
+	})
+
+	t.Run("a non-http relay scheme is refused", func(t *testing.T) {
+		_, err := runJailedRoundFolders(withJailOverrides(context.Background(),
+			&config.JailOverrides{PackageRelay: "ftp://127.0.0.1:8080"}), baseEnv, RoleDev, "claude",
+			wt, "fix the bug", nil, nil, "", "")
+		if err == nil || !strings.Contains(err.Error(), "scheme must be http or https") {
+			t.Errorf("error = %v, want a scheme refusal", err)
+		}
+	})
+}
+
+func TestCapFailureReasonTail(t *testing.T) {
+	t.Run("under the cap rides verbatim", func(t *testing.T) {
+		in := strings.Repeat("a", 100)
+		if got := capFailureReasonTail(in); got != in {
+			t.Errorf("capFailureReasonTail = %q, want the input verbatim", got)
+		}
+	})
+
+	t.Run("exactly at the cap is unchanged", func(t *testing.T) {
+		in := strings.Repeat("b", maxFailureReasonBytes)
+		if got := capFailureReasonTail(in); got != in {
+			t.Errorf("capFailureReasonTail = %q, want the input verbatim at the cap", got)
+		}
+	})
+
+	t.Run("over the cap cuts at 300 bytes with ellipsis", func(t *testing.T) {
+		in := strings.Repeat("c", 400)
+		got := capFailureReasonTail(in)
+		if len(got) != maxFailureReasonBytes {
+			t.Errorf("capFailureReasonTail = %d bytes, want the 300-byte cap", len(got))
+		}
+		if !strings.HasSuffix(got, "...") {
+			t.Errorf("capFailureReasonTail = %q, a cut tail ends with ...", got)
+		}
+		if !strings.HasPrefix(got, strings.Repeat("c", maxFailureReasonBytes-3)) {
+			t.Errorf("capFailureReasonTail = %q, want the leading bytes preserved", got)
+		}
+	})
+
+	t.Run("a long death line cuts at the cap with its ellipsis", func(t *testing.T) {
+		// Feature D: the tail is the ANSI-stripped death line alone — a
+		// pathological single-line face is exactly what the cap bounds.
+		deathLine := "Error: " + strings.Repeat("x", 400)
+		got := capFailureReasonTail(deathLine)
+		if got != deathLine[:maxFailureReasonBytes-3]+"..." {
+			t.Errorf("capFailureReasonTail = %q, want the death line cut at the %d-byte cap with ...", got, maxFailureReasonBytes)
+		}
+	})
+}
+
+// TestJailedRoundFailureReasonFeatureD pins the rendered failure reason on
+// the exit-1 path: the variable portion after the "ai-jail agent run:
+// exit status N: " wrap prefix is the round's death line alone (Feature D)
+// — not ai-jail's access-report banner, no escape sequences — capped at
+// maxFailureReasonBytes with an ellipsis when a long face is cut.
+func TestJailedRoundFailureReasonFeatureD(t *testing.T) {
+	scrubBugFilingEnv(t)
+	newStubLog(t)
+	stubBin(t, "ai-jail", `printf '%s\n' '▸ Landlock: fully enforced'
+printf '%s\n' '- [ERROR] OPEN: host environment variable PATH'
+printf '%s\n' 'User-approved host environment names: none'
+printf '%s\n' 'Error: unrecognized death face'
+exit 1`)
+
+	wt := gitRepo(t)
+	env := []string{"PATH=/bin", "HOME=" + wt, "OPENAI_BASE_URL=https://api.example/v1", "OPENAI_API_KEY=sk", "OPENAI_MODEL=sonnet"}
+	_, err := runJailedRoundFolders(context.Background(), env, RoleDev, "claude", wt, "fix the bug", nil, nil, "", "")
+	if err == nil {
+		t.Fatal("runJailedRoundFolders = nil error, want the failure wrap")
+	}
+	const wrap = "ai-jail agent run: exit status 1: "
+	got := err.Error()
+	if !strings.HasPrefix(got, wrap) {
+		t.Errorf("error = %q, want the %q prefix", got, wrap)
+	}
+	rest := strings.TrimPrefix(got, wrap)
+	if rest != "Error: unrecognized death face" {
+		t.Errorf("reason = %q, want exactly the death line after the wrap prefix — no tail, no banner", got)
+	}
+	if strings.Contains(rest, "\x1b") {
+		t.Errorf("reason carries an escape sequence: %q", got)
+	}
+	if len(rest) > maxFailureReasonBytes {
+		t.Errorf("reason variable portion = %d bytes, over the %d-byte cap", len(rest), maxFailureReasonBytes)
+	}
+}
+
+// TestHandsServeGrantsPinsJailOverrides pins the hands serve daemon's grant
+// surface: project overrides join the derived egress union and the override
+// mounts/deny-paths, the daemon argv is the grant key's preimage
+// (sha256 of argv joined with \x00), and identical grants reproduce the key
+// while different grants change it so the daemon recycles at the transition.
+func TestHandsServeGrantsPinsJailOverrides(t *testing.T) {
+	wt := gitRepo(t)
+	env := []string{"PATH=/bin", "HOME=" + wt, "OPENAI_BASE_URL=https://api.example/v1", "OPENAI_API_KEY=sk"}
+
+	baseArgs, baseKey, err := handsServeGrants(context.Background(), wt, env, "", nil)
+	if err != nil {
+		t.Fatalf("handsServeGrants: %v", err)
+	}
+	if len(baseArgs) < 2 || baseArgs[0] != "--worktree" || baseArgs[1] != "--no-save-config" {
+		t.Errorf("base argv head = %v, want --worktree --no-save-config", baseArgs)
+	}
+
+	jail := &config.JailOverrides{
+		AllowHosts:   []string{"granted.example"},
+		ForwardPorts: []int{9090},
+		Mounts:       []config.JailMount{{Source: "/host/share", Dest: "bookkeeping"}},
+		DenyPaths:    []string{".env"},
+	}
+	ctx := withJailOverrides(context.Background(), jail)
+	overArgs, overKey, err := handsServeGrants(ctx, wt, env, "", nil)
+	if err != nil {
+		t.Fatalf("handsServeGrants: %v", err)
+	}
+	if overKey == baseKey {
+		t.Errorf("grant key unchanged by project overrides — overrides must recycle the daemon")
+	}
+	// Identical inputs reproduce the key; the key is the argv's preimage.
+	againArgs, againKey, err := handsServeGrants(ctx, wt, env, "", nil)
+	if err != nil {
+		t.Fatalf("handsServeGrants: %v", err)
+	}
+	if againKey != overKey {
+		t.Errorf("grant key = %x, want %x (deterministic for identical grants)", againKey, overKey)
+	}
+	wantKey := fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(againArgs, "\x00"))))
+	if againKey != wantKey {
+		t.Errorf("grant key = %x, want the sha256 of the argv %x", againKey, wantKey)
+	}
+	if got := flagValues(overArgs, "--allow-host"); !slices.Contains(got, "granted.example") {
+		t.Errorf("--allow-host = %v, want the project grant in the union", got)
+	}
+	if got := flagValues(overArgs, "--forward-port"); !slices.Contains(got, "9090") {
+		t.Errorf("--forward-port = %v, want the project's 9090", got)
+	}
+	wantMap := "/host/share:" + filepath.Join(wt, "bookkeeping")
+	if got := flagValues(overArgs, "--rw-map"); !slices.Contains(got, wantMap) {
+		t.Errorf("--rw-map = %v, want the override mount planted under the worktree root", got)
+	}
+	if !slices.Contains(overArgs, "--deny-path") || !slices.Contains(overArgs, ".env") {
+		t.Errorf("grants = %v, want --deny-path .env", overArgs)
+	}
 }

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +20,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
+	"github.com/daedalus-garage/wings/internal/config"
 )
 
 // ---- The fake hands serve daemon -----------------------------------------
@@ -1399,6 +1402,48 @@ func TestHandsRoundShutdownRetriesOnTheSameDaemon(t *testing.T) {
 	// fresh round under the same id, not a resume.
 	if frames[1].Request.RoundID != frames[0].Request.RoundID {
 		t.Errorf("retry round id = %q, want the same base id (nothing to resume)", frames[1].Request.RoundID)
+	}
+}
+
+// ---- the start-frame contract pin -------------------------------------------
+
+// TestHandsServeRoundThreadsInputJail pins the dispatch-to-ensure threading
+// (reader-map row 4): the run's AgentRunInput.Jail reaches the daemon the
+// round ensures. The composer's grant surface is pinned directly
+// (TestHandsServeGrantsPinsJailOverrides); this pins the ride itself — the
+// activity stages input.Jail on ctx, runHandsServeRound re-stages it for
+// the ensure, and the spawned daemon's jail argv carries the overrides'
+// grants.
+func TestHandsServeRoundThreadsInputJail(t *testing.T) {
+	handsNoDeliveryRoundEnv(t)
+	wt := shortGitRepo(t)
+	t.Cleanup(func() { StopHandsServeDaemon(wt) })
+	log := newStubLog(t)
+	stubHandsServeDaemon(t, handsServeScriptOf(round(
+		serveStarted(0, "sess-threading").step(),
+		serveDelivered(1, "delivered through the threaded grants").step(),
+	)))
+
+	res, err := RunJailedAgentActivity(context.Background(), AgentRunInput{
+		WorktreePath: wt,
+		Prompt:       "plan the work",
+		Jail:         &config.JailOverrides{AllowHosts: []string{"granted.example"}, ForwardPorts: []int{9090}},
+	})
+	if err != nil {
+		t.Fatalf("round with input jail: %v", err)
+	}
+	if res.Text != "delivered through the threaded grants" {
+		t.Errorf("res.Text = %q, want the ride's delivery", res.Text)
+	}
+	calls := readCalls(t, log)
+	if len(calls) != 1 {
+		t.Fatalf("ai-jail called %d times, want 1 — the daemon spawn whose grants this pin reads", len(calls))
+	}
+	if got := flagValues(calls[0].Args, "--allow-host"); !slices.Contains(got, "granted.example") {
+		t.Errorf("daemon --allow-host = %v, want the input Jail's grant in the union — the ensure must ride the dispatch's overrides", got)
+	}
+	if got := flagValues(calls[0].Args, "--forward-port"); !slices.Contains(got, "9090") {
+		t.Errorf("daemon --forward-port = %v, want the input Jail's 9090", got)
 	}
 }
 

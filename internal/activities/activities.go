@@ -64,6 +64,13 @@ type AgentRunInput struct {
 	// rounds carry no grants by design: grants serve the working agent's
 	// task (bookkeeping), not the review.
 	Folders []string
+	// Jail is the per-project ai-jail customization frozen into the run at
+	// submit (PipelineInput.Jail): every grant rides this round's jail on
+	// top of the per-round provider, metrics, and loopback egress, and the
+	// package relay (when armed) stages for dev and test-dev rounds only.
+	// Nil means no overrides. Reviewer and hands rounds receive it too but
+	// stage no relay (relay scope is dev + test-dev only).
+	Jail *config.JailOverrides
 	// FreshRetry marks the retry after a round died on a provider api error
 	// (the workflow's quota-heartbeat retry): the attempt being retried ran
 	// inside this role's conversation, whose accumulated projection is the
@@ -312,6 +319,10 @@ type ReviewInput struct {
 	// section entirely.
 	SelfTest    *SelfTestResult
 	SelfTestCmd string
+	// Jail is the per-project ai-jail customization frozen into the run at
+	// submit (PipelineInput.Jail). Reviewer rounds receive the grants but
+	// stage no package relay (relay scope is dev + test-dev only).
+	Jail *config.JailOverrides
 }
 
 // ReviewResult is a reviewer verdict. Comments holds everything the reviewer
@@ -617,6 +628,12 @@ func RunJailedAgentActivity(ctx context.Context, input AgentRunInput) (AgentRunR
 	if resume != "" && canResume {
 		extras = nil
 	}
+	// Per-project ai-jail overrides (config ai_jail, or .wings/aijail.yaml
+	// — the file wins) ride every jailed round of this run on top of the
+	// per-round provider, metrics, and loopback egress. Staged on ctx so
+	// runJailedRoundFolders composes the grant flags and the hands serve
+	// daemon carries them; nil leaves the jail's defaults untouched.
+	ctx = withJailOverrides(ctx, input.Jail)
 	start := time.Now()
 	res, err := runJailedKindFolders(ctx, input.Role, input.Agent, input.WorktreePath, prompt, input.Folders, extras, resume, runArgs...)
 	if err != nil && resume != "" && canResume && brokenResume(err) {
@@ -966,6 +983,12 @@ func RunJailedReviewerActivity(ctx context.Context, input ReviewInput) (ReviewRe
 	// Ownership claim, seeded with the resumed session id — same shape and
 	// reasoning as the implementing agent's rounds (see RoundAttribution).
 	claimRound(ctx, input.WorktreePath, agent, input.Role, resume)
+	// Per-project ai-jail overrides ride the reviewer round's grants on top
+	// of the per-round provider, metrics, and loopback egress. The package
+	// relay is not staged for reviewer rounds (dev + test-dev only), so
+	// only the grants (allow-host/private-host/forward-port/mounts/deny-path)
+	// ride here.
+	ctx = withJailOverrides(ctx, input.Jail)
 	start := time.Now()
 	res, err := runJailedKind(ctx, input.Role, input.Agent, input.WorktreePath, prompt, resume, runArgs...)
 	if err != nil && resume != "" && canResume && brokenResume(err) {

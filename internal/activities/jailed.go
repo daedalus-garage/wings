@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -1618,6 +1619,131 @@ func roundEnvCarries(env []string, name string) bool {
 	return envLookup(env, name) != "" && slices.Contains(roundEnvAllowNames(), name)
 }
 
+// jailOverrideKey is the context key under which a run's per-project
+// ai-jail overrides (config ai_jail, or .wings/aijail.yaml — the file wins)
+// ride from the activity dispatch down to runJailedRoundFolders and the
+// hands serve daemon. Tests that call runJailedRound/runJailedRoundFolders/
+// ensureHandsServeDaemon directly pass context.Background(), which carries
+// no overrides, so they are unaffected: the round rides the jail's defaults.
+type jailOverrideKey struct{}
+
+// withJailOverrides stages the run's per-project ai-jail overrides on ctx.
+// Nil is a no-op: the round rides the jail's defaults plus per-round egress.
+func withJailOverrides(ctx context.Context, jail *config.JailOverrides) context.Context {
+	if jail == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, jailOverrideKey{}, jail)
+}
+
+// jailOverridesFromContext returns the per-project ai-jail overrides staged
+// on ctx, or nil when none were staged.
+func jailOverridesFromContext(ctx context.Context) *config.JailOverrides {
+	j, _ := ctx.Value(jailOverrideKey{}).(*config.JailOverrides)
+	return j
+}
+
+// errPackageRelayUnreachable is returned when a configured package relay
+// (ai_jail.package_relay) cannot be dialed: the round fails fast instead of
+// stranding the agent without dependency egress. Reviewer and hands rounds
+// never stage a relay, so this is a dev/test-dev round concern only.
+var errPackageRelayUnreachable = errors.New("package relay unreachable")
+
+// packageRelayDialTimeout bounds the fail-fast relay reachability probe so
+// a down relay fails the round quickly instead of stranding it.
+const packageRelayDialTimeout = 2 * time.Second
+
+// isDevOrTestDevRole reports whether the round is an implementation round
+// that stages the package relay: dev, or the test phase's dev rounds
+// (tests and tests-fix), which dispatch as RoleTest. Reviewer rounds and
+// hands rounds never stage a relay.
+func isDevOrTestDevRole(role SessionRole) bool {
+	return role == RoleDev || role == RoleTest
+}
+
+// stagePackageRelay stages the package relay for dev and test-dev jailed
+// rounds: it rejects a relay URL carrying userinfo (credentials never
+// enter the round env or argv), probes the relay so a
+// configured-but-unreachable one fails fast, classifies the relay's host
+// through the same filtered-egress derivation the round env rides
+// (jailEgressHosts — loopback rides the forwarded port, private/CGNAT
+// literals get --allow-private-host, everything else plain --allow-host;
+// a literal link-local relay has no reachable grant and fails loud), and
+// stages the per-ecosystem proxy environment variables so the jailed
+// agent's package manager fetches through the relay. hosts, privateHosts,
+// and ports are the egress grants derived from the round env; the relay's
+// grant joins them here so the argv build below emits it. The probe honors
+// ctx so a canceled activity never waits out the dial timeout.
+func stagePackageRelay(ctx context.Context, env []string, role SessionRole, relay string, hosts *[]string, privateHosts *[]string, ports *[]int) ([]string, error) {
+	if !isDevOrTestDevRole(role) {
+		return env, nil
+	}
+	u, err := url.Parse(relay)
+	if err != nil {
+		return env, fmt.Errorf("package_relay %q: %w", relay, err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return env, fmt.Errorf("package_relay %q: scheme must be http or https", relay)
+	}
+	if u.User != nil {
+		return env, fmt.Errorf("package_relay %q: userinfo not allowed — credentials must never enter the round env or argv", relay)
+	}
+	hostPort := u.Host
+	_, portStr, err := net.SplitHostPort(hostPort)
+	if err != nil {
+		return env, fmt.Errorf("package_relay %q: must include a port", relay)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		return env, fmt.Errorf("package_relay %q: port %q is not numeric", relay, portStr)
+	}
+	if port < 1 || port > 65535 {
+		return env, fmt.Errorf("package_relay %q: port %d out of range 1-65535", relay, port)
+	}
+	// Fail fast: probe the relay before the round queues a concurrency slot
+	// it can never use productively.
+	dialer := &net.Dialer{Timeout: packageRelayDialTimeout}
+	if _, err := dialer.DialContext(ctx, "tcp", hostPort); err != nil {
+		return env, errPackageRelayUnreachable
+	}
+	if !slices.Contains(*ports, port) {
+		*ports = append(*ports, port)
+	}
+	// Classify the relay's host the way jailEgressHosts classifies a URL:
+	// a loopback relay is reachable through the forwarded port added above;
+	// a literal private/CGNAT address is denied by plain --allow-host and
+	// needs the private-resolving grant; a literal link-local/metadata
+	// address is denied under both flags — no reachable grant exists — so
+	// it fails loud; any other host name or public IP rides plain
+	// --allow-host. Without this, a non-loopback relay dials an
+	// in-jail-unreachable target and the round dies at its first package
+	// fetch as an opaque network failure instead of here.
+	relayHost := u.Hostname()
+	if relayHost == "localhost" || isLoopbackHost(relayHost) {
+		// bridged by the forwarded port
+	} else if addr, aerr := netip.ParseAddr(relayHost); aerr == nil && (addr.IsPrivate() || cgnatRange.Contains(addr)) {
+		if !slices.Contains(*privateHosts, relayHost) {
+			*privateHosts = append(*privateHosts, relayHost)
+		}
+	} else if addr, aerr := netip.ParseAddr(relayHost); aerr == nil && addr.IsLinkLocalUnicast() {
+		return env, fmt.Errorf("package_relay %q: host %q is link-local, which ai-jail denies under both --allow-host and --allow-private-host", relay, relayHost)
+	} else if !slices.Contains(*hosts, relayHost) {
+		*hosts = append(*hosts, relayHost)
+	}
+	// Stage per-ecosystem proxy environment variables so go/pip/npm/cargo
+	// and similar fetch dependencies through the relay. They ride the round
+	// env (HTTP_PROXY/HTTPS_PROXY/NO_PROXY are in RoundEnvVars) and the
+	// --env passthrough below copies them into the sandbox. The value is
+	// rebuilt as scheme://host:port — userinfo is rejected above and no
+	// query or fragment rides — so nothing credential-shaped can reach the
+	// env or argv.
+	relayURL := u.Scheme + "://" + u.Host
+	env = setEnvVar(env, "HTTP_PROXY", relayURL)
+	env = setEnvVar(env, "HTTPS_PROXY", relayURL)
+	env = setEnvVar(env, "NO_PROXY", "127.0.0.1,localhost,::1")
+	return env, nil
+}
+
 // runJailedRound is runJailedKind's single invocation against one provider's
 // environment. A tracked round (non-empty role) also snapshots the CLI's
 // transcript dir before spawn and records any transcript the round's
@@ -1816,6 +1942,45 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 	for _, w := range plainHTTPEgressWarns(env, hosts, privateHosts) {
 		activityLogger(ctx).Warn(w)
 	}
+	// Per-project ai-jail overrides (ai_jail / .wings/aijail.yaml): the
+	// egress grants join the derived union above the slot wait so a failover
+	// or relay probe failure fails the round before it queues a concurrency
+	// slot it can never use. Deduped against the derived provider, metrics,
+	// and loopback grants.
+	jail := jailOverridesFromContext(ctx)
+	if jail != nil {
+		for _, h := range jail.AllowHosts {
+			if !slices.Contains(hosts, h) {
+				hosts = append(hosts, h)
+			}
+		}
+		for _, h := range jail.AllowPrivateHosts {
+			if !slices.Contains(privateHosts, h) {
+				privateHosts = append(privateHosts, h)
+			}
+		}
+		for _, p := range jail.ForwardPorts {
+			if !slices.Contains(ports, p) {
+				ports = append(ports, p)
+			}
+		}
+		// Package relay (dev and test-dev rounds only): classify the
+		// relay's host into the same filtered-egress grants derived above
+		// and stage the per-ecosystem proxy env so the jailed agent's
+		// package manager fetches through it. A configured-but-unreachable
+		// relay fails fast. Hands rounds are out of scope: the divert below
+		// runs the round on the hands serve daemon, whose jail derives from
+		// the round env — relay-staged proxy env here would leak into every
+		// served hands round — so the staging skips the hands divert
+		// entirely and handsserve.go stays relay-free.
+		if jail.PackageRelay != "" && selected != "hands" {
+			var err error
+			env, err = stagePackageRelay(ctx, env, role, jail.PackageRelay, &hosts, &privateHosts, &ports)
+			if err != nil {
+				return jailResult{}, err
+			}
+		}
+	}
 	lim := agentLimiter()
 	hbDone := make(chan struct{})
 	defer close(hbDone)
@@ -1849,7 +2014,7 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 	// process, which hands no longer has; the daemon's own jail carries
 	// the grants (handsServeGrants).
 	if selected == "hands" {
-		return runHandsServeRound(ctx, env, role, worktreePath, prompt, folders, extraArgs, agentArgs, roundTag, resumeSession, captureEndpoint)
+		return runHandsServeRound(ctx, env, role, worktreePath, prompt, folders, extraArgs, agentArgs, roundTag, resumeSession, captureEndpoint, jail)
 	}
 	// --no-save-config keeps ai-jail 2.x from persisting the composed grants
 	// into a .ai-jail spec: wings supplies every grant on this argv each
@@ -2135,6 +2300,22 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 			return jailResult{}, fmt.Errorf("prepare folder mountpoint %s: %w", m.Dest, err)
 		}
 		args = append(args, "--rw-map", m.Source+":"+m.Dest)
+	}
+	// Per-project ai-jail override mounts and deny-paths ride this round's
+	// jail so every grant the run configured is present inside the sandbox.
+	// Dest is resolved under the worktree root; the source is a host path
+	// validated at config load.
+	if jail != nil {
+		for _, m := range jail.Mounts {
+			dest := filepath.Join(worktreePath, m.Dest)
+			if err := os.MkdirAll(dest, 0o755); err != nil {
+				return jailResult{}, fmt.Errorf("prepare jail mount mountpoint %s: %w", dest, err)
+			}
+			args = append(args, "--rw-map", m.Source+":"+dest)
+		}
+		for _, p := range jail.DenyPaths {
+			args = append(args, "--deny-path", p)
+		}
 	}
 	// "--" ends ai-jail's own flags: everything after it is the jailed
 	// command, verbatim — otherwise ai-jail rejects child flags that
@@ -2519,10 +2700,16 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 		if last := finalOutputLine(out); last != "" && matchesAny(last, agentInputDeniedMarkers) {
 			return res, fmt.Errorf("%w: %s", ErrAgentInputDenied, redactSecrets(failureTail(out)))
 		}
-		tail := failureTail(out)
-		if last := finalOutputLine(out); last != "" {
-			tail = last + ": " + tail
-		}
+		// Feature D: the reason is the death face only — the ANSI-stripped
+		// final output line. No multi-line tail, no banner: the ai-jail
+		// access-report banner rode the old failureTail composition into
+		// the Temporal reason, where its ESC-heavy bytes rendered as
+		// garbage ahead of the exit status (#245's class). The wrap prefix
+		// and err below already carry the exit status, the diagnosis lives
+		// in the round's captured output, and the strip runs before
+		// redactSecrets so the reason carries neither escape bytes nor
+		// secrets. An outputless death carries the wrap prefix alone.
+		tail := capFailureReasonTail(stripANSIEscape(finalOutputLine(out)))
 		if matchesAny(out, apiExhaustionMarkers) || matchesAny(out, apiErrorTextMarkers) {
 			return res, fmt.Errorf("%w: %w: %s", ErrAPIExhausted, err, redactSecrets(tail))
 		}
@@ -2565,7 +2752,7 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 			}
 			if matchesAny(last, apiErrorTextMarkers) {
 				return res, fmt.Errorf("%w: %s round reported an api error and exited clean: %s",
-					ErrAPIExhausted, selected, redactSecrets(failureTail(out)))
+					ErrAPIExhausted, selected, redactSecrets(capFailureReasonTail(stripANSIEscape(last))))
 			}
 		}
 	}
@@ -3348,6 +3535,95 @@ func failureTail(out string) string {
 		return tail[i+1:]
 	}
 	return tail
+}
+
+// maxFailureReasonBytes caps the variable portion of a jailed failure
+// reason — the ANSI-stripped death line, everything after the "ai-jail
+// agent run: exit status N: " wrap prefix — so even a pathological
+// single-line face can't swallow the reason the workflow and Temporal/UI
+// show. The banner is gone outright (Feature D: the reason is the death
+// line only); the cap bounds the death line itself.
+const maxFailureReasonBytes = 300
+
+// capFailureReasonTail truncates tail to maxFailureReasonBytes, appending
+// "..." when it is cut. Applied after ANSI stripping so the cut never
+// lands mid-escape.
+func capFailureReasonTail(tail string) string {
+	if len(tail) <= maxFailureReasonBytes {
+		return tail
+	}
+	// Keep the cut on a byte boundary per the 300-byte cap; "..." is 3 bytes.
+	return tail[:maxFailureReasonBytes-3] + "..."
+}
+
+// stripANSIEscape removes ANSI escape sequences from s: CSI sequences
+// (ESC [ … final byte), OSC sequences (ESC ] … BEL or ESC \), and ESC
+// sequences with intermediate bytes — leaving plain text, and never a
+// dangling ESC. A jailed agent's output is ESC-heavy (color, cursor
+// control, the ai-jail access-report banner), and those bytes rode the
+// failure reason into the workflow and Temporal/UI as garbage; the reason
+// embeds strip before redactSecrets so it carries neither escape bytes
+// nor secrets. Not a line filter: newlines and other plain bytes pass.
+func stripANSIEscape(s string) string {
+	if !strings.ContainsRune(s, 0x1b) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] != 0x1b {
+			j := strings.IndexByte(s[i:], 0x1b)
+			if j < 0 {
+				b.WriteString(s[i:])
+				break
+			}
+			b.WriteString(s[i : i+j])
+			i += j
+			continue
+		}
+		if i+1 >= len(s) {
+			break // dangling trailing ESC: drop it
+		}
+		switch s[i+1] {
+		case '[':
+			// CSI: parameter (0x30-3F) and intermediate (0x20-2F) bytes
+			// up to and including the final byte (0x40-7E). Malformed
+			// (final-less) sequences consume to the end of s.
+			i += 2
+			for i < len(s) {
+				c := s[i]
+				i++
+				if c >= 0x40 && c <= 0x7e {
+					break
+				}
+			}
+		case ']':
+			// OSC: terminated by BEL or the ST two-byte ESC \.
+			i += 2
+			for i < len(s) {
+				if s[i] == 0x07 {
+					i++
+					break
+				}
+				if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '\\' {
+					i += 2
+					break
+				}
+				i++
+			}
+		default:
+			// ESC plus optional intermediate bytes and one final byte
+			// (ESC 7, ESC ( B, …).
+			i++
+			for i < len(s) && s[i] >= 0x20 && s[i] <= 0x2f {
+				i++
+			}
+			if i < len(s) {
+				i++
+			}
+		}
+	}
+	return b.String()
 }
 
 // finalOutputLine returns a round's captured output trimmed to its last

@@ -437,6 +437,22 @@ func Start(cfg config.Config, req Request) (Run, error) {
 	// by itself, but the string pins both ends to WorkflowTypeName as the
 	// single derivation, so a future wrapping of the registry's Fn cannot
 	// desynchronize start from registration.
+	// Per-project ai-jail customization: the project's .wings/aijail.yaml
+	// wins over the config's ai_jail: section (Q4); neither present means
+	// no overrides. Resolved once at submit and frozen into the run input.
+	// The resolved mounts are checked against the repo at submit the same
+	// way the folder grants are: an in-repo source is refused and a
+	// nonexistent source fails here — nothing started.
+	jail, err := LoadJailOverrides(filepath.Join(repoPath, ".wings/aijail.yaml"))
+	if err != nil {
+		return Run{}, err
+	}
+	if jail == nil {
+		jail = cfg.AIJail
+	}
+	if err := jailMountSources(repoPath, jail); err != nil {
+		return Run{}, err
+	}
 	run, err := c.ExecuteWorkflow(context.Background(), client.StartWorkflowOptions{
 		ID:        workflowID,
 		TaskQueue: cfg.Temporal.TaskQueue,
@@ -479,6 +495,7 @@ func Start(cfg config.Config, req Request) (Run, error) {
 		// testing guard is on unless a future config knob turns it off.
 		ReviewerSelfTest: ReviewerSelfTest(cfg),
 		Folders:          mountFolders,
+		Jail:             jail,
 		DependsOn:        req.Depends,
 		Dependency:       cfg.Dependency,
 		ReviewSkillList:  cfg.ReviewSkillList,
@@ -777,4 +794,50 @@ func EnvWithoutGitRepoOverrides(environ []string) []string {
 		out = append(out, kv)
 	}
 	return out
+}
+
+// LoadJailOverrides reads the project's .wings/aijail.yaml (if present)
+// in its documented shape — the fields at the top level, no ai_jail:
+// nesting (see config.LoadJailFile) — and returns it, or nil when the
+// file is absent. The file wins over the config's ai_jail: section (Q4):
+// runstart prefers this result over cfg.AIJail whenever the file exists —
+// a present-but-empty file included, which clears the config's section
+// outright rather than leaking it back in. Decoding is strict and
+// load-validated the same way the config's ai_jail section is, so a
+// malformed grant fails at submit instead of partway into a run.
+func LoadJailOverrides(path string) (*config.JailOverrides, error) {
+	return config.LoadJailFile(path)
+}
+
+// jailMountSources checks the loaded overrides' mount sources against the
+// repo at submit, the same pass the folder grants get (scopeFolderGrants):
+// an in-repo source is rejected — a mount is a host write window the
+// rounds' sandbox gets, and pointing it back into the checkout would let
+// a compromised round rewrite its own grants (.wings/aijail.yaml
+// included) for every later run; write scope inside the repo extends
+// through folder grants and allowed paths, never a mount — and the source
+// must exist host-side as a directory (the same check the folder-grant
+// mounts apply), so a typo'd path fails at submit instead of partway into
+// a round.
+func jailMountSources(repoPath string, jail *config.JailOverrides) error {
+	if jail == nil {
+		return nil
+	}
+	for i, m := range jail.Mounts {
+		resolved, err := config.ResolveMirror(fmt.Sprintf("ai_jail mounts[%d] source", i), m.Source)
+		if err != nil {
+			return err
+		}
+		if rel, rerr := filepath.Rel(repoPath, resolved); rerr == nil && rel != ".." && !strings.HasPrefix(rel, "../") {
+			return fmt.Errorf("ai_jail mounts[%d] source %s is inside the repo — an in-repo mount hands the rounds a write window on the host checkout, its .wings/aijail.yaml included; extend in-repo write scope with folder grants instead", i, resolved)
+		}
+		info, err := os.Stat(resolved)
+		if err != nil {
+			return fmt.Errorf("ai_jail mounts[%d] source %s: %w", i, resolved, err)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("ai_jail mounts[%d] source %s is not a directory", i, resolved)
+		}
+	}
+	return nil
 }

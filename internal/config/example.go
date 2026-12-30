@@ -907,6 +907,45 @@ metrics:
   # 720h (45 days); an explicit 0s keeps every row forever. Meaningless
   # with storage_backend: memory (a load error named together).
   # ledger_max_age: 720h
+
+# Per-project ai-jail customization: grants layered on the jail's own
+# defaults for every jailed round of this project's runs — implementation,
+# fix, rebuild, reviewer, tester, and hands alike — on top of the
+# per-round provider, metrics, and loopback egress derived from the round
+# env. Every field optional; an absent or all-empty section keeps the
+# defaults. allow_hosts grants plain egress (--allow-host) to bare host
+# names (no scheme, port, path, or userinfo; a literal link-local/metadata
+# address is rejected at load — ai-jail denies it under both flags);
+# allow_private_hosts does the same for literal private/CGNAT addresses
+# plain --allow-host refuses (--allow-private-host). forward_ports
+# forwards host loopback ports into the sandbox (--forward-port). mounts
+# map a host directory read-write into every round
+# (--rw-map <source>:<dest>): the source must lie outside this repo (an
+# in-repo mount would hand the rounds a write window on the host checkout,
+# .wings/aijail.yaml included — in-repo write scope extends through
+# folder grants, never a mount) and must exist host-side at submit; dest
+# is worktree-relative. deny_paths hides worktree-relative paths from the
+# jail (--deny-path): clean worktree-relative paths or globs (no "..", no
+# leading "/", no colon). package_relay, when set, is the http(s) URL of
+# a package relay (no userinfo) that dev and test-dev rounds stage their
+# per-ecosystem proxy env against (HTTP_PROXY/HTTPS_PROXY/NO_PROXY), with
+# the relay's host classified into the same filtered-egress grants
+# (loopback rides the forwarded port, private/CGNAT gets
+# --allow-private-host, anything else plain --allow-host); a
+# configured-but-unreachable relay fails the round fast. Reviewer and
+# hands rounds never stage a relay. The same grants can be staged per-repo
+# in .wings/aijail.yaml — the file carries these fields at the top level
+# (no ai_jail: nesting, not a full config) and wins outright over this
+# section whenever it exists, an empty file included. Decoding is strict
+# (an unknown key fails) and every grant is validated at load, so a
+# malformed grant fails at submit instead of partway into a run.
+ai_jail:
+  allow_hosts: []
+  allow_private_hosts: []
+  forward_ports: []
+  mounts: []
+  deny_paths: []
+  package_relay: ""
 `
 
 // examplePromptBlock is the prompt: section — the "prompt" profile's slice.
