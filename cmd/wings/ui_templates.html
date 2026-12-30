@@ -493,6 +493,9 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
  <div><span class="lbl">Depends on</span><span class="mono">{{if .DependsOn}}{{.DependsOn}}{{else}}-{{end}}</span></div>
  <div><span class="lbl">Started</span><span class="mono">{{.Started}}</span></div>
  <div><span class="lbl">Last activity</span><span class="mono">{{.LastAt}}</span></div>
+ <div><span class="lbl">Duration</span><span class="mono">{{if .Duration}}{{.Duration}}{{else}}-{{end}}</span></div>
+ <div><span class="lbl">Avg round</span><span class="mono" title="mean wall span over the run's agent and review rounds — suite executions excluded">{{if .AvgRound}}{{.AvgRound}}{{else}}-{{end}}</span></div>
+ <div><span class="lbl">Files</span><span class="mono" title="the completion-time stamp: deletions and renames count inside changed">{{if .FilesFound}}{{.FilesCreated}} created · {{.FilesChanged}} changed{{else}}-{{end}}</span></div>
  <div><span class="lbl">Run</span><span class="mono">{{if .RunID}}{{.RunID}}{{else}}-{{end}}</span></div>
 </div>
 
@@ -534,6 +537,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
   {{end}}
   </tbody>
   <tfoot class="border-t border-slate-200 dark:border-slate-800 font-semibold">
+   <tr class="mcard"><td class="mcell p-3" colspan="4">Totals</td><td class="mcell mono" data-th="Tokens in">{{.TotalIn}}</td><td class="mcell mono" data-th="Tokens out">{{.TotalOut}}</td><td colspan="2" class="mcell mono" data-th="Cached">cached: {{.TotalCached}}</td></tr>
    <tr class="mcard"><td class="mcell p-3" colspan="7">Total cost</td><td class="mcell mono">{{.TotalCost}}</td></tr>
   </tfoot>
  </table>
@@ -574,7 +578,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 
 {{if .ReviewFound}}
 <div class="card p-4 mb-4">
- <div class="mb-2"><span class="badge {{.ReviewBadge}}">{{.ReviewVd}}</span></div>
+ <div class="mb-2"><span class="badge {{.ReviewBadge}}">{{.ReviewVd}}</span><span class="text-xs text-slate-500 mono ml-2" title="review rounds that requested changes across this run — genuine verdicts only; NoVerdict rounds are infrastructure failure, not requests">changes requested × {{.ChangesRequested}}</span></div>
  <pre class="mono text-xs whitespace-pre-wrap break-words text-slate-700 dark:text-slate-300">{{.ReviewBody}}</pre>
 </div>
 {{end}}

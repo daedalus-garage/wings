@@ -811,6 +811,7 @@ func runWorker(cfg config.Config, workerType string) error {
 		w.RegisterActivity(activities.ResolveTestCommandActivity)
 		w.RegisterActivity(activities.RunSelfTestActivity)
 		w.RegisterActivity(activities.FinalizeWorktreeActivity)
+		w.RegisterActivity(activities.CountDeliverableFilesActivity)
 		w.RegisterActivity(activities.CommitAcceptedWorkActivity)
 		w.RegisterActivity(activities.BranchTipActivity)
 		w.RegisterActivity(activities.CleanupWorktreeActivity)
