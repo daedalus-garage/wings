@@ -872,6 +872,18 @@ func TestRestartSelfDeregistersBeforeExec(t *testing.T) {
 		var mu sync.Mutex
 		var dergs []deregBody
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Only a real deregistration attempt is evidence. Foreign
+			// loopback traffic landing on this freshly bound port — a
+			// leaked retry belt dialing an earlier test's dead stub on a
+			// reused port, a runner's port prober — decodes to a zero
+			// body that would read exactly like a credentials-less
+			// dial. The dereg contract (metricsDeregister) is a POST to
+			// /deregister carrying worker+token; record exactly that.
+			// Everything else is answered and ignored.
+			if r.URL.Path != "/deregister" || r.Method != http.MethodPost {
+				w.WriteHeader(status)
+				return
+			}
 			var d deregBody
 			_ = json.NewDecoder(r.Body).Decode(&d)
 			mu.Lock()
