@@ -109,7 +109,7 @@ func runStatus(cfg config.Config, configPath string, verbose bool) error {
 		fmt.Printf("queue: %s  config: %s\n", cfg.Temporal.TaskQueue, configPath)
 		fmt.Printf("workers: %d live\n", liveCount)
 		for _, w := range workers {
-			fmt.Printf("  %s: %s\n", w.name, w.state())
+			fmt.Printf("  %s: %s — %s\n", w.name, w.state(), workerVersion(w.name, w.pid, w.live))
 		}
 	}
 

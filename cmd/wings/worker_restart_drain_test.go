@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/daedalus-garage/wings/internal/config"
+	"github.com/daedalus-garage/wings/internal/version"
 )
 
 // The pins for the drain-until-idle self-restart: a `worker restart` on a
@@ -273,8 +274,12 @@ func TestConfigRecordRoundTrip(t *testing.T) {
 // the command returns without stopping anything — pid file untouched, no
 // replacement spawned. The announcement keys off the queue walk (pinned
 // in TestWorkerRestartLiveMessaging); here the frontend serves an empty
-// queue, so the idle face answers. A failed boot gate schedules nothing
-// at all.
+// queue, so the idle face answers. The idle face carries the old daemon's
+// version right where it prints the pid — plus the CLI's own version
+// after an arrow when the two differ, the pair that makes the restart
+// visible (the exec-in-place re-exec never changes the pid) — and an
+// equal version prints exactly once, never as a spurious pair. A failed
+// boot gate schedules nothing at all.
 func TestWorkerRestartSchedulesDrain(t *testing.T) {
 	t.Run("a live daemon is signaled, not waited on", func(t *testing.T) {
 		useDaemonDir(t)
@@ -283,14 +288,18 @@ func TestWorkerRestartSchedulesDrain(t *testing.T) {
 		cfg := loadTestConfig(t, cliCfg)
 		child := sleepIgnoring(t, "HUP")
 		writePidFile(t, "wings", child)
+		// The daemon's published version, pid-matched to the fake daemon.
+		// It differs from this CLI's own, so the idle face must carry both:
+		// the old daemon's version AND the CLI's (old → new).
+		writeStatusFile(t, "wings", workerStatus{PID: child, Updated: time.Now().UTC(), Version: "v9.9.9-test"})
 
 		out := captureStdout(t, func() {
 			if err := workerRestart(cfg, cliCfg, ""); err != nil {
 				t.Errorf("workerRestart: %v", err)
 			}
 		})
-		if !strings.Contains(out, "worker wings is idle — restarting immediately (pid "+strconv.Itoa(child)+")") {
-			t.Errorf("restart output %q should name the idle restart and the signaled pid %d", out, child)
+		if !strings.Contains(out, "worker wings is idle — restarting immediately (pid "+strconv.Itoa(child)+", version v9.9.9-test → "+version.String()+")") {
+			t.Errorf("restart output %q should name the idle restart, the signaled pid %d, and the version pair (old daemon → this CLI)", out, child)
 		}
 		// SIGHUP, not a stop: the HUP-immune child lives on, and a
 		// stop-then-start would have emptied the pid file and reported a
@@ -303,6 +312,32 @@ func TestWorkerRestartSchedulesDrain(t *testing.T) {
 		}
 		if got, _ := readConfigRecord("wings"); got != cliCfg {
 			t.Errorf("record = %q, want the invoking config %q (the re-exec reads it back)", got, cliCfg)
+		}
+	})
+
+	t.Run("a daemon on the CLI's own version prints it once, never as a pair", func(t *testing.T) {
+		// The diff rule's other half: when the published version equals the
+		// invoking binary's own, the face prints it exactly once — a pair
+		// printed unconditionally would say the re-exec picked up a new
+		// build when it did not.
+		useDaemonDir(t)
+		host := startListServer(t, &fakeListServer{}) // an empty queue: the idle walk
+		cliCfg := writeQueueHostConfig(t, "wings", host.Temporal.Host)
+		cfg := loadTestConfig(t, cliCfg)
+		child := sleepIgnoring(t, "HUP")
+		writePidFile(t, "wings", child)
+		writeStatusFile(t, "wings", workerStatus{PID: child, Updated: time.Now().UTC(), Version: version.String()})
+
+		out := captureStdout(t, func() {
+			if err := workerRestart(cfg, cliCfg, ""); err != nil {
+				t.Errorf("workerRestart: %v", err)
+			}
+		})
+		if !strings.Contains(out, "worker wings is idle — restarting immediately (pid "+strconv.Itoa(child)+", version "+version.String()+")") {
+			t.Errorf("restart output %q should carry the pid and the equal version once", out)
+		}
+		if n := strings.Count(out, version.String()); n != 1 {
+			t.Errorf("restart output %q prints the version %d times, want exactly once — equal versions never form a pair", out, n)
 		}
 	})
 
@@ -359,8 +394,11 @@ func TestWorkerRestartSchedulesDrain(t *testing.T) {
 // daemon: one SIGTERM to the old pid (a TERM-immune child survives where
 // a SIGHUP would have killed it) and a replacement started on the spot —
 // new pid written, record rewritten, never blocking on the old process.
-// A failed boot gate swaps nothing: a force restart onto a config that
-// cannot boot must not trade a working worker for a dead one.
+// The signal line carries the old daemon's version next to the pid, with
+// the CLI's own after an arrow when the two differ — the same pair rule
+// the idle face follows. A failed boot gate swaps nothing: a force
+// restart onto a config that cannot boot must not trade a working worker
+// for a dead one.
 func TestWorkerRestartForceSwapsNow(t *testing.T) {
 	t.Run("a live daemon is TERM'd and replaced without waiting", func(t *testing.T) {
 		useDaemonDir(t)
@@ -371,6 +409,10 @@ func TestWorkerRestartForceSwapsNow(t *testing.T) {
 		writeRecord(t, "wings", oldCfg)
 		child := sleepIgnoring(t, "TERM")
 		writePidFile(t, "wings", child)
+		// The old daemon's published version, pid-matched to the fake
+		// daemon: the force line must name it (and the CLI's own — they
+		// differ) where it names the pid, or the swap stays invisible.
+		writeStatusFile(t, "wings", workerStatus{PID: child, Updated: time.Now().UTC(), Version: "v8.8.8-force"})
 
 		out := captureStdout(t, func() {
 			if err := workerRestart(cfg, cliCfg, "", true); err != nil {
@@ -380,6 +422,9 @@ func TestWorkerRestartForceSwapsNow(t *testing.T) {
 		if !strings.Contains(out, "force restart: signaled the old daemon") ||
 			!strings.Contains(out, strconv.Itoa(child)) {
 			t.Errorf("force-restart output %q should name the signaled old pid %d", out, child)
+		}
+		if !strings.Contains(out, "force restart: signaled the old daemon (pid "+strconv.Itoa(child)+", version v8.8.8-force → "+version.String()+")") {
+			t.Errorf("force-restart output %q should carry the old daemon's version and the CLI's own on the signal line (old → new)", out)
 		}
 		if !strings.Contains(out, "worker started (pid") {
 			t.Errorf("force-restart output %q should report the replacement's start", out)
@@ -988,6 +1033,10 @@ func TestMainWorkerRestartForceDispatch(t *testing.T) {
 	writeRecord(t, "alpha", cfgPath)
 	child := sleepIgnoring(t, "TERM")
 	writePidFile(t, "alpha", child)
+	// The old daemon's published version, pid-matched: the dispatched
+	// force face must carry it next to the pid (and the CLI's own — the
+	// seeded version differs), or a forced swap stays invisible too.
+	writeStatusFile(t, "alpha", workerStatus{PID: child, Updated: time.Now().UTC(), Version: "v5.5.5-force"})
 
 	t.Setenv("HOME", t.TempDir()) // no ~/.config/wings/config.yaml fallback
 	t.Chdir(t.TempDir())          // no ./config.yaml
@@ -999,6 +1048,9 @@ func TestMainWorkerRestartForceDispatch(t *testing.T) {
 
 	if !strings.Contains(out, "force restart: signaled the old daemon") {
 		t.Errorf("worker restart alpha -f output %q should swap immediately — the dispatch's force wiring dropped the flag", out)
+	}
+	if !strings.Contains(out, "force restart: signaled the old daemon (pid "+strconv.Itoa(child)+", version v5.5.5-force → "+version.String()+")") {
+		t.Errorf("worker restart alpha -f output %q should carry the old daemon's version and the CLI's own on the force line (old → new)", out)
 	}
 	if strings.Contains(out, "restart scheduled") {
 		t.Errorf("worker restart alpha -f output %q must not schedule a drain", out)

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/daedalus-garage/wings/internal/activities"
 	"github.com/daedalus-garage/wings/internal/config"
+	"github.com/daedalus-garage/wings/internal/version"
 )
 
 // daemonDir hosts the worker daemon's runtime files: its pid file and
@@ -337,6 +339,43 @@ func workerStop(cfg config.Config) error {
 	return nil
 }
 
+// workerRawVersion reads the raw version string the worker's status file
+// publishes, "" when nothing readable confirms it — no file, an
+// unparsable or pre-version file, or a pid mismatch. The display cell is
+// workerVersion's (fallbacks and commit decoration included); this raw
+// string exists so the restart faces' pair rule compares versions, not
+// decoration.
+func workerRawVersion(name string, pid int) string {
+	data, err := os.ReadFile(filepath.Join(daemonDir, "worker-"+name+".status"))
+	if err != nil {
+		return ""
+	}
+	var st workerStatus
+	if json.Unmarshal(data, &st) != nil || st.PID != pid {
+		return ""
+	}
+	return st.Version
+}
+
+// restartVersionCell renders the version text a restart face prints where
+// it prints the old pid: the old daemon's version (workerVersion's
+// pid-matched cell), then the invoking binary's own version after " → "
+// when the daemon's version string differs. The pair is the restart's
+// visible signature — the exec-in-place re-exec never changes the pid it
+// prints, so equal versions say the drain came back on the same build and
+// a pair says it picked up a new one. The diff is the raw version strings
+// (workerRawVersion against version.String()): workerVersion's commit
+// decoration and STALE prefix ride the old cell for display but never
+// decide the pair, and a status file that confirms nothing prints its
+// fallback cell alone — never a pair invented from "(unknown)".
+func restartVersionCell(name string, pid int) string {
+	old := workerVersion(name, pid, true)
+	if raw := workerRawVersion(name, pid); raw != "" && raw != version.String() {
+		return old + " → " + version.String()
+	}
+	return old
+}
+
 // workerRestart restarts the worker cfg names with the invoking command's
 // config, whatever it now contains. The config is re-read from disk at
 // every invocation, so values changed since the worker was started
@@ -384,10 +423,15 @@ func workerRestart(cfg config.Config, cliConfigPath, workerType string, force ..
 			}
 		}
 		if old, ok := readLivePid(pidFile); ok {
+			// The old daemon's version is read before the SIGTERM — the
+			// cell answers "what was running", and after the swap the file
+			// belongs to the replacement.
+			versionCell := restartVersionCell(cfg.WorkerName(), old)
 			if err := syscall.Kill(old, syscall.SIGTERM); err != nil {
 				return fmt.Errorf("signal pid %d: %w", old, err)
 			}
-			fmt.Printf("force restart: signaled the old daemon (pid %d) — its drain is its own; starting the replacement now\n", old)
+			fmt.Printf("force restart: signaled the old daemon (pid %d, version %s) — its drain is its own; starting the replacement now\n",
+				old, versionCell)
 		}
 		return workerStart(cfg, cliConfigPath, workerType, true)
 	}
@@ -397,6 +441,10 @@ func workerRestart(cfg config.Config, cliConfigPath, workerType string, force ..
 				return err
 			}
 		}
+		// The old daemon's version is read before the SIGHUP — the drain
+		// re-exec republishes the file with whatever binary now sits at
+		// the executable's path, and the face must name what was running.
+		versionCell := restartVersionCell(cfg.WorkerName(), pid)
 		active, walkErr := workerActiveRounds(cfg)
 		if err := writeConfigRecord(confFile, cliConfigPath, workerType); err != nil {
 			return err
@@ -406,14 +454,17 @@ func workerRestart(cfg config.Config, cliConfigPath, workerType string, force ..
 		}
 		switch {
 		case walkErr == nil && len(active) == 0:
-			fmt.Printf("worker %s is idle — restarting immediately (pid %d)\n", cfg.WorkerName(), pid)
+			fmt.Printf("worker %s is idle — restarting immediately (pid %d, version %s)\n",
+				cfg.WorkerName(), pid, versionCell)
 		case len(active) > 0:
-			fmt.Printf("restart scheduled for worker %s (pid %d) — these rounds drain first; use --force to swap immediately:\n", cfg.WorkerName(), pid)
+			fmt.Printf("restart scheduled for worker %s (pid %d, version %s) — these rounds drain first; use --force to swap immediately:\n",
+				cfg.WorkerName(), pid, versionCell)
 			for _, r := range active {
 				fmt.Printf("  %s\n", r)
 			}
 		default:
-			fmt.Printf("restart scheduled (drains current tasks) for worker %s (pid %d)\n", cfg.WorkerName(), pid)
+			fmt.Printf("restart scheduled (drains current tasks) for worker %s (pid %d, version %s)\n",
+				cfg.WorkerName(), pid, versionCell)
 		}
 		return nil
 	}
