@@ -340,6 +340,16 @@ type ReviewResult struct {
 	// finding back through the implementation ↔ code-review cycle and
 	// resumes the test phase once it approves again.
 	Rebuild bool
+	// TriageVerdict carries the typed triage marker (the entry
+	// classification's contract, triage.md): TEST_DEFECT,
+	// IMPLEMENTATION_DEFECT, INFRA_FAILURE, or MAINTAINER_REQUIRED. The
+	// first three words' standing routes are mapped at the parse —
+	// IMPLEMENTATION_DEFECT onto Rebuild, TEST_DEFECT onto the
+	// changes-requested route, MAINTAINER_REQUIRED onto NeedsMaintainer —
+	// and INFRA_FAILURE sets no standing boolean: the workflow routes it
+	// to worker/provider recovery off this field alone. Empty on every
+	// shared-vocabulary round.
+	TriageVerdict string
 	// Comments holds everything the reviewer wrote above its verdict line,
 	// to be fed back to the implementing agent.
 	Comments string

@@ -312,6 +312,32 @@ type pipelineRun struct {
 	identicalApprovals      map[reviewerKey]int
 	identicalApprovalDigest map[reviewerKey]string
 
+	// writeScopeViolations counts the phase write-scope route-backs
+	// (enforceWriteScope, the feature-dev flow's structural scope gate): a
+	// clean scoped round resets it, and maxWriteScopeViolations in a row
+	// parks the run. Workflow-local like the counters above: replay
+	// re-derives it from recorded activity results.
+	writeScopeViolations int
+
+	// redSignature and redProdDigest are the MISROUTED_PHASE breaker's
+	// standing evidence: the previous red round's failure signature and
+	// production-diff digest (misrouteBreaker). A trip — the same
+	// signature twice over an unchanged production diff — parks the run:
+	// the pipeline relaunched the same phase for a failure its edits
+	// cannot fix. Workflow-local like the counters above: replay
+	// re-derives it from recorded activity results.
+	redSignature  string
+	redProdDigest string
+
+	// writeScopeGate and misrouteGate are the memoized version markers
+	// (phaseWriteScopeChangeID, misrouteBreakerChangeID): the dispatches
+	// both gates add — the changed-path captures and scope checks around
+	// the flow's rounds, the production-diff digest per red round — must
+	// not issue on a pre-marker history, whose recorded rounds carry none
+	// of them. Memoized at startRun like every marker here.
+	writeScopeGate bool
+	misrouteGate   bool
+
 	// lastSuiteDigest is the worktree diff digest captured right after a
 	// successful suite execution (suiteFreshnessApprovalLoopFixChangeID,
 	// runSuite): the baseline the digest-gated approval stamp compares
@@ -609,6 +635,14 @@ func startRun(ctx workflow.Context, input PipelineInput) (*pipelineRun, func(), 
 	// re-resolution per suite surface, and replay must keep issuing those
 	// dispatches (see suiteCommandMemoChangeID).
 	r.suiteMemo = suiteCommandMemoEnabled(ctx)
+	// The feature-dev phase write-scope gate and the MISROUTED_PHASE
+	// no-progress breaker: both add dispatches their pre-marker histories
+	// never recorded (the changed-path captures and scope checks around
+	// the flow's rounds; the production-diff digest per red round), so
+	// both stay disarmed on replay — memoized at the choke point like the
+	// markers above (phaseWriteScopeChangeID, misrouteBreakerChangeID).
+	r.writeScopeGate = phaseWriteScopeEnabled(ctx)
+	r.misrouteGate = misrouteBreakerEnabled(ctx)
 	// Reviewer/tester self-run (2026-12-16 ruling): submit-resolved like
 	// the input's other policy fields — nil (a pre-field input) keeps the
 	// self-run off, replay-safe by the same construction SkipPreflight

@@ -830,8 +830,12 @@ func skillLabel(i int, entry string) string {
 
 // devFixRound feeds one round of review comments back to the dev
 // session — the default reviewer's and each skill reviewer's fixes ride
-// the same implementing conversation.
+// the same implementing conversation. The round rides the phase write
+// scope (enforceWriteScope): a fix round editing test files routes back
+// into the dev session with CHANGES_REQUESTED before the reviewer sees
+// the result.
 func (r *pipelineRun) devFixRound(comments string, touchesJail bool) error {
+	before := r.changedPaths()
 	fixPrompt, err := template.ImplementFix(comments, bugDir(), template.Jail{Touches: touchesJail})
 	if err != nil {
 		return fmt.Errorf("build implement-fix prompt: %w", err)
@@ -840,10 +844,12 @@ func (r *pipelineRun) devFixRound(comments string, touchesJail bool) error {
 		r.logger.Info("Operator guidance received, folding into fix prompt")
 		fixPrompt = g + "\n\n" + fixPrompt
 	}
-	if _, err := r.runAgent(fixPrompt, "implement-fix", activities.RoleDev, &r.devSession); err != nil {
+	reply, err := r.runAgent(fixPrompt, "implement-fix", activities.RoleDev, &r.devSession)
+	if err != nil {
 		return fmt.Errorf("agent run after code review: %w", err)
 	}
-	return nil
+	_, err = r.enforceWriteScope("implement-fix", activities.RoleDev, &r.devSession, before, reply)
+	return err
 }
 
 // taskFocus names a dev review's focus: what is under review plus the
@@ -993,10 +999,18 @@ func (r *pipelineRun) rebuildRound(finding string) (reply activities.AgentRunRes
 // approves, then (2) tests ↔ test review until the reviewer approves AND the
 // native suite passes. The test phase opens with an entry classification —
 // a read-only RoleTriage round the first failed suite routes through before
-// the tester loop begins: REBUILD spends a capped dev rebuild (re-arming a
-// fresh classification on re-entry), changes-requested hands the tester the
-// allowed-to-fail / move-forward-green directives, and after entry the loop
-// runs ungated, every subsequent red going straight to the tester. When the
+// the tester loop begins, its verdict typed (triage.md):
+// IMPLEMENTATION_DEFECT spends a capped dev rebuild (re-arming a fresh
+// classification on re-entry), TEST_DEFECT hands the tester the
+// allowed-to-fail / move-forward-green directives, INFRA_FAILURE takes the
+// provider/worker recovery posture before the suite re-runs, and after
+// entry the loop runs ungated, every subsequent red going straight to the
+// tester — bounded by the MISROUTED_PHASE no-progress breaker, which parks
+// when the same failure signature repeats across two rounds with no
+// production diff between them. Every agent round here rides the phase
+// write scope (enforceWriteScope): a dev round touching test files and a
+// test round touching production code each route back into their own
+// session with CHANGES_REQUESTED. When the
 // run carries a review_skill_list, each
 // phase's gate extends to one more ping-pong per listed skill after the
 // default reviewer approves — the code phase routing a skill's feedback
@@ -1062,7 +1076,7 @@ func FeatureDevWorkflow(ctx workflow.Context, input PipelineInput) (string, erro
 	// the labyrinth task started (once per attempt — review and fix
 	// re-dispatches never re-enter this site).
 	run.labyrinthOpener()
-	implReply, err := run.runAgent(initialPrompt, "implement", activities.RoleDev, &run.devSession)
+	implReply, err := run.scopedRound(initialPrompt, "implement", activities.RoleDev, &run.devSession)
 	if err != nil {
 		return "", fmt.Errorf("initial agent run: %w", err)
 	}
@@ -1127,7 +1141,7 @@ func FeatureDevWorkflow(ctx workflow.Context, input PipelineInput) (string, erro
 	if err != nil {
 		return "", fmt.Errorf("build tests prompt: %w", err)
 	}
-	testerReply, err := run.runAgent(testsPrompt, "tests", activities.RoleTest, &run.testSession, run.runAgentSelfTest())
+	testerReply, err := run.scopedRound(testsPrompt, "tests", activities.RoleTest, &run.testSession, run.runAgentSelfTest())
 	if err != nil {
 		return "", fmt.Errorf("test-phase agent run: %w", err)
 	}
@@ -1176,7 +1190,7 @@ func FeatureDevWorkflow(ctx workflow.Context, input PipelineInput) (string, erro
 			run.logger.Info("Operator guidance received, folding into fix prompt")
 			testFix = g + "\n\n" + testFix
 		}
-		fixResult, err := run.runAgent(testFix, "tests-fix", activities.RoleTest, &run.testSession, run.runAgentSelfTest())
+		fixResult, err := run.scopedRound(testFix, "tests-fix", activities.RoleTest, &run.testSession, run.runAgentSelfTest())
 		if err != nil {
 			return fmt.Errorf("test-fix agent run: %w", err)
 		}
@@ -1191,8 +1205,17 @@ func FeatureDevWorkflow(ctx workflow.Context, input PipelineInput) (string, erro
 	// caller's loop re-validates the rebuilt state: suite first, the code
 	// gate on green.
 	rebuildRound := func(finding string) (restart bool, err error) {
+		before := run.changedPaths()
 		reply, restart, err := run.rebuildRound(finding)
 		if !restart {
+			return false, err
+		}
+		// The dev round rides the phase write scope like every dev round
+		// here (enforceWriteScope): a rebuild editing test files routes
+		// back into the dev session with CHANGES_REQUESTED before the
+		// suite re-validates anything it wrote.
+		reply, err = run.enforceWriteScope("rebuild", activities.RoleDev, &run.devSession, before, reply)
+		if err != nil {
 			return false, err
 		}
 		testerReply = reply
@@ -1202,9 +1225,15 @@ func FeatureDevWorkflow(ctx workflow.Context, input PipelineInput) (string, erro
 	// entryClassification consults the armed gate on a failed suite —
 	// wherever in the phase that failure surfaced (the main loop or the
 	// skill chain): the classification round disarms the gate and routes
-	// its verdict. REBUILD restarts the dev loop and re-arms the gate;
-	// changes-requested rides the tester's fix round; anything else
-	// parks. A marker-less round the repair layer classified above
+	// its verdict. The typed verdicts (triage.md) arrive through the
+	// shared parse mapped onto the standing routes: IMPLEMENTATION_DEFECT
+	// restarts the dev loop and re-arms the gate, TEST_DEFECT rides the
+	// tester's fix round, MAINTAINER_REQUIRED parks. INFRA_FAILURE is the
+	// one typed verdict with no standing route: the classifier judged the
+	// red infrastructure-caused — provider, worker, or runner failure no
+	// code or test change answers — so the phase takes the quota/pool
+	// recovery posture (infraRecovery) and the caller's continue re-runs
+	// the suite. A marker-less round the repair layer classified above
 	// repairRoutingConfidence routes like its classified marker instead
 	// of parking (a confident classification is a real verdict with a
 	// missed marker); only an unclassified or under-threshold round —
@@ -1215,6 +1244,14 @@ func FeatureDevWorkflow(ctx workflow.Context, input PipelineInput) (string, erro
 	// outcome (a park or a failure) in err.
 	classifyEntry := func(result activities.TestResult) (bool, error) {
 		run.triageArmed = false
+		// The breaker records this red before anything routes it: the
+		// classified red is the first half of the no-progress pair, so a
+		// route (rebuild, fix round, infra recovery) that produces no
+		// production change trips the breaker on the very next identical
+		// red — wherever in the phase that red surfaces.
+		if run.misrouteBreaker(result) {
+			return false, run.misroutePark(result)
+		}
 		verdict, err := run.review(reviewOpts{
 			focus:      run.taskFocus("the test-phase entry classification"),
 			testLogs:   result.Logs,
@@ -1231,6 +1268,18 @@ func FeatureDevWorkflow(ctx workflow.Context, input PipelineInput) (string, erro
 			run.logger.Info("Test-phase entry classification halted the run for maintainer input")
 			return false, run.park(fmt.Sprintf("test-phase entry classification halted the run — the task cannot be completed as stated: %s",
 				verdict.Comments))
+		}
+		// INFRA_FAILURE: the red never judged the change, so no fix round
+		// may consume it — recover the provider/worker way and let the
+		// caller's continue re-run the suite. The gate stays disarmed: a
+		// red that survives recovery takes the ungated path, where the
+		// MISROUTED_PHASE breaker bounds the loop.
+		if verdict.TriageVerdict == "INFRA_FAILURE" {
+			run.logger.Info("Entry classification judged the red infrastructure-caused; backing off before the suite re-run")
+			if err := run.infraRecovery(); err != nil {
+				return false, err
+			}
+			return true, nil
 		}
 		// The repair layer's classification of a marker-less round is a
 		// real verdict with a missed marker (the strike reform's premise):
@@ -1315,6 +1364,7 @@ testPhase:
 
 		if result.Passed {
 			run.consecutiveRedRounds = 0
+			run.redSignature, run.redProdDigest = "", ""
 			// The code gate rides the suite's green: the implementation
 			// reviewer is scheduled only against a tree the suite just
 			// validated, never a delta no execution has run against. A
@@ -1390,6 +1440,15 @@ testPhase:
 									return "", run.park(fmt.Sprintf("test phase exceeded %d consecutive red rounds; last failure inventory: %s",
 										maxConsecutiveRedRounds, result.Logs))
 								}
+								// The no-progress breaker before any relaunch:
+								// the same failure signature twice with no
+								// production diff between the rounds parks as
+								// MISROUTED_PHASE instead of spending another
+								// fix or escalation round the phase cannot
+								// answer.
+								if run.misrouteBreaker(result) {
+									return "", run.misroutePark(result)
+								}
 								// A tester reply ending with the escalation marker
 								// (tests_failed.md) routes the red through the dev session
 								// instead of back into the tester: the failure is
@@ -1410,6 +1469,7 @@ testPhase:
 								continue
 							}
 							run.consecutiveRedRounds = 0
+							run.redSignature, run.redProdDigest = "", ""
 						}
 						verdict, err := reviewSuite(result, i)
 						if err != nil {
@@ -1459,12 +1519,13 @@ testPhase:
 		// Red result. The entry gate first: the first failed suite of an
 		// armed entry routes through the classification round (RoleTriage)
 		// before the tester loop runs — wherever that first failure
-		// surfaces, here or inside the skill chain below. REBUILD
-		// restarts the dev loop and re-arms the gate — no classification
-		// verdict survives a dev-loop restart (Q6's new-review gate);
-		// CHANGES_REQUESTED rides the tester's next fix round as its
-		// directives (the allowed-to-fail / move-forward-green set, Q4's
-		// mechanic); anything else parks for the maintainer rather than
+		// surfaces, here or inside the skill chain below. IMPLEMENTATION_
+		// DEFECT restarts the dev loop and re-arms the gate — no
+		// classification verdict survives a dev-loop restart (Q6's
+		// new-review gate); TEST_DEFECT rides the tester's next fix round
+		// as its directives (the allowed-to-fail / move-forward-green set,
+		// Q4's mechanic); INFRA_FAILURE takes the provider/worker recovery
+		// posture; anything else parks for the maintainer rather than
 		// guess. After entry the loop is ungated: every subsequent red
 		// goes straight to the tester below, no review or classification
 		// round in between. A timed-out suite produced no failure
@@ -1482,6 +1543,13 @@ testPhase:
 		if run.consecutiveRedRounds >= maxConsecutiveRedRounds {
 			return "", run.park(fmt.Sprintf("test phase exceeded %d consecutive red rounds; last failure inventory: %s",
 				maxConsecutiveRedRounds, result.Logs))
+		}
+		// The no-progress breaker before any relaunch (the skill-chain red
+		// above carries the same one): the same failure signature twice
+		// with no production diff parks as MISROUTED_PHASE instead of
+		// another fix or escalation round.
+		if run.misrouteBreaker(result) {
+			return "", run.misroutePark(result)
 		}
 
 		// The main loop's escalation route, same mechanic as the

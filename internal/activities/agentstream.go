@@ -1110,6 +1110,15 @@ func (w *piToolLoopWatcher) scanLine(line []byte) {
 // chooses among, declared once so the two cannot drift.
 var verdictMarkers = []string{"APPROVED", "CHANGES_REQUESTED", "NEEDS_MAINTAINER", "REBUILD"}
 
+// triageVerdicts are the typed triage markers (the entry-classification
+// contract, triage.md): the four words the classification round ends its
+// reply with, each naming what the red needs next. They are deliberately
+// outside verdictMarkers — the shared review vocabulary — and never enter
+// the repair classifier's choice set: a marker-less triage round still
+// classifies among the four shared markers, whose standing routes the
+// typed words refine.
+var triageVerdicts = []string{"TEST_DEFECT", "IMPLEMENTATION_DEFECT", "INFRA_FAILURE", "MAINTAINER_REQUIRED"}
+
 // parseReviewVerdict extracts the verdict from reviewer output: the last
 // non-empty line decides. APPROVED approves; NEEDS_MAINTAINER parks the run
 // for a maintainer; REBUILD (offered only to the test reviewer) routes the
@@ -1121,6 +1130,13 @@ var verdictMarkers = []string{"APPROVED", "CHANGES_REQUESTED", "NEEDS_MAINTAINER
 // the workflow can count marker-less exits against its strike budget; a
 // marker-less round is still a changes-requested round (the contract above
 // is unchanged), just a distinctly-counted one.
+//
+// A typed triage marker (triageVerdicts) parses as a real verdict mapped
+// onto the standing routes: IMPLEMENTATION_DEFECT is the rebuild route,
+// TEST_DEFECT the tester's changes-requested route, MAINTAINER_REQUIRED
+// the maintainer park — the naming/typing layer over the same mapping the
+// shared words carry. INFRA_FAILURE sets no standing boolean; the
+// workflow routes it to worker/provider recovery off TriageVerdict alone.
 func parseReviewVerdict(out string) ReviewResult {
 	lines := strings.Split(out, "\n")
 	for i, raw := range slices.Backward(lines) {
@@ -1133,6 +1149,14 @@ func parseReviewVerdict(out string) ReviewResult {
 				Approved:        line == "APPROVED",
 				NeedsMaintainer: line == "NEEDS_MAINTAINER",
 				Rebuild:         line == "REBUILD",
+				Comments:        strings.TrimSpace(strings.Join(lines[:i], "\n")),
+			}
+		}
+		if slices.Contains(triageVerdicts, line) {
+			return ReviewResult{
+				TriageVerdict:   line,
+				NeedsMaintainer: line == "MAINTAINER_REQUIRED",
+				Rebuild:         line == "IMPLEMENTATION_DEFECT",
 				Comments:        strings.TrimSpace(strings.Join(lines[:i], "\n")),
 			}
 		}

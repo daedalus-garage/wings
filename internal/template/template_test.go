@@ -1015,8 +1015,10 @@ func TestIsTestOnlyHandoff(t *testing.T) {
 // TestTriage pins the entry-classification prompt's render: the failing
 // suite output, the change's brief (the focus) and the producing agent's
 // reply ride in, the classification vocabulary (NOT ALLOWED / ALLOWED TO
-// FAIL) and the three-verdict contract render, and APPROVED is named only
-// to be refused — nothing approves a red suite. The optional sections drop
+// FAIL) and the typed verdict contract (TEST_DEFECT / IMPLEMENTATION_
+// DEFECT / INFRA_FAILURE / MAINTAINER_REQUIRED) render, and APPROVED is
+// named only to be refused — nothing approves a red suite. The optional
+// sections drop
 // out with their inputs: no baseline face, no reply, no logs, no section;
 // the diff embeds inline, swaps for the oversized-diff file handoff, or
 // becomes the NO-DIFF clause when the run has edited nothing. The bug
@@ -1039,7 +1041,7 @@ func TestTriage(t *testing.T) {
 		"The full diff of the change:\n\nM adder.go\n+the line",
 		"NOT ALLOWED",
 		"ALLOWED TO FAIL",
-		"REBUILD, CHANGES_REQUESTED, or NEEDS_MAINTAINER",
+		"TEST_DEFECT, IMPLEMENTATION_DEFECT, INFRA_FAILURE, or MAINTAINER_REQUIRED",
 		"APPROVED does not exist in this phase",
 	} {
 		if !strings.Contains(got, want) {

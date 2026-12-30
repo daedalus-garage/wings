@@ -2556,7 +2556,12 @@ func TestParseAgentStreamNoise(t *testing.T) {
 // APPROVED counts as changes requested, and a missing marker is flagged as
 // NoVerdict — still a changes-requested round, but one the workflow counts
 // against its strike budget. A real marker (any verdict, including
-// CHANGES_REQUESTED) is never NoVerdict.
+// CHANGES_REQUESTED) is never NoVerdict. The typed triage vocabulary
+// (triage.md's entry-classification contract) parses onto the same standing
+// routes: TEST_DEFECT is the tester's changes-requested route,
+// IMPLEMENTATION_DEFECT the dev rebuild, MAINTAINER_REQUIRED the maintainer
+// park, and INFRA_FAILURE sets no standing boolean at all — the workflow
+// routes it to worker/provider recovery off TriageVerdict alone.
 func TestParseReviewVerdict(t *testing.T) {
 	cases := []struct {
 		name            string
@@ -2566,23 +2571,36 @@ func TestParseReviewVerdict(t *testing.T) {
 		rebuild         bool
 		noVerdict       bool
 		comments        string
+		// triage is the typed triage marker the parse carries; empty on
+		// every shared-vocabulary verdict.
+		triage string
 	}{
-		{"approved", "Looks good.\nAPPROVED\n", true, false, false, false, "Looks good."},
-		{"changes requested", "Do X.\nCHANGES_REQUESTED", false, false, false, false, "Do X."},
-		{"needs maintainer", "Need a secret.\nNEEDS_MAINTAINER", false, true, false, false, "Need a secret."},
-		{"rebuild", "handler drops the error path.\nREBUILD", false, false, true, false, "handler drops the error path."},
-		{"trailing blank lines", "fine\nAPPROVED\n\n\n", true, false, false, false, "fine"},
-		{"no marker keeps whole output", "the error path is untested", false, false, false, true, "the error path is untested"},
-		{"lowercase is not approved", "fine\napproved", false, false, false, true, "fine\napproved"},
-		{"lowercase is not a maintainer halt", "fine\nneeds_maintainer", false, false, false, true, "fine\nneeds_maintainer"},
-		{"lowercase is not a rebuild", "fine\nrebuild", false, false, false, true, "fine\nrebuild"},
+		{"approved", "Looks good.\nAPPROVED\n", true, false, false, false, "Looks good.", ""},
+		{"changes requested", "Do X.\nCHANGES_REQUESTED", false, false, false, false, "Do X.", ""},
+		{"needs maintainer", "Need a secret.\nNEEDS_MAINTAINER", false, true, false, false, "Need a secret.", ""},
+		{"rebuild", "handler drops the error path.\nREBUILD", false, false, true, false, "handler drops the error path.", ""},
+		{"trailing blank lines", "fine\nAPPROVED\n\n\n", true, false, false, false, "fine", ""},
+		{"no marker keeps whole output", "the error path is untested", false, false, false, true, "the error path is untested", ""},
+		{"lowercase is not approved", "fine\napproved", false, false, false, true, "fine\napproved", ""},
+		{"lowercase is not a maintainer halt", "fine\nneeds_maintainer", false, false, false, true, "fine\nneeds_maintainer", ""},
+		{"lowercase is not a rebuild", "fine\nrebuild", false, false, false, true, "fine\nrebuild", ""},
 		// The run 01a1ff36 failure shape: the verdict word wrapped in a
 		// markdown heading is not a verdict line, whatever the word —
 		// exactly-token matching degrades it to NoVerdict (still a
 		// changes-requested round, but counted against the strike budget),
 		// with the whole output — heading included — riding back as comments.
-		{"markdown-embedded is no verdict", "the plan skips validation\n### **CHANGES_REQUESTED**:", false, false, false, true, "the plan skips validation\n### **CHANGES_REQUESTED**:"},
-		{"empty output is verdictless", "", false, false, false, true, ""},
+		{"markdown-embedded is no verdict", "the plan skips validation\n### **CHANGES_REQUESTED**:", false, false, false, true, "the plan skips validation\n### **CHANGES_REQUESTED**:", ""},
+		{"empty output is verdictless", "", false, false, false, true, "", ""},
+		// The typed triage verdicts (triage.md): exact tokens, mapped onto
+		// the standing routes with TriageVerdict carrying the word itself.
+		{"typed test defect rides the tester's route", "update the stale test.\nTEST_DEFECT", false, false, false, false, "update the stale test.", "TEST_DEFECT"},
+		{"typed implementation defect is the rebuild route", "handler drops the error path.\nIMPLEMENTATION_DEFECT", false, false, true, false, "handler drops the error path.", "IMPLEMENTATION_DEFECT"},
+		{"typed infra failure carries no standing route", "provider pool exhausted.\nINFRA_FAILURE", false, false, false, false, "provider pool exhausted.", "INFRA_FAILURE"},
+		{"typed maintainer required parks", "the intent is stated nowhere.\nMAINTAINER_REQUIRED", false, true, false, false, "the intent is stated nowhere.", "MAINTAINER_REQUIRED"},
+		// The typed word is the ending: a reply that keeps talking after the
+		// verdict word never reached its verdict — NoVerdict, the whole
+		// output riding back as comments.
+		{"typed word not ending the reply is no verdict", "TEST_DEFECT\nthe tester should fix it", false, false, false, true, "TEST_DEFECT\nthe tester should fix it", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2598,6 +2616,9 @@ func TestParseReviewVerdict(t *testing.T) {
 			}
 			if got.NoVerdict != tc.noVerdict {
 				t.Errorf("NoVerdict = %v, want %v", got.NoVerdict, tc.noVerdict)
+			}
+			if got.TriageVerdict != tc.triage {
+				t.Errorf("TriageVerdict = %q, want %q", got.TriageVerdict, tc.triage)
 			}
 			if got.Comments != tc.comments {
 				t.Errorf("Comments = %q, want %q", got.Comments, tc.comments)
