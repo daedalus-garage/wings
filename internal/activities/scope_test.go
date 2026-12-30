@@ -264,3 +264,239 @@ func TestVerifyWriteScopeActivityPlanArtifact(t *testing.T) {
 		}
 	})
 }
+
+// TestVerifyWriteScopeActivityDeletions pins the deletion face of the
+// structural write-scope gate: a Before-listed path gone from the worktree is
+// judged by the same policy as a written one and reported as Deletions, while
+// a path still present and a removal that breaches no policy yield none.
+func TestVerifyWriteScopeActivityDeletions(t *testing.T) {
+	t.Run("a before-listed test file that vanished is a frozen-path deletion", func(t *testing.T) {
+		repo := gitRepoWithCommit(t, map[string]string{
+			"main.go": "package main\n",
+		})
+		// an untracked test file that existed before the round, removed during it
+		p := filepath.Join(repo, "extra_test.go")
+		if err := os.WriteFile(p, []byte("package main\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+		res, err := VerifyWriteScopeActivity(context.Background(), ScopeCheckInput{
+			WorktreePath: repo,
+			Before:       []string{"extra_test.go"},
+			Frozen:       testFilePatterns,
+		})
+		if err != nil {
+			t.Fatalf("VerifyWriteScopeActivity: %v", err)
+		}
+		want := []string{"extra_test.go: deleted during the round — frozen path — this flow may not change it"}
+		if len(res.Deletions) != len(want) {
+			t.Fatalf("Deletions = %v, want %v", res.Deletions, want)
+		}
+		if res.Deletions[0] != want[0] {
+			t.Errorf("Deletions[0] = %q, want %q", res.Deletions[0], want[0])
+		}
+	})
+
+	t.Run("a before-listed production file vanished outside the allowed set is a deletion", func(t *testing.T) {
+		repo := gitRepoWithCommit(t, map[string]string{
+			"main.go": "package main\n",
+		})
+		p := filepath.Join(repo, "extra.go")
+		if err := os.WriteFile(p, []byte("package main\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+		// tester direction: only test files allowed; a production file is outside
+		res, err := VerifyWriteScopeActivity(context.Background(), ScopeCheckInput{
+			WorktreePath: repo,
+			Before:       []string{"extra.go"},
+			Allowed:      testFilePatterns,
+		})
+		if err != nil {
+			t.Fatalf("VerifyWriteScopeActivity: %v", err)
+		}
+		want := []string{"extra.go: deleted during the round — outside this flow's allowed paths"}
+		if len(res.Deletions) != len(want) {
+			t.Fatalf("Deletions = %v, want %v", res.Deletions, want)
+		}
+		if res.Deletions[0] != want[0] {
+			t.Errorf("Deletions[0] = %q, want %q", res.Deletions[0], want[0])
+		}
+	})
+
+	t.Run("a before-listed path still present is not a deletion", func(t *testing.T) {
+		repo := gitRepoWithCommit(t, map[string]string{
+			"main.go": "package main\n",
+		})
+		p := filepath.Join(repo, "extra.go")
+		if err := os.WriteFile(p, []byte("package main\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		res, err := VerifyWriteScopeActivity(context.Background(), ScopeCheckInput{
+			WorktreePath: repo,
+			Before:       []string{"extra.go"},
+			Frozen:       testFilePatterns,
+		})
+		if err != nil {
+			t.Fatalf("VerifyWriteScopeActivity: %v", err)
+		}
+		if len(res.Deletions) != 0 {
+			t.Errorf("Deletions = %v, want none — the before-listed path is still present", res.Deletions)
+		}
+	})
+
+	t.Run("a deletion breaching no policy yields none", func(t *testing.T) {
+		repo := gitRepoWithCommit(t, map[string]string{
+			"main.go": "package main\n",
+		})
+		p := filepath.Join(repo, "extra.go")
+		if err := os.WriteFile(p, []byte("package main\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+		// dev direction: test files frozen, nothing allowed-listed; a non-test
+		// file's removal breaches no policy
+		res, err := VerifyWriteScopeActivity(context.Background(), ScopeCheckInput{
+			WorktreePath: repo,
+			Before:       []string{"extra.go"},
+			Frozen:       testFilePatterns,
+		})
+		if err != nil {
+			t.Fatalf("VerifyWriteScopeActivity: %v", err)
+		}
+		if len(res.Deletions) != 0 {
+			t.Errorf("Deletions = %v, want none — the removal breaches no policy", res.Deletions)
+		}
+	})
+}
+
+// TestChangedFilesActivity pins the policy-free changed-path listing: untracked
+// files are listed and wings's own sandbox litter (.ai-jail, coverage.out) is
+// excluded so the gate never fails over the jail's litter.
+func TestChangedFilesActivity(t *testing.T) {
+	repo := gitRepoWithCommit(t, map[string]string{
+		"main.go": "package main\n",
+	})
+	// an untracked new file the round added
+	if err := os.WriteFile(filepath.Join(repo, "new.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// wings's own litter, excluded from the listing
+	if err := os.MkdirAll(filepath.Join(repo, ".ai-jail"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".ai-jail", "junk"), []byte("litter\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "coverage.out"), []byte("coverage\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ChangedFilesActivity(context.Background(), repo)
+	if err != nil {
+		t.Fatalf("ChangedFilesActivity: %v", err)
+	}
+	want := []string{"new.go"}
+	if len(got) != len(want) {
+		t.Fatalf("ChangedFilesActivity = %v, want %v", got, want)
+	}
+	if got[0] != want[0] {
+		t.Errorf("ChangedFilesActivity = %v, want %v", got, want)
+	}
+}
+
+// TestProductionDiffDigestActivity pins the MISROUTED_PHASE breaker's
+// evidence engine: the digest excludes test files, moves on a production
+// content change, and moves on a production deletion. An empty digest is the
+// no-evidence posture, never a match.
+func TestProductionDiffDigestActivity(t *testing.T) {
+	t.Run("unchanged when only a test file changes", func(t *testing.T) {
+		repo := gitRepoWithCommit(t, map[string]string{
+			"main.go":   "package main\n",
+			"a_test.go": "package main\n",
+		})
+		if err := os.WriteFile(filepath.Join(repo, "a_test.go"), []byte("package main\n// v1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		d1, err := ProductionDiffDigestActivity(context.Background(), ProdDiffDigestInput{
+			WorktreePath: repo,
+			Exclude:      testFilePatterns,
+		})
+		if err != nil {
+			t.Fatalf("ProductionDiffDigestActivity: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "a_test.go"), []byte("package main\n// v2\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		d2, err := ProductionDiffDigestActivity(context.Background(), ProdDiffDigestInput{
+			WorktreePath: repo,
+			Exclude:      testFilePatterns,
+		})
+		if err != nil {
+			t.Fatalf("ProductionDiffDigestActivity: %v", err)
+		}
+		if d1 != d2 {
+			t.Errorf("digest = %q, want unchanged across test-file-only edits", d1)
+		}
+		if d1 == "" {
+			t.Error("digest is empty; an empty digest is the no-evidence posture, not a match")
+		}
+	})
+
+	t.Run("moves on a production content change", func(t *testing.T) {
+		repo := gitRepoWithCommit(t, map[string]string{
+			"main.go": "package main\n// v1\n",
+		})
+		d1, err := ProductionDiffDigestActivity(context.Background(), ProdDiffDigestInput{
+			WorktreePath: repo,
+			Exclude:      testFilePatterns,
+		})
+		if err != nil {
+			t.Fatalf("ProductionDiffDigestActivity: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main\n// v2\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		d2, err := ProductionDiffDigestActivity(context.Background(), ProdDiffDigestInput{
+			WorktreePath: repo,
+			Exclude:      testFilePatterns,
+		})
+		if err != nil {
+			t.Fatalf("ProductionDiffDigestActivity: %v", err)
+		}
+		if d1 == d2 {
+			t.Errorf("digest = %q, want it to move on a production content change", d1)
+		}
+	})
+
+	t.Run("moves on a production deletion", func(t *testing.T) {
+		repo := gitRepoWithCommit(t, map[string]string{
+			"main.go": "package main\n",
+		})
+		d1, err := ProductionDiffDigestActivity(context.Background(), ProdDiffDigestInput{
+			WorktreePath: repo,
+			Exclude:      testFilePatterns,
+		})
+		if err != nil {
+			t.Fatalf("ProductionDiffDigestActivity: %v", err)
+		}
+		if err := os.Remove(filepath.Join(repo, "main.go")); err != nil {
+			t.Fatal(err)
+		}
+		d2, err := ProductionDiffDigestActivity(context.Background(), ProdDiffDigestInput{
+			WorktreePath: repo,
+			Exclude:      testFilePatterns,
+		})
+		if err != nil {
+			t.Fatalf("ProductionDiffDigestActivity: %v", err)
+		}
+		if d1 == d2 {
+			t.Errorf("digest = %q, want it to move on a production deletion", d1)
+		}
+	})
+}
