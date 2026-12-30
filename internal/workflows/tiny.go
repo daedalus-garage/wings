@@ -690,10 +690,10 @@ func (r *pipelineRun) tinyScopeCheck(st template.TinySubtask, index, total int) 
 	allowed := make([]string, 0, len(r.tinyScopeAccepted)+len(st.TargetFiles)+len(r.input.AllowedPaths)+1)
 	allowed = append(allowed, r.tinyScopeAccepted...)
 	allowed = append(allowed, st.TargetFiles...)
-	allowed = append(allowed, tinyPlanArtifactPath)
 	if index == total {
 		allowed = append(allowed, r.input.AllowedPaths...)
 	}
+	allowed = append(allowed, tinyPlanArtifactPath)
 	return r.checkWriteScopeIn(allowed, r.input.FrozenPaths,
 		fmt.Sprintf("tiny subtask %d left its write scope — its target files plus every earlier accepted sub-task's — and stripping files silently is not an option", st.ID))
 }
