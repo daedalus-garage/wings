@@ -121,23 +121,12 @@ New `plannerEnv(env, role)` in provider_failover.go applies `TinyPlanner*` to `R
 
 `reviewerEnv()` chain: `provider.reviewer` → serving (`provider`). For `RoleFinalReview`, `TinyFinalReviewEnv` gates: true/unset → reviewer chain applies; false → serving only.
 
-## Open gaps
+## Decisions
 
-### Q1: Planner scope — plan round only, or all tiny dev rounds?
-
-Decided: A — plan round only (`tiny-plan` step). Parse/step/fix keep inheriting `dev:` → serving.
-
-### Q2: `provider.reviewer` struct shape — minimal {url,key,model}
-
-Decided: A — minimal struct, no speculative fields.
-
-### Q3: Fallback target for url/key — provider.url/provider.key
-
-Decided: A — consistent across all three groups.
-
-### Q4: `tiny.final_review` type — `*bool`
-
-Decided: A — nil=unset→true, explicit false=off.
+- Planner scope: the planner override applies to the `tiny-plan` step only; parse/step/fix keep inheriting `dev:` → serving.
+- `provider.reviewer` struct shape: minimal `{url, key, model}` — no speculative fields.
+- Fallback target for url/key: `provider.url`/`provider.key`, consistent across all three override groups.
+- `tiny.final_review` type: `*bool` — nil = unset → true, explicit false = off.
 
 ## Execution-ready handoff
 

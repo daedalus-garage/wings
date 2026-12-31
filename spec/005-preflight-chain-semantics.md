@@ -1,6 +1,6 @@
 # Spec 005: preflight failure stop + dependency chain release semantics
 
-Status: decided; execution-ready. Companion task: labyrinth #272 `fix-preflight-chain-semantics` (filed). Rulings stamped by the maintainer 2026-12-23 across the filing session and this design session; the stamp log at the bottom is the sequence, and the latest stamp wins where earlier text disagrees.
+Status: decided; execution-ready. Rulings recorded by the maintainer 2026-12-23; where earlier text disagrees, the Decisions section's later entries win.
 
 ## Overview
 
@@ -23,14 +23,14 @@ Temporal note (why Canceled): `WorkflowExecutionStatusUnspecified` is the enum's
 
 Precedence: the CLI arg, when present, overrides the config's per-state keys (the `--dep-force`-overrides-everything posture, renamed). The existing `*bool` config fields already carry the tri-state (nil = unset).
 
-## Stamped rulings (2026-12-23, final shape)
+## Decisions (2026-12-23, final shape)
 
 1. Preflight red baseline (no `--skip-preflight`, non-test-only) stops the run: cancel error → Temporal Canceled, WingsStatus `canceled`, reason text naming the preflight failure. The suite-runner-missing park (`pipeline.go:1427`) is a resolution failure, not a failed test — it stays a park. `--skip-preflight` and the test-only flow's red-baseline openings unchanged.
 2. Child stop face: the gate's break paths (`run.go:2253-2263`) become the canceled stop — Temporal Canceled, WingsStatus `canceled` — instead of the raw "chain is broken" workflow failure. They fire for an explicit skip=false refusal, a vanished dependency id, and an empty fallback branch. Infrastructure errors (`maxConsecutiveTimeouts`, `run.go:2275`) stay raw failures.
 3. One shared WingsStatus value `canceled` for both faces (`StatusCanceled RunStatus = "canceled"`, `pipeline.go:494-513`); the reason text tells the faces apart, not the vocabulary.
 4. Release defaults true (skip=true by default): every stopped parent state releases onto `fallback_branch` with no flag required. Explicit false is allowed and is the only refusal path besides the structural ones.
 5. Uniform verb `skip` across arg and config: config keys unchanged; the CLI arg renames `--dep-force` → `--dep-skip` (clean-break, no alias). Setting true anywhere is identical to the default.
-6. Superseded (filing session): the parent-side `--dep-continue` mechanism (flag, `WingsDependsRelease` search attribute, probe allowance read) is not built — the release decision lives entirely in `dependencyReleases` over the tri-state knob; no probe change, no new search attribute.
+6. Superseded: the parent-side `--dep-continue` mechanism (flag, `WingsDependsRelease` search attribute, probe allowance read) is not built — the release decision lives entirely in `dependencyReleases` over the tri-state knob; no probe change, no new search attribute.
 
 ## File map — before/after
 
@@ -43,12 +43,6 @@ Precedence: the CLI arg, when present, overrides the config's per-state keys (th
 - `wings continue` — verify the continue classification accepts the canceled stop faces (`help.go:292` lists the stopped faces continue releases past; a preflight stop has no work to preserve — it fires before any worktree/branch/round) and extend if needed.
 - `internal/activities/depends.go` — unchanged (no probe change).
 - Labyrinth stamping (`run.go:708`, fail-open): the round reports what the canceled faces stamp in its reply; no new labyrinth state, no new stamps without a ruling.
-
-## Stamp log
-
-1. Filing session (task #272): preflight stop + parent-break canceled faces; parent-side `--dep-continue` arg; open question on the child-side args' fate.
-2. Maintainer: true default — release defaults on, args set true, no opt-out. Parent-side mechanism dropped as moot; Q1 dissolved.
-3. Maintainer (this stamp): uniform verb `skip`; explicit `skip=false` allowed as the opt-out (updates stamp 2's "no opt-out"); CLI arg renames to `--dep-skip`; config keys keep their skip verb. Q2 resolved: none of its A/B/C — the verb conflict dissolves by adopting one verb with both faces exposed.
 
 ## Execution handoff
 

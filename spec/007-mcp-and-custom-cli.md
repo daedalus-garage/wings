@@ -1,6 +1,6 @@
 # Spec 007: MCP server and custom CLI support in jailed rounds
 
-Status: design session open — Q1–Q5 below are undecided. This design reuses the `ai_jail:` config surface; the package relay nests `ai_jail.package_relay` under it.
+Status: design open — the decisions below are the proposed direction, not yet confirmed. This design reuses the `ai_jail:` config surface; the package relay nests `ai_jail.package_relay` under it.
 
 This doc is the design record for how Wings could let a jailed agent reach an MCP server (e.g. Playwright's `@playwright/mcp`, stdio or HTTP/SSE) and how a custom CLI could be admitted to the jail. No code is touched in this session.
 
@@ -31,8 +31,8 @@ In scope:
 
 Out of scope (decline, do not build):
 
-- Arbitrary operator-supplied command as the jailed agent (`agent: custom` + `agent.command`) — an arbitrary CLI may not honor Wings's pre-approved headless flags (`--dangerously-skip-permissions`, etc.), breaking the jail's permission model. A new agent CLI is its own task per CLI.
-- Per-agent native MCP staging for every agent — that's agent-specific surface that should be added one agent at a time as separate tasks.
+- Arbitrary operator-supplied command as the jailed agent (`agent: custom` + `agent.command`) — an arbitrary CLI may not honor Wings's pre-approved headless flags (`--dangerously-skip-permissions`, etc.), breaking the jail's permission model. A new agent CLI is admitted as its own probed case, one CLI at a time.
+- Per-agent native MCP staging for every agent — that's agent-specific surface that should be added one agent at a time as separate efforts.
 - ai-jail's own repository-policy machinery (`--init`) — Wings keeps `--no-save-config` and composes grants on argv.
 
 ## Before / after file map
@@ -45,91 +45,19 @@ Out of scope (decline, do not build):
 | `internal/activities/jailed.go` (`runJailedRoundFolders`) | Appends `--allow-host`/`--allow-private-host`/`--forward-port` per derived egress, then mounts, then `--` + agent argv. | MCP grants flow through the same derivation — no new argv block; MCP servers are just egress hosts/ports/mounts. |
 | `cmd/wings/help.go` + `USAGE.md` + `config-example.yaml` | Document `agent` options, `ai_jail` (planned). | Document `mcp:` section, Playwright example, MCP ≠ agent CLI. |
 
-## Trio lens justification
+## Rationale
 
 - Stability: no new egress mechanism — MCP grants reuse `jailEgressHosts` (loopback→`--forward-port`, private→`--allow-private-host`, public→`--allow-host`) and the `ai_jail.mounts` surface. One declaration surface (`mcp:`), one grant path.
 - Quality: ports/mounts validated at worker start; a malformed MCP URL fails worker start (fail closed), not a silent mid-round degradation. Credentials never enter argv/logs/history (MCP servers typically carry no secret; if they do, the operator passes it via existing secret channels, not the `mcp:` section).
 - Experience: forensics read one config key (`mcp.servers.<name>`) and one grant to know why an MCP call failed; no per-agent branching in the shared mechanism.
 
-## Open gaps (Q&A)
+## Decisions (proposed)
 
-### Q1: MCP declaration surface — where do MCP servers get declared?
-
-The config needs a place to name MCP servers so Wings can derive their ports/mounts/hosts as jail grants.
-
-Options:
-
-- A: New top-level `mcp:` config section — `mcp.servers.<name>.url` (HTTP/SSE) or `.command` (stdio), typed and validated, read once at worker start. Reuses `jailEgressHosts` for classification and the `ai_jail` `forward_ports`/`mounts`/`allow_*` fields as the grant sink.
-- B: Extend the `ai_jail:` section with an `mcp_servers` sub-surface — but `ai_jail` is egress/fs only (hosts, ports, mounts, denies); MCP also carries stdio-vs-http semantics and a runtime identity, which overloads an egress-only model.
-- C: Per-agent native only — codex already declares MCP in its mounted `config.toml`; Wings does nothing new for other agents. Status quo plus nothing.
-
-Recommendation: A — a dedicated `mcp:` section keeps MCP as its own concern, reuses the existing port/egress/mount pipeline without overloading `ai_jail`, and is one place to declare any MCP server regardless of agent. Trio: stability (one surface, no duplicated logic), quality (typed, validated at start), experience (single declaration point).
-
-- Answer:
-
-### Q2: Which jailed agents get MCP support?
-
-MCP support could be universal or incremental.
-
-Options:
-
-- A: codex only — status quo; codex reads its own mounted `config.toml`, Wings forwards its ports. No change for any other agent.
-- B: All jailed agents universally — generic port forwarding + runtime mount + per-agent native MCP staging for claude, opencode, pi, hands, codex. Large, agent-specific surface; speculative.
-- C: Generic mechanism first, codex already works — add worker-start port derivation + generic `--forward-port`/`--rw-map` grants so *any* jailed round whose agent knows how to reach a loopback MCP server can reach it; per-agent native staging (e.g. claude's MCP config file) added later as separate per-agent tasks.
-
-Recommendation: C — don't boil the ocean. codex already works via its own config. The shared piece (ports, mounts, egress) is agent-agnostic and benefits every agent that can natively speak MCP; per-agent staging follows one agent at a time. Trio: stability (no per-agent surface added speculatively), quality (ports work for all agents equally), experience (bounded, incremental).
-
-- Answer:
-
-### Q3: Mounting the MCP runtime (e.g. node for Playwright) into jail
-
-`@playwright/mcp` needs `node` + the npm package tree inside the sandbox; without it the jailed process dies with `env: 'node': No such file or directory` (the pi failure mode, `jailed.go:343`).
-
-Options:
-
-- A: Operator mounts the runtime via `ai_jail.mounts` (rw-map of the node/npx tree into the jail). Reuses existing increment machinery, zero new Wings logic.
-- B: Wings auto-resolves and mounts the MCP runtime (LookPath node, EvalSymlinks, walk up to a managed root) — mirrors `piJailMounts` / `aiderJailMounts` resolution logic, agent/toolchain-specific.
-- C: Not Wings's job — the agent brings its own runtime; the jail's blank-slated PATH means it won't be found unless mounted, so this fails in practice without (A) or (B).
-
-Recommendation: A — reuse the `ai_jail.mounts` surface. The operator knows what runtime their MCP server needs; Wings already mounts runtimes (pi's node tree, aider's venv). Zero new resolution logic. Trio: stability (reuses ai_jail), quality (typed, source+dest identical), experience (operator controls, no magic).
-
-- Answer:
-
-### Q4: Custom CLI — is there an "arbitrary command as the jailed agent" path?
-
-Playwright MCP is a tool *server*, not an agent. But the broader question: can Wings run an arbitrary operator-supplied CLI inside the jail?
-
-Options:
-
-- A: Not supported — `jailedAgentCLI` stays a closed switch. Adding a new agent CLI is its own task per CLI (flags, output mode, resume, mounts). MCP server ≠ agent CLI, clearly separated.
-- B: `agent: custom` + `agent.command` — Wings runs the operator's command inside the jail, pre-approving via headless flags. Breaks the trust model: an arbitrary CLI need not honor `--dangerously-skip-permissions`, so the jail's permission boundary is not actually enforced.
-- C: Support only CLI's that have been probed and added as cases (the current model, extended case-by-case).
-
-Recommendation: A — keep MCP and agent-CLI concerns separate. MCP is a server the agent dials; the agent stays one of the closed set. An arbitrary-command surface is a trust-boundary decision that belongs to its own task, not this one. Trio: stability (no arbitrary-command surface to maintain), quality (jail permission model intact), experience (clear mental model: MCP server vs agent CLI).
-
-- Answer:
-
-### Q5: How does this design layer onto the `ai_jail` surface?
-
-The `ai_jail:` surface is the generic per-project jail increment (egress hosts/ports/mounts/denies); the package relay nests `ai_jail.package_relay` under it. MCP grants (ports, mounts, hosts) would flow into the same `ai_jail:` sink.
-
-Options:
-
-- A: `mcp:` section declares MCP servers; Wings translates them into `ai_jail:`-style grants (forward_ports, mounts, allow_private_hosts/allow_hosts) applied by the existing jail composers. `ai_jail:` stays the single grant sink; `package_relay` and MCP both nest under it as separate sub-surfaces.
-- B: `mcp:` section writes grants directly to the jail argv, bypassing `ai_jail:` — a second grant mechanism, duplicating `jailEgressHosts` and `FolderMounts`.
-- C: `mcp:` section folds into `ai_jail:` entirely (no separate `mcp:` section); operators write MCP servers as `forward_ports`/`mounts`/`allow_hosts` entries manually.
-
-Recommendation: A — `mcp:` is the MCP-specific declaration; `ai_jail:` is the single grant sink both the package relay and MCP compose into. No second mechanism, no duplicated egress logic. Trio: stability (one sink), quality (typed declaration + typed grant), experience (operators declare MCP servers in `mcp:`, not raw port/mount numbers).
-
-- Answer:
-
-## Decision record (to be filled as gaps are decided)
-
-*None yet — all of Q1–Q5 are open.*
-
-## Execution handoff (to be filled once Q1–Q5 are answered)
-
-Once every gap above is answered, this doc becomes the implementation plan:
+- Declaration surface: a dedicated top-level `mcp:` config section — `mcp.servers.<name>.url` (HTTP/SSE) or `.command` (stdio), typed, validated once at worker start; classification reuses `jailEgressHosts` and the grants flow into the `ai_jail` `forward_ports`/`mounts`/`allow_*` fields. Declined: extending `ai_jail:` with an `mcp_servers` sub-surface (overloads an egress-only model with stdio-vs-http semantics and runtime identity); per-agent native declarations only (leaves every non-codex agent unserved).
+- Agent coverage: generic mechanism first — worker-start port derivation plus generic `--forward-port`/`--rw-map` grants any jailed round can consume; codex already works natively via its mounted `config.toml`; per-agent native staging (e.g. claude's MCP config file) follows one agent at a time. Declined: codex-only (status quo, no shared benefit); universal per-agent staging for all jailed agents (large, speculative, agent-specific surface).
+- Runtime mounting: the operator mounts the MCP runtime (e.g. the node/npx tree for `@playwright/mcp`) via the `ai_jail.mounts` surface, rw-map — zero new wings resolution logic. Without it the jailed process dies with `env: 'node': No such file or directory` (the pi failure mode). Declined: wings auto-resolving and mounting the toolchain (LookPath/EvalSymlinks walk duplicating the `piJailMounts`/`aiderJailMounts` resolution logic, agent/toolchain-specific); relying on the agent's own runtime (the jail's blank-slated PATH means it is never found).
+- Custom CLI: not supported — `jailedAgentCLI` stays a closed switch; a new agent CLI is admitted as its own probed case (flags, output mode, resume, mounts), one at a time. MCP server ≠ agent CLI: Playwright MCP is a tool server the agent dials, not a replacement for the jailed agent CLI. Declined: `agent: custom` + `agent.command` (an arbitrary CLI need not honor the pre-approved headless flags like `--dangerously-skip-permissions`, so the jail's permission boundary is not actually enforced).
+- Layering: `mcp:` is the MCP-specific declaration surface; wings translates its servers into `ai_jail:`-style grants applied by the existing jail composers. `ai_jail:` stays the single grant sink — the package relay and MCP both nest under it as separate sub-surfaces. Declined: writing grants directly to jail argv, bypassing `ai_jail:` (a second grant mechanism duplicating `jailEgressHosts` and `FolderMounts`); folding `mcp:` into `ai_jail:` entirely (operators would hand-write raw port/mount/host entries instead of declaring servers).
 
 1. `internal/config/config.go` — add typed, validated `mcp:` section; validation at `Config.validate`.
 2. `internal/activities/jailed.go` — generalize MCP port/egress derivation (reuse `jailEgressHosts`); no new argv block.

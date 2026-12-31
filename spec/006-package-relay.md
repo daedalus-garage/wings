@@ -1,6 +1,6 @@
 # Spec 006: package relay for jailed dev rounds
 
-Status: design complete — Q1–Q5 answered by the maintainer (Q4 trio-choice, Q5 sequencing, both stamped below). This doc is the feature description.
+Status: design complete — decided. This doc is the feature description.
 
 ## Overview
 
@@ -8,15 +8,14 @@ Jailed dev rounds need a bounded, config-driven path to fetch dependencies (Go m
 
 Alongside the relay, dependency provisioning is run-local: the jailed agent may create or update the repository's native vendor tree or dependency cache inside the worktree, and later jailed, reviewer, and test activities observe that state for free (same worktree). Wings never silently commits generated dependency artifacts and never rewrites dependency manifests — project-specific vendoring commands stay the project's native commands, and the wings mechanism stays package-manager agnostic.
 
-## Stamped rulings (from Q&A session)
+## Decisions
 
-Q1: relay config key → `ai_jail.package_relay`, nested under the existing `ai_jail` model, typed and validated. Hard prerequisite (Q5): the `ai_jail:` section lands first — it does not exist in the tree until that landing.
-Q2: relay-unreachable behavior → fail fast with a named error (`errPackageRelayUnreachable`) surfaced in round stderr/review comments; no silent degradation.
-Q3: relay scope → dev rounds + test-dev rounds only; reviewer rounds carry no grants by design; hands rounds out of scope. Re-stamped 2026-12-29 (Q4 trio-choice): the relay stages through its own role-scoped path under `ai_jail.package_relay`, structurally separate from the `JailOverrides` grant increment — the uniform-increment ruling (every jailed round, no role checks) stays intact for grants; the relay's narrower scope is inherent to its own staging path, not a role check in the grant mapping. Least privilege: reviewer and hands rounds never carry package-registry egress.
-Q4 (2026-12-29, trio-choice winner A): round scope confirmed as Q3's dev + test-dev only against the uniform-grant posture and a reviewer+hands relay wording — market practice backs role-scoped egress (build stages fetch dependencies; review stages do not).
-Q5 (2026-12-29, A): hard sequencing — the `ai_jail:` section lands first; the relay builds strictly on the landed section and reuses its submit-time fail-fast validation machinery. No relay-side bootstrapping of the section.
+- Relay config key: `ai_jail.package_relay`, nested under the existing `ai_jail` model, typed and validated. Hard prerequisite: the `ai_jail:` section lands first — it does not exist in the tree until that landing.
+- Relay-unreachable behavior: fail fast with a named error (`errPackageRelayUnreachable`) surfaced in round stderr/review comments; no silent degradation.
+- Relay scope: dev rounds + test-dev rounds only; reviewer rounds carry no grants by design; hands rounds out of scope. The relay stages through its own role-scoped path under `ai_jail.package_relay`, structurally separate from the `JailOverrides` grant increment — the uniform-increment ruling (every jailed round, no role checks) stays intact for grants; the relay's narrower scope is inherent to its own staging path, not a role check in the grant mapping. Least privilege: reviewer and hands rounds never carry package-registry egress (confirmed 2026-12-29 against the uniform-grant posture; market practice backs role-scoped egress — build stages fetch dependencies, review stages do not).
+- Sequencing (2026-12-29): the `ai_jail:` section lands first; the relay builds strictly on the landed section and reuses its submit-time fail-fast validation machinery. No relay-side bootstrapping of the section.
 
-## Trio lens justification
+## Rationale
 
 - Stability: one relay setting under `ai_jail`, one egress derivation path reused, no per-language branches — no second mechanism, no duplicated logic.
 - Quality: fail-fast named error on relay-down; relay-deployment controls destination allowlisting; credentials never enter history/argv/logs/config. The relay host/port joins the same filtered-egress derivation used for dev and test-dev rounds — explicit port preserved where the installed ai-jail contract supports it, no second ad-hoc host allowlist; provider, metrics, loopback, and operator grants unchanged.
@@ -31,29 +30,9 @@ Go, Flutter/Dart, JavaScript/TypeScript, Python, and Rust. Acceptance demonstrat
 - `internal/config/config.go` — before: no package-relay setting; after: typed, validated `ai_jail.package_relay` setting under the landed `ai_jail` model (prerequisite), validated URL, fail-closed default.
 - `config-example.yaml` — before: no relay docs; after: documents `ai_jail.package_relay` security posture for Go (`GOPROXY`), Python (`PIP_INDEX_URL`), JS/TS (npm registry), Rust (`CARGO_REGISTRY`), Flutter/Dart (`PUB_HOSTED_URL`), plus the warning that host-side relay deployment is an operational prerequisite.
 - `internal/activities/jailed.go` — before: no relay staging in jail composers; after: derive and stage per-ecosystem proxy env vars from `ai_jail.package_relay` for dev and test-dev jailed rounds only; the relay host/port joins the same filtered-egress derivation (no second allowlist); reviewer jailed rounds unchanged (no grants); relay-down fail-fast error before launch.
-- `internal/activities/handsserve.go` — before: no relay; after: **no change** — hands rounds out of scope per Q3.
+- `internal/activities/handsserve.go` — before: no relay; after: **no change** — hands rounds out of scope.
 - `USAGE.md` — before: no package-relay docs; after: config docs plus working Go and Flutter examples showing package fetching from inside ai-jail through the relay, vendored/cached paths, and the bounded-network posture.
 - Tests — before: no relay tests; after: config parsing/validation, secret non-propagation (credentials never in history/argv/logs/config), normal-round and dev-round relay argv/environment composition, no-relay behavior, malformed relay behavior (fails closed), explicit relay ports, preservation of existing provider/metrics egress, relay-down fail-fast.
-
-## Q&A record (decided, no residue)
-
-### Q1: Relay config key shape → A
-
-Nested under `ai_jail.package_relay` — typed, validated setting under the existing model. Reuses the `ai_jail` per-project jail customization surface; no competing egress config.
-
-- Answer: A
-
-### Q2: Relay-unreachable behavior → A
-
-Fail fast with a named error (`errPackageRelayUnreachable`), surfaced in the round's stderr and review comments. No silent degradation.
-
-- Answer: A
-
-### Q3: Relay scope → dev rounds + test-dev rounds only
-
-Relayer staged for dev and test-dev jailed rounds; reviewer rounds carry no grants by design; hands rounds out of scope.
-
-- Answer: dev rounds + test-dev rounds only; reviewer and hands rounds unchanged
 
 ## Execution handoff
 
@@ -65,7 +44,3 @@ Dispatch order: the `ai_jail:` section lands first, then the relay. Ordered step
 4. Tests: config parsing/validation, secret non-propagation, argv/env composition for dev-round relay, no-relay behavior, malformed relay fails closed, explicit relay ports, preservation of existing provider/metrics egress, relay-down fail-fast.
 5. `USAGE.md`: working Go and Flutter examples; vendored/cached paths; bounded-network posture.
 6. `go build -o /dev/null ./...` then `TMPDIR=/tmp go test ./...` (targeted: `./internal/config/... ./internal/activities/...`).
-
-## Immediate parallel action (operational, zero code)
-
-Status: continuation — the code fix for the parked run `wings-eyes-metric` has landed on branch `aborted/issue-eyes-metric` (type conversions: `DashboardSection.Items` is `[]DashboardSectionItem`, not `[]string`; `go build -o /dev/null ./...` and `go test ./...` are green). Recheck: host-side `go get github.com/daedalus-garage/eyes@v0.0.2` (or `go mod tidy`) at the repo root where egress is granted, touching nothing else, then `TMPDIR=/tmp go test ./...`, then re-run the pipeline. This is separate from spec 006 and does not depend on the relay being built.
