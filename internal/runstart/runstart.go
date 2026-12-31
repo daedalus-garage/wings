@@ -61,7 +61,21 @@ var Registry = map[string]workflows.Flow{
 	"refactor": {Fn: workflows.RefactorWorkflow,
 		FrozenPaths: activities.TestPathPatterns},
 	"bug-fix": {Fn: workflows.BugFixWorkflow},
+	// grade is not a task flow: it judges a closed run's quality (the
+	// two-judge grade deliberation, workflows.GradeWorkflow) and never
+	// appears in the New-Task dropdown — selection is the dedicated
+	// `wings grade <workflow-id>` subcommand only. Its write scope is
+	// unrestricted because it writes no deliverable: the evidence pack and
+	// the judges' rounds live in the git-excluded scratch dir of the grade
+	// run's own worktree, and the flow skips finalize entirely.
+	"grade": {Fn: workflows.GradeWorkflow},
 }
+
+// GradeWorkflowName is the registry name of the grade flow — the string
+// `wings grade` submits under and the flow segment of a grade run's
+// workflow id ("<queue>-grade-<target-id>", Start's generic flow-scoped
+// derivation).
+const GradeWorkflowName = "grade"
 
 // DefaultWorkflow is the flow a submission without an explicit choice
 // runs: the CLI's unset -w and the form's "default" dropdown option both
@@ -530,6 +544,107 @@ func Start(cfg config.Config, req Request) (Run, error) {
 		return Run{}, fmt.Errorf("start workflow: %w", err)
 	}
 	return Run{WorkflowID: run.GetID(), RunID: run.GetRunID()}, nil
+}
+
+// ErrGradeTargetNotFound marks a `wings grade` target naming no execution
+// — the CLI turns it into the check-`wings list` usage screen, the same
+// split PreflightDependency's ErrDependencyNotFound takes.
+var ErrGradeTargetNotFound = errors.New("grade target not found")
+
+// gradeTargetInput mirrors the pipeline input the grade target's started
+// event carries — only the fields the grade submit needs. workflows cannot
+// be imported here (the registry cycle runs the other way), so the shapes
+// are mirrored by hand the same way every payload decode across this seam
+// is; JSON decode ignores the rest, so the mirror stays honest across
+// input evolution.
+type gradeTargetInput struct {
+	RepoPath string
+	IssueID  string
+	Flow     string
+}
+
+// StartGrade submits a grade run for one existing run: the two-judge
+// quality deliberation over the target's evidence (workflows.
+// GradeWorkflow). The target is addressed by its workflow id — the id
+// `wings list` shows. Unknown or malformed ids are rejected here, before
+// anything is submitted; a grade run itself is refused as a target (its
+// deliverable is a grade — there is nothing to judge). The grade run
+// lands on the target's own task queue (the workers holding the target's
+// repo state and provider environment serve it), whatever config the
+// operator invoked with — cfg is a value copy, so retargeting it here
+// never writes back to the caller. The grade run's id derives the generic
+// flow-scoped way ("<queue>-grade-<target-id>"), and its input carries the
+// target id verbatim as IssueID and the target's recorded repo path as
+// RepoPath — the repo the evidence walk and the grade worktree need. No
+// dependency chain, no preflight, no folder grants: a grade reads and
+// judges, it changes nothing.
+func StartGrade(cfg config.Config, targetID string, warn io.Writer) (Run, error) {
+	targetID = strings.TrimSpace(targetID)
+	if err := IssueIDGate(targetID); err != nil {
+		return Run{}, fmt.Errorf("grade target %q: %w — the id is a workflow id, as `wings list` shows it", targetID, err)
+	}
+	c, err := NewClient(cfg)
+	if err != nil {
+		return Run{}, err
+	}
+	defer c.Close()
+	resp, err := c.DescribeWorkflowExecution(context.Background(), targetID, "")
+	if err != nil {
+		var notFound *serviceerror.NotFound
+		if errors.As(err, &notFound) {
+			return Run{}, fmt.Errorf("%w: %s — check the id against \"wings list\"", ErrGradeTargetNotFound, targetID)
+		}
+		return Run{}, fmt.Errorf("describe workflow %s: %w", targetID, err)
+	}
+	info := resp.GetWorkflowExecutionInfo()
+	queue := info.GetTaskQueue()
+	if queue == "" {
+		return Run{}, fmt.Errorf("workflow %s: its execution carries no task queue — nothing to grade it on", targetID)
+	}
+	// The target's own input: the repo path the grade run works in, and
+	// the flow face that refuses grade-on-grade. The latest execution's
+	// history is enough — a continued session's repo path cannot change
+	// between links (the worktree is recreated in the same repo).
+	target := gradeTargetInput{}
+	iter := c.GetWorkflowHistory(context.Background(),
+		info.GetExecution().GetWorkflowId(), info.GetExecution().GetRunId(),
+		false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	for iter.HasNext() {
+		ev, err := iter.Next()
+		if err != nil {
+			return Run{}, fmt.Errorf("read history of %s: %w", targetID, err)
+		}
+		if att := ev.GetWorkflowExecutionStartedEventAttributes(); att != nil {
+			if ps := att.GetInput().GetPayloads(); len(ps) > 0 {
+				if err := converter.GetDefaultDataConverter().FromPayload(ps[0], &target); err != nil {
+					return Run{}, fmt.Errorf("decode input of %s: %w", targetID, err)
+				}
+			}
+			break
+		}
+	}
+	if target.RepoPath == "" {
+		return Run{}, fmt.Errorf("workflow %s: its history carries no repo path — its input predates the field, and there is nothing to grade against", targetID)
+	}
+	if target.Flow == GradeWorkflowName {
+		return Run{}, fmt.Errorf("workflow %s is itself a grade run — a grade judges a run's work, and this one delivered a grade, not a diff", targetID)
+	}
+	// The grade run serves on the target's queue — the value-copy
+	// retarget Start's dependency fallback already established as the
+	// pattern for submit-time queue resolution.
+	cfg.Temporal.TaskQueue = queue
+	return Start(cfg, Request{
+		WorkflowName: GradeWorkflowName,
+		RepoPath:     target.RepoPath,
+		// The target id verbatim: the grade flow's evidence walk reads the
+		// run under judgment from exactly this field, and the workflow id
+		// derivation scopes it into "<queue>-grade-<target-id>".
+		IssueID: targetID,
+		// The grade submit is never asked about a dirty tree: it writes
+		// nothing to the repo, and the worktree it creates is throwaway.
+		DirtyOK: true,
+		Warn:    warn,
+	})
 }
 
 // scopeFolderGrants splits a run's folder grants against the repo root, at

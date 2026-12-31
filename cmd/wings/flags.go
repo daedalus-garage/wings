@@ -456,12 +456,13 @@ parse:
 		return f, nil, errors.New("-a/--append only applies to run")
 	}
 	// And -d/--detach: it shapes the invoking process's own wait — a fresh
-	// run's block-until-finish and a continue's. Append mode returns after
-	// folding its prompt in regardless; attach is the reconnect half of
-	// `run -d` — blocking is its whole purpose, so -d has nothing to shape
-	// there — and no other command blocks on a pipeline at all.
-	if f.detach && len(rest) > 0 && ((rest[0] != "run" && rest[0] != "fly" && rest[0] != "continue" && rest[0] != "mend") || f.appendID != "") {
-		return f, nil, errors.New("-d/--detach only applies to a fresh run and continue")
+	// run's block-until-finish, a continue's or mend's, and a grade's
+	// (gradePipeline blocks via awaitPipeline unless detached). Append mode
+	// returns after folding its prompt in regardless; attach is the reconnect
+	// half of `run -d` — blocking is its whole purpose, so -d has nothing to
+	// shape there — and no other command blocks on a pipeline at all.
+	if f.detach && len(rest) > 0 && ((rest[0] != "run" && rest[0] != "fly" && rest[0] != "continue" && rest[0] != "mend" && rest[0] != "grade") || f.appendID != "") {
+		return f, nil, errors.New("-d/--detach only applies to a fresh run, continue, mend, and grade")
 	}
 	// Likewise --skip-preflight: the gate decision is made once, at the
 	// fresh run's start (the workflow input carries it), so only a fresh

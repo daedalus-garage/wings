@@ -323,6 +323,29 @@ type ReviewInput struct {
 	// submit (PipelineInput.Jail). Reviewer rounds receive the grants but
 	// stage no package relay (relay scope is dev + test-dev only).
 	Jail *config.JailOverrides
+	// GradeJudge marks the grade flow's judge round: the round renders
+	// the grade-judge prompt (template.GradeJudge) instead of any review
+	// framing. No diff is collected (the evidence pack plays the diff's
+	// role, handed off as a file below), the blind detector and the diff
+	// digest are skipped, and the verdict vocabulary does not exist here:
+	// parseReviewVerdict and its repair layer never run, and the
+	// workflow parses the half-step score from the reply's SCORE marker
+	// (activities.ParseGradeScore) instead. The session machinery,
+	// attribution claim, and provider staging are unchanged — judges are
+	// jailed reviewer rounds with a different deliverable.
+	GradeJudge bool
+	// GradeChallenger marks the second judge seat inside the grade
+	// framing: the prompt renders the challenger contract (poke judge
+	// one's reasoning, score on your own judgment) and the rubric's
+	// second lens set. Judge one's assessment rides AgentReply, the
+	// same field a review's agent reply uses. Set only with GradeJudge.
+	GradeChallenger bool
+	// GradeEvidence is the judge's evidence-pack handoff (the pack the
+	// grade flow's evidence activity wrote into this worktree's .dh
+	// scratch dir): path, size, diff digest, section table of contents —
+	// the reading instructions the judge prompt renders. Set exactly
+	// when GradeJudge is set.
+	GradeEvidence *template.GradeEvidenceHandoff
 }
 
 // ReviewResult is a reviewer verdict. Comments holds everything the reviewer
@@ -395,6 +418,13 @@ type ReviewResult struct {
 	// carries the outcome). Observability only — it never routes; the
 	// repair's per-outcome logging is unchanged.
 	RepairState string
+	// RepairModel is the model the repair layer's classify call dialed —
+	// recorded at call time (never re-derived from config, which a pool
+	// or a later edit can change), so the grade card's models roster can
+	// show the verdict-repair entry only when the repair actually ran,
+	// with the model that answered it. Empty on every round the repair
+	// never touched. Observability only.
+	RepairModel string
 	// DiffDigest is the sha256 of the review diff this round collected,
 	// gathered exactly as stagedDiff gathers it (intent-to-add staging,
 	// `git diff HEAD`, index restored) so the workflow can compare one
@@ -770,13 +800,22 @@ func RunJailedReviewerActivity(ctx context.Context, input ReviewInput) (ReviewRe
 	// design, R4's carry-over). An uncollectable round — both diffs empty
 	// under a recorded anchor — errors out here, before any reviewer
 	// round is spent on nothing; the workflow parks on the sentinel.
+	// Grade-judge rounds are exempt like claim and plan: nothing they
+	// judge lives in this worktree's diff — the evidence pack handed off
+	// below plays the diff's role — and a collection here would gather
+	// the grade worktree's own (always empty) change.
+	var diff string
+	var handoff *template.DiffHandoff
 	anchor := ""
-	if !input.ClaimReview && !input.PlanReview {
+	if !input.ClaimReview && !input.PlanReview && !input.GradeJudge {
 		anchor = input.BaseDeliverableAnchor
 	}
-	diff, handoff, err := collectReviewDiff(ctx, input.WorktreePath, anchor)
-	if err != nil {
-		return ReviewResult{}, err
+	if !input.GradeJudge {
+		var err error
+		diff, handoff, err = collectReviewDiff(ctx, input.WorktreePath, anchor)
+		if err != nil {
+			return ReviewResult{}, err
+		}
 	}
 	// A residual blind state with no fallback available: the branch's
 	// HEAD has moved past the recorded base while the collection is still
@@ -789,8 +828,9 @@ func RunJailedReviewerActivity(ctx context.Context, input ReviewInput) (ReviewRe
 	// confirmation and plan reviews are exempt, their empty diff being the
 	// claim/plan under review, and an unrecorded base (a worktree
 	// predating the field, an unborn HEAD) disables the check rather than
-	// guess.
-	if diff == "" && handoff == nil && !input.ClaimReview && !input.PlanReview && input.BaseHead != "" {
+	// guess. Grade-judge rounds are exempt with the same reasoning — the
+	// empty diff is the design, the pack is the evidence.
+	if diff == "" && handoff == nil && !input.ClaimReview && !input.PlanReview && !input.GradeJudge && input.BaseHead != "" {
 		blind, head, err := branchPastBase(ctx, input.WorktreePath, input.BaseHead)
 		if err != nil {
 			return ReviewResult{}, err
@@ -810,10 +850,17 @@ func RunJailedReviewerActivity(ctx context.Context, input ReviewInput) (ReviewRe
 	// result for the workflow's unchanged-diff swift path and strike
 	// reforms. The same anchor-aware collection the prompt's diff used
 	// runs here, so a fallback round's digest hashes the presented branch
-	// diff — never a swift-carry over an invisible change.
-	digest, err := diffDigest(ctx, input.WorktreePath, anchor)
-	if err != nil {
-		return ReviewResult{}, err
+	// diff — never a swift-carry over an invisible change. Grade-judge
+	// rounds skip it: no diff was collected, no swift path exists for a
+	// grade round, and a digest of the empty grade worktree would be a
+	// made-up number.
+	digest := ""
+	if !input.GradeJudge {
+		d, derr := diffDigest(ctx, input.WorktreePath, anchor)
+		if derr != nil {
+			return ReviewResult{}, derr
+		}
+		digest = d
 	}
 	// The test reviewer's self-run (maintainer ruling, 2026-12-16): before
 	// the round renders, this activity executes the worktree's own suite —
@@ -838,6 +885,15 @@ func RunJailedReviewerActivity(ctx context.Context, input ReviewInput) (ReviewRe
 		}
 	}
 	prompt, err := func() (string, error) {
+		// The grade framing swaps the whole prompt for the judge's: the
+		// rubric rides verbatim from the grading ruling, the evidence
+		// pack is the handed-off file (never an embedded diff), and the
+		// contract is a half-step score, not a verdict word. Judge two's
+		// challenger framing and judge one's assessment ride the same
+		// fields a review's agent reply does.
+		if input.GradeJudge {
+			return template.GradeJudge(input.Focus, input.AgentReply, input.GradeChallenger, input.GradeEvidence)
+		}
 		// The triage framing swaps the whole review prompt for the entry
 		// classification's: the verdict vocabulary is the same (the same
 		// parser consumes it), but the contract is classification, not
@@ -1029,8 +1085,11 @@ func RunJailedReviewerActivity(ctx context.Context, input ReviewInput) (ReviewRe
 		// capture, an unconfigured or failing classify endpoint, or a
 		// budget-starved one all fall through to the wrap below — the
 		// park keeps the envelope, and with it the stranded prose, for
-		// the maintainer.
-		if errors.Is(err, ErrAgentNoDelivery) {
+		// the maintainer. Grade-judge rounds skip the salvage entirely:
+		// the salvage parses the review verdict vocabulary a judge round
+		// never emits, and its stranded prose would decode as a
+		// scoreless reply the workflow retries fresh anyway.
+		if errors.Is(err, ErrAgentNoDelivery) && !input.GradeJudge {
 			if text := NoDeliveryCapturedText(err); text != "" {
 				verdict := parseReviewVerdict(text)
 				if verdict.NoVerdict {
@@ -1062,6 +1121,19 @@ func RunJailedReviewerActivity(ctx context.Context, input ReviewInput) (ReviewRe
 		// Plain-text CLI (opencode, codex, aider) or a parse miss: the whole
 		// stdout is the review.
 		text = res.Stdout
+	}
+	if input.GradeJudge {
+		// The score is the deliverable, and it does not exist yet: the
+		// verdict vocabulary is not this seat's contract (no marker, no
+		// repair classify), so the raw text rides back as Comments for
+		// the workflow's ParseGradeScore — an unparseable reply is the
+		// workflow's fresh retry, not a changes-requested equivalence.
+		return ReviewResult{
+			Comments:  text,
+			SessionID: session,
+			Usage:     usage,
+			Thinking:  thinking,
+		}, nil
 	}
 	verdict := parseReviewVerdict(text)
 	if verdict.NoVerdict {

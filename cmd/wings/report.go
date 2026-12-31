@@ -31,6 +31,7 @@ import (
 
 	"github.com/daedalus-garage/wings/internal/activities"
 	"github.com/daedalus-garage/wings/internal/config"
+	"github.com/daedalus-garage/wings/internal/runstart"
 	"github.com/daedalus-garage/wings/internal/workflows"
 )
 
@@ -161,6 +162,12 @@ type usageReport struct {
 	// (tiny.planner unset). "(serving provider)" names the fallback: the
 	// stage carries no model of its own and dials the serving section.
 	StageModels map[string]string `json:"stage_models,omitempty"`
+	// Grades is the grade section (nil — absent from the JSON and the
+	// table — when no grade run was seen on the queue): per-run grades
+	// with their per-task and per-repo averages and the half-step
+	// distribution. Figures only — the models roster is the grade card's
+	// face alone (Q16).
+	Grades *gradeSummary `json:"grades,omitempty"`
 }
 
 // statusStaleAfter is how long after a publish a status file is trusted:
@@ -339,6 +346,10 @@ func aggregateQueueUsage(c client.Client, queue string, rep *usageReport) error 
 			return err
 		}
 	}
+	// The grade section rides the same list: the queue's grade runs are
+	// executions on this queue too, and their stamps are folded here —
+	// one history walk per grade run, never per session.
+	applyQueueGrades(c, queue, resp.GetExecutions(), rep)
 	return nil
 }
 
@@ -443,6 +454,265 @@ func dayAdd(m map[string]usageTotals, day string, u activities.Usage) usageTotal
 	return t
 }
 
+// gradeRow is one graded run's line in the report's GRADES section: the
+// final grade (the judges' 2–10 sum) and both judge halves — judge one
+// leans "what", judge two "how" (the Q12 trade-off note).
+type gradeRow struct {
+	WorkflowID string  `json:"workflow_id"`
+	Issue      string  `json:"issue"`
+	Repo       string  `json:"repo,omitempty"`
+	Grade      float64 `json:"grade"`
+	JudgeOne   float64 `json:"judge_one"`
+	JudgeTwo   float64 `json:"judge_two"`
+}
+
+// gradeAvg is one averaged group's row: the group key, the mean grade,
+// and how many graded runs the mean folds.
+type gradeAvg struct {
+	Key  string  `json:"key"`
+	Avg  float64 `json:"avg"`
+	Runs int     `json:"runs"`
+}
+
+// gradeDistRow is one half-step bucket's count.
+type gradeDistRow struct {
+	Grade float64 `json:"grade"`
+	Runs  int     `json:"runs"`
+}
+
+// gradeSummary is the report's grade section: the per-run rows, the
+// averages, and the distribution — the same figures the table renders.
+type gradeSummary struct {
+	Rows         []gradeRow     `json:"rows,omitempty"`
+	ByTask       []gradeAvg     `json:"by_task,omitempty"`
+	ByRepo       []gradeAvg     `json:"by_repo,omitempty"`
+	Distribution []gradeDistRow `json:"distribution,omitempty"`
+}
+
+// gradeRunInput mirrors the grade run's own pipeline input — the fields
+// the grade rows need: the graded target's workflow id (IssueID) and the
+// repo the target ran in (RepoPath, passed through by StartGrade).
+type gradeRunInput struct {
+	RepoPath string
+	IssueID  string
+}
+
+// applyQueueGrades folds the queue's grade runs into the report's grade
+// section. Grade runs are executions on the same queue their target ran
+// on (StartGrade pins the target's queue), under the derived id
+// "<queue>-grade-<target-id>" — so the same first-page visibility list
+// the usage aggregation walks already carries them, and the grade section
+// costs one history walk per grade run, never per session. Each target's
+// newest stamp wins (a re-graded session's later grade).
+func applyQueueGrades(c client.Client, queue string, infos []*workflowv1.WorkflowExecutionInfo, rep *usageReport) {
+	// Grade executions grouped by graded target, oldest first — the
+	// newest stamp wins below.
+	byTarget := map[string][]*workflowv1.WorkflowExecutionInfo{}
+	prefix := queue + "-grade-"
+	for _, info := range infos {
+		target, ok := strings.CutPrefix(info.GetExecution().GetWorkflowId(), prefix)
+		if !ok || target == "" {
+			continue
+		}
+		byTarget[target] = append(byTarget[target], info)
+	}
+	if len(byTarget) == 0 {
+		return
+	}
+	dc := converter.GetDefaultDataConverter()
+	var rows []gradeRow
+	for target, execs := range byTarget {
+		sort.Slice(execs, func(i, j int) bool {
+			return execs[i].GetStartTime().AsTime().Before(execs[j].GetStartTime().AsTime())
+		})
+		var input gradeRunInput
+		inputFound := false
+		var stamp activities.GradeStamp
+		stampFound := false
+		for _, info := range execs {
+			in, st, ok := gradeExecutionStamp(c, dc, info.GetExecution().GetWorkflowId(), info.GetExecution().GetRunId())
+			if !ok {
+				continue
+			}
+			if !inputFound {
+				input, inputFound = in, true
+			}
+			stamp, stampFound = st, true
+		}
+		if !stampFound {
+			continue
+		}
+		// Pin the issue label from the target run's own started input: the
+		// opaque grade id "<queue>-<flow>-<issue>" can't be parsed when the
+		// issue id itself begins with a flow name (issue "bugfix-42" on the
+		// legacy unscoped feature-dev flow is "<queue>-bugfix-42" and
+		// mislabels as "42"). Fall back to parsing the id when the target's
+		// history carries no decodable input (F2).
+		issue := gradeIssueOf(target, queue)
+		if ti, ok := gradeTargetIssueOf(c, dc, target); ok && ti != "" {
+			issue = ti
+		}
+		row := gradeRow{
+			WorkflowID: target,
+			Issue:      issue,
+			Grade:      stamp.Sum,
+			JudgeOne:   stamp.JudgeOne,
+			JudgeTwo:   stamp.JudgeTwo,
+		}
+		if inputFound {
+			row.Repo = input.RepoPath
+		}
+		rows = append(rows, row)
+	}
+	if len(rows) == 0 {
+		// Grade executions existed but none stamped (every one died or is
+		// still running): the section stays absent, not empty.
+		return
+	}
+	rep.Grades = &gradeSummary{Rows: rows}
+	sort.Slice(rep.Grades.Rows, func(i, j int) bool {
+		return rep.Grades.Rows[i].WorkflowID < rep.Grades.Rows[j].WorkflowID
+	})
+	rep.Grades.ByTask = gradeAverages(rep.Grades.Rows, func(r gradeRow) string { return r.Issue })
+	rep.Grades.ByRepo = gradeAverages(rep.Grades.Rows, func(r gradeRow) string { return r.Repo })
+	rep.Grades.Distribution = gradeDistribution(rep.Grades.Rows)
+}
+
+// gradeExecutionStamp walks one grade execution's history for its
+// started-event input and its stamp result. ok is false when the
+// execution carries no stamp (died or still running — its earlier
+// executions' stamps still count through the caller's fold).
+func gradeExecutionStamp(c client.Client, dc converter.DataConverter, gradeID, runID string) (gradeRunInput, activities.GradeStamp, bool) {
+	var input gradeRunInput
+	var stamp activities.GradeStamp
+	stampFound := false
+	scheduled := map[int64]string{}
+	iter := c.GetWorkflowHistory(context.Background(), gradeID, runID,
+		false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	for iter.HasNext() {
+		ev, err := iter.Next()
+		if err != nil {
+			return input, stamp, stampFound
+		}
+		if att := ev.GetWorkflowExecutionStartedEventAttributes(); att != nil {
+			if ps := att.GetInput().GetPayloads(); len(ps) > 0 && input.RepoPath == "" {
+				// Every execution under one workflow id carries the same
+				// input shape; the first decode wins and later ones are
+				// no-ops.
+				_ = dc.FromPayload(ps[0], &input)
+			}
+			continue
+		}
+		if a := ev.GetActivityTaskScheduledEventAttributes(); a != nil {
+			scheduled[ev.GetEventId()] = a.GetActivityType().GetName()
+			continue
+		}
+		if a := ev.GetActivityTaskCompletedEventAttributes(); a != nil {
+			if scheduled[a.GetScheduledEventId()] != "StampGradeActivity" {
+				continue
+			}
+			ps := a.GetResult().GetPayloads()
+			if len(ps) == 0 {
+				continue
+			}
+			var st activities.GradeStamp
+			if dc.FromPayload(ps[0], &st) == nil && st.Sum != 0 {
+				stamp, stampFound = st, true
+			}
+		}
+	}
+	return input, stamp, stampFound
+}
+
+// gradeIssueOf recovers the task id from a graded session's workflow id:
+// the queue prefix strips first, then a known flow segment ("feature-dev"
+// runs carry the legacy unscoped id, so its flow never appears). Unknown
+// shapes keep the whole remainder — the label stays honest even for an id
+// predating the derivation.
+func gradeIssueOf(targetID, queue string) string {
+	rest := strings.TrimPrefix(targetID, queue+"-")
+	for flow := range runstart.Registry {
+		if rest == flow {
+			continue
+		}
+		if after, ok := strings.CutPrefix(rest, flow+"-"); ok && after != "" {
+			return after
+		}
+	}
+	return rest
+}
+
+// gradeTargetIssueOf returns the true task id of the target run: the
+// IssueID from its started-event input. The grade-derived id
+// "<queue>-<flow>-<issue>" can't be parsed for it when the issue id itself
+// begins with a flow name (issue "bugfix-42" on the legacy unscoped
+// feature-dev flow becomes "<queue>-bugfix-42" and parses as "42"), so the
+// label is pinned from the target's own history instead of guessed from the
+// opaque id. ok is false when the target's history carries no decodable
+// input, in which case the caller falls back to parsing the opaque id.
+func gradeTargetIssueOf(c client.Client, dc converter.DataConverter, targetID string) (string, bool) {
+	var input gradeRunInput
+	iter := c.GetWorkflowHistory(context.Background(), targetID, "",
+		false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	for iter.HasNext() {
+		ev, err := iter.Next()
+		if err != nil {
+			return "", false
+		}
+		if att := ev.GetWorkflowExecutionStartedEventAttributes(); att != nil {
+			if ps := att.GetInput().GetPayloads(); len(ps) > 0 {
+				if err := dc.FromPayload(ps[0], &input); err == nil && input.IssueID != "" {
+					return input.IssueID, true
+				}
+			}
+			break
+		}
+	}
+	return "", false
+}
+
+// gradeAverages folds the rows into per-key mean grades, alphabetically
+// by key. An empty key (no repo recorded) is skipped — an average over
+// nothing is a fabricated signal.
+func gradeAverages(rows []gradeRow, key func(gradeRow) string) []gradeAvg {
+	sums := map[string]*gradeAvg{}
+	for _, r := range rows {
+		k := key(r)
+		if k == "" {
+			continue
+		}
+		a, ok := sums[k]
+		if !ok {
+			a = &gradeAvg{Key: k}
+			sums[k] = a
+		}
+		a.Avg += r.Grade
+		a.Runs++
+	}
+	out := make([]gradeAvg, 0, len(sums))
+	for _, a := range sums {
+		a.Avg /= float64(a.Runs)
+		out = append(out, *a)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
+	return out
+}
+
+// gradeDistribution counts the rows across the whole 2–10 half-step
+// scale — every bucket renders, zero included, so the scale's shape is
+// visible and stable across reports.
+func gradeDistribution(rows []gradeRow) []gradeDistRow {
+	counts := map[float64]int{}
+	for _, r := range rows {
+		counts[r.Grade]++
+	}
+	out := make([]gradeDistRow, 0, 17)
+	for v := 2.0; v <= 10.0; v += 0.5 {
+		out = append(out, gradeDistRow{Grade: v, Runs: counts[v]})
+	}
+	return out
+}
+
 // servingModelFallback names a stage that carries no model of its own: its
 // rounds dial the serving provider section's model.
 const servingModelFallback = "(serving provider)"
@@ -537,6 +807,42 @@ func printReportTable(rep *usageReport) {
 		}
 		models.flush(w)
 		fmt.Fprintln(w, "")
+	}
+	if rep.Grades != nil && len(rep.Grades.Rows) > 0 {
+		fmt.Fprintln(w, "GRADES")
+		grades := newFlexTable(6, 0, 5)
+		grades.row("WORKFLOW ID", "TASK", "GRADE", "WHAT", "HOW", "REPO")
+		for _, r := range rep.Grades.Rows {
+			grades.row(r.WorkflowID, r.Issue, gradeFigure(r.Grade),
+				gradeFigure(r.JudgeOne), gradeFigure(r.JudgeTwo), r.Repo)
+		}
+		grades.flush(w)
+		fmt.Fprintln(w, "")
+		fmt.Fprintln(w, "AVERAGE PER TASK")
+		avg := newFlexTable(3, 0)
+		avg.row("TASK", "AVG GRADE", "RUNS")
+		for _, a := range rep.Grades.ByTask {
+			avg.row(a.Key, gradeFigure(a.Avg), strconv.Itoa(a.Runs))
+		}
+		avg.flush(w)
+		fmt.Fprintln(w, "")
+		fmt.Fprintln(w, "AVERAGE PER REPO")
+		avg = newFlexTable(3, 0)
+		avg.row("REPO", "AVG GRADE", "RUNS")
+		for _, a := range rep.Grades.ByRepo {
+			avg.row(a.Key, gradeFigure(a.Avg), strconv.Itoa(a.Runs))
+		}
+		avg.flush(w)
+		fmt.Fprintln(w, "")
+		fmt.Fprintln(w, "DISTRIBUTION")
+		dist := newFlexTable(2, 0)
+		dist.row("GRADE", "RUNS")
+		for _, d := range rep.Grades.Distribution {
+			dist.row(gradeFigure(d.Grade), strconv.Itoa(d.Runs))
+		}
+		dist.flush(w)
+		fmt.Fprintln(w, "")
+		fmt.Fprintln(w, "Each judge scored 1–5 in half steps; the grade is the sum (2–10). Judge one leans on what the run delivered, judge two on how it ran.")
 	}
 	fmt.Fprintln(w, "TOTAL")
 	total := newFlexTable(8, 0)

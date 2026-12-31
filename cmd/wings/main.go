@@ -386,6 +386,19 @@ func main() {
 		if err := attachPipeline(cfg, args[1]); err != nil {
 			fail("attach", err)
 		}
+	case "grade":
+		// wings grade <workflow-id> — the two-judge quality deliberation
+		// over one existing run (usually a closed one). The grade run is
+		// submitted on the target's own task queue and, unless detached,
+		// the invoking process waits it out: the grade summary is the
+		// workflow's result.
+		if len(args) != 2 {
+			usageFail("grade takes <workflow-id>")
+		}
+		cfg := loadConfig(configPath.configPath)
+		if err := gradePipeline(cfg, configPath.configPath, args[1], configPath.detach); err != nil {
+			fail("grade", err)
+		}
 	case "wipe", "melt":
 		// wings wipe <workflow-id> — stop the run if it is still
 		// executing, then erase everything wings put on disk for it

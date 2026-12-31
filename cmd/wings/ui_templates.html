@@ -484,6 +484,30 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 </div>
 {{end}}
 
+{{if .GradeCard}}
+<div class="card p-4 mb-4">
+ <div class="lbl mb-2">Quality grade</div>
+ <div class="flex flex-wrap items-baseline gap-x-4 gap-y-1">
+  <span class="mono text-2xl text-slate-700 dark:text-slate-300">{{.GradeCard.Sum}} <span class="text-slate-500 text-base">/ 10</span></span>
+  <span class="text-sm text-slate-500" title="each judge scored 1–5 in half steps; the grade is the sum — judge one leans on what the run delivered, judge two on how it ran">judge one <span class="mono">{{.GradeCard.JudgeOne}}</span> (what) · judge two <span class="mono">{{.GradeCard.JudgeTwo}}</span> (how)</span>
+ </div>
+ {{if .GradeCard.Roster}}
+ <div class="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-500">
+  {{range .GradeCard.Roster}}<span><span class="lbl">{{.Label}}</span><span class="mono">{{.Models}}</span></span>{{end}}
+ </div>
+ {{end}}
+ <details class="mt-2">
+  <summary class="text-sm font-medium cursor-pointer select-none">Judges' reports <a class="mono text-xs text-emerald-700 dark:text-emerald-400 hover:underline" href="/runs/{{.GradeCard.GradeRunID}}/{{.GradeCard.GradeRunRunID}}">grade run</a></summary>
+  {{if .GradeCard.JudgeOneReport}}
+  <div class="mt-2 text-sm text-slate-700 dark:text-slate-300"><span class="lbl">Judge one (what)</span><pre class="mono text-xs whitespace-pre-wrap break-words text-slate-700 dark:text-slate-300 mt-1">{{.GradeCard.JudgeOneReport}}</pre></div>
+  {{end}}
+  {{if .GradeCard.JudgeTwoReport}}
+  <div class="mt-2 text-sm text-slate-700 dark:text-slate-300"><span class="lbl">Judge two (how)</span><pre class="mono text-xs whitespace-pre-wrap break-words text-slate-700 dark:text-slate-300 mt-1">{{.GradeCard.JudgeTwoReport}}</pre></div>
+  {{end}}
+ </details>
+</div>
+{{end}}
+
 <div class="card p-4 mb-4 grid gap-2 text-sm sm:grid-cols-3">
  <div><span class="lbl">Issue</span>{{if .Issue}}#{{.Issue}}{{else}}-{{end}}</div>
  <div><span class="lbl">Repo</span><span class="mono">{{if .Repo}}{{.Repo}}{{else}}-{{end}}</span></div>

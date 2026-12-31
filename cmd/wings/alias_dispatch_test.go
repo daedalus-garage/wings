@@ -176,8 +176,8 @@ func TestAliasFlagGuards(t *testing.T) {
 			// options, no -cli, and -d stays refused — attach's blocking
 			// is its whole purpose, witness is purely a spelling.
 			{[]string{"witness", "-cli", "pi", "wf-1"}, "-cli/--cli only applies to run and continue"},
-			{[]string{"witness", "-d", "wf-1"}, "-d/--detach only applies to a fresh run and continue"},
-			{[]string{"steer", "-d", "wf-1", "hello"}, "-d/--detach only applies to a fresh run and continue"},
+			{[]string{"witness", "-d", "wf-1"}, "-d/--detach only applies to a fresh run, continue, mend, and grade"},
+			{[]string{"steer", "-d", "wf-1", "hello"}, "-d/--detach only applies to a fresh run, continue, mend, and grade"},
 			// --yes stays wipe's alone; --rotate-keys stays the boot faces'
 			// alone — every non-boot face rejects with the canonical
 			// message, aliases included.

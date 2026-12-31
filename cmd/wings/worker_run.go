@@ -830,6 +830,15 @@ func runWorker(cfg config.Config, workerType string) error {
 			activity.RegisterOptions{Name: activities.CheckDependencyActivityName})
 		w.RegisterActivityWithOptions(activities.NewNotifyDependentsActivity(c),
 			activity.RegisterOptions{Name: activities.NotifyDependentsActivityName})
+		// The grade flow's pair: the typed stamp (a plain function — the
+		// echo-input-result pattern the deliverable file counts ride) and
+		// the evidence pack builder, a closure over this daemon's client
+		// like the dependency probe (the target run's history walk dials
+		// no second time). The closure's name is pinned as a string on
+		// both ends.
+		w.RegisterActivity(activities.StampGradeActivity)
+		w.RegisterActivityWithOptions(activities.NewBuildGradeEvidenceActivity(c),
+			activity.RegisterOptions{Name: activities.BuildGradeEvidenceActivityName})
 		workers = append(workers, w)
 	}
 
