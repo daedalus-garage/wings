@@ -306,7 +306,7 @@ func TestUIRoutesServeTheEyesMountBesideTheExactRoutes(t *testing.T) {
 		if code != http.StatusOK {
 			t.Fatalf("GET %s = %d, want the aggregates page", path, code)
 		}
-		if !strings.Contains(body, `<h1 class="text-lg font-semibold mb-4">Metrics</h1>`) {
+		if !strings.Contains(body, `<h1 class="text-lg font-semibold">Metrics</h1>`) {
 			t.Errorf("GET %s did not render the daemon's aggregates page:\n%s", path, body)
 		}
 		if strings.Contains(body, `class="brand-title"`) {

@@ -443,11 +443,14 @@ func (f *uiFrontend) GetWorkflowExecutionHistory(ctx context.Context, req *workf
 // Temporal frontend, a fresh uiServer on an httptest listener, and the
 // relay ledger its metrics view reads — with the price table in the
 // daemon's sqlite shape, its own connection to a shared metrics db beside
-// the daemon files.
+// the daemon files. The server handle stays reachable so a test can wire
+// the pieces the daemon wires at boot (the override store) without a
+// second constructor.
 type uiHarness struct {
 	fake   *uiFrontend
 	cfg    config.Config
 	srv    *httptest.Server
+	s      *uiServer
 	led    *metricsrelay.Ledger
 	prices *priceStore
 }
@@ -480,7 +483,8 @@ func newUIHarness(t *testing.T) *uiHarness {
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(srv.Stop)
 	h.cfg = config.Config{Temporal: config.TemporalConfig{Host: lis.Addr().String(), TaskQueue: "listq"}}
-	h.srv = httptest.NewServer(newUIServer(h.cfg, h.led, nil, h.prices).routes())
+	h.s = newUIServer(h.cfg, h.led, nil, h.prices)
+	h.srv = httptest.NewServer(h.s.routes())
 	t.Cleanup(h.srv.Close)
 	return h
 }
@@ -716,8 +720,10 @@ func TestUIWorkersPage(t *testing.T) {
 			}
 		}
 		// Queue depth counts the live statuses on the worker's queue — the
-		// running row alone here (the approved close is not live).
-		if !strings.Contains(out, `queue depth <span class="mono text-slate-900 dark:text-slate-100">1</span>`) {
+		// running row alone here (the approved close is not live). The
+		// depth cell carries the JSON hook (dd-w-depth): a worker's live
+		// depth reprices in place across the polls.
+		if !strings.Contains(out, `queue depth <span class="mono text-slate-900 dark:text-slate-100 dd-w-depth">1</span>`) {
 			t.Errorf("rows output lacks the queue-depth count:\n%s", out)
 		}
 
@@ -888,19 +894,24 @@ func TestUIRunsFeedActivityCellSources(t *testing.T) {
 	cell := func(face string) string {
 		return `data-th="Last interaction">` + face + `</td>`
 	}
+	// The relative cells render off the feed's own data-derived clock (the
+	// newest stamp the walk holds — here the freshest ledger entry), so the
+	// faces are the ages BETWEEN the stamps, not against the wall clock:
+	// identical inputs render identical bytes across polls.
 	for _, want := range []string{
-		cell("2m ago"),  // running, ledger entry newest
-		cell("8m ago"),  // running, attribute fresher than the present ledger
-		cell("3h ago"),  // running, no ledger entry: the attribute's degrade
-		cell("30m ago"), // closed: the close time, ledger ignored
+		cell("just now"), // running, ledger entry newest — its own stamp is the clock
+		cell("2h ago"),   // running, attribute only: 3h-old stamp minus the clock's 2m lead
+		cell("6m ago"),   // running, the fresher attribute (8m) beats the present ledger
+		cell("28m ago"),  // closed: the close time, ledger ignored
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("the Activity cell lacks %q:\n%s", want, out)
 		}
 	}
 	// The regression this row exists for: dropping the newer-of-two fold
-	// would let the stale ledger entry drag the cell back to 47m ago.
-	if strings.Contains(out, cell("47m ago")) {
+	// would let the stale ledger entry drag the cell back to the ledger's
+	// stamp — "45m ago" off the feed clock (47m ago off the wall).
+	if strings.Contains(out, cell("45m ago")) || strings.Contains(out, cell("47m ago")) {
 		t.Errorf("a fresher attribute must beat the run's own stale ledger entry:\n%s", out)
 	}
 }
@@ -1731,11 +1742,22 @@ func TestUIPolledPageFaces(t *testing.T) {
 
 	t.Run("the CoT box's poll holds while its details is closed", func(t *testing.T) {
 		// The box's 5s poll keeps ticking under the collapsed caret; the
-		// ddFetch veto skips the swap when an open details sits inside the
-		// region, stopping it asking for anything until a reader opens the
-		// box again.
-		if !strings.Contains(detail, `if(el.querySelector('details[open]'))return;`) {
-			t.Errorf("the page shell lacks the CoT closed-details veto:\n%s", detail)
+		// ddFetch veto skips the whole fetch tick while the polled region
+		// sits inside a closed details — nothing is asked until a reader
+		// opens the box again. The swap path carries its own guard: a
+		// structural refresh refuses to land while an open details sits
+		// inside the region, so a reader's open box is never replaced
+		// mid-read. And every toggle-once load that does not install the
+		// frame re-arms — a refused (non-ok) response included, so the
+		// box never freezes on its placeholder face.
+		for _, want := range []string{
+			`if(det&&!det.open)return;`,
+			`if(!html||el.querySelector('details[open]'))return;`,
+			`{arm.ddArmed=false;return;}`,
+		} {
+			if !strings.Contains(detail, want) {
+				t.Errorf("the page shell lacks the CoT poll's guard %q:\n%s", want, detail)
+			}
 		}
 	})
 
@@ -2276,14 +2298,23 @@ func TestRunsFeedCarriesTheLastCoTCell(t *testing.T) {
 	}
 	fresh := uiRow(t, "listq-live", "run-live", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, workflows.StatusRunning, started, nil)
 	fresh.SearchAttributes = attrs(time.Now().Add(-5 * time.Minute))
-	h.fake.rows = []*workflowpb.WorkflowExecutionInfo{fresh}
+	// A second, fresher stamp anchors the feed's data-derived clock one
+	// minute ago: the fresh row's Last CoT cell then renders the age
+	// BETWEEN the two stamps (4m), and the cells stay byte-stable across
+	// polls instead of drifting with the wall clock.
+	newer := uiRow(t, "listq-new", "run-new", enums.WORKFLOW_EXECUTION_STATUS_RUNNING, workflows.StatusRunning, started.Add(time.Minute), nil)
+	newer.SearchAttributes = attrs(time.Now().Add(-time.Minute))
+	h.fake.rows = []*workflowpb.WorkflowExecutionInfo{fresh, newer}
 
 	runs := h.get(t, "/runs")
 	if !strings.Contains(runs, "<th scope=\"col\">Last CoT</th>") {
 		t.Errorf("the runs table lost the Last CoT column:\n%s", runs)
 	}
-	if !strings.Contains(runs, "5m ago") {
+	if !strings.Contains(runs, `data-th="Last CoT">4m ago</td>`) {
 		t.Errorf("the Last CoT cell does not render the attribute's age:\n%s", runs)
+	}
+	if !strings.Contains(runs, `data-th="Last CoT">just now</td>`) {
+		t.Errorf("the feed's own newest stamp reads just now:\n%s", runs)
 	}
 
 	// A run the attribute never stamped reads the dash.
@@ -2432,8 +2463,8 @@ func TestUIRunDetailRunMetrics(t *testing.T) {
 
 		out := h.get(t, "/runs/listq-tot/run-tot")
 		for _, want := range []string{
-			`data-th="Tokens in">130</td>`,     // 100 + 0 (the n/a row) + 30
-			`data-th="Tokens out">60</td>`,     // 50 + 0 + 10
+			`data-th="Tokens in">130</td>`,                                             // 100 + 0 (the n/a row) + 30
+			`data-th="Tokens out">60</td>`,                                             // 50 + 0 + 10
 			`data-th="Cached">cached: <span class="dd-run-totalcached">25</span></td>`, // Σ cache-read: 20 + 0 + 5
 		} {
 			if !strings.Contains(out, want) {
@@ -2613,8 +2644,8 @@ func TestUIRunDetailRunMetrics(t *testing.T) {
 		for _, want := range []string{
 			">100</td>", ">40</td>", // the rows decode as ever
 			`data-th="Cached">cached: <span class="dd-run-totalcached">0</span></td>`, // the cached side decodes zero, not n/a
-			">changes requested × 0</span>",   // the approved old verdict
-			filesFace + "-</span>",            // no stamp existed to decode
+			">changes requested × 0</span>",                                           // the approved old verdict
+			filesFace + "-</span>",                                                    // no stamp existed to decode
 		} {
 			if !strings.Contains(out, want) {
 				t.Errorf("the old history's page lacks %q:\n%s", want, out)

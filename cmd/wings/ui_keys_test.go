@@ -534,7 +534,12 @@ func TestKeysTabRenders(t *testing.T) {
 		if !strings.Contains(page, "The managed key pool is not wired") {
 			t.Errorf("the keys page lost its not-wired face:\n%s", page)
 		}
-		if strings.Contains(page, "No keys enrolled") {
+		// The absence reads on the rendered region, not the whole page:
+		// the page shell ships the client updater's own copy of the
+		// empty-pool text (it builds the same face from JSON), so the
+		// server-rendered fragment is the face under test.
+		frag := h.get(t, "/keys/body")
+		if strings.Contains(frag, "No keys enrolled") {
 			t.Error("the not-wired face must not read as an empty pool")
 		}
 
@@ -690,14 +695,20 @@ func TestKeysTabRenders(t *testing.T) {
 		if !strings.Contains(page, "Relay runtime state unavailable") {
 			t.Errorf("the degraded page lost its note:\n%s", page)
 		}
+		// The strip's absence reads on the rendered region, not the whole
+		// page: the page shell ships the client updater's own copy of the
+		// FIFO label (it rebuilds the strip from JSON), so the
+		// server-rendered fragment is the face under test. The strip hides
+		// itself when the pool holds no stops — degraded, none exist.
+		frag := h.get(t, "/keys/body")
+		if strings.Contains(frag, "Stopped FIFO") {
+			t.Errorf("the degraded page rendered a runtime FIFO:\n%s", frag)
+		}
 		// The probe journal's status line retired with the validate brief:
 		// no attempt payload renders, degraded or not — the row's validate
 		// button carries the store's verdict instead.
 		if strings.Contains(page, "probe: ") {
 			t.Errorf("the degraded page still renders the retired probe line:\n%s", page)
-		}
-		if strings.Contains(page, "Stopped FIFO") {
-			t.Errorf("the degraded page rendered a runtime FIFO:\n%s", page)
 		}
 	})
 }
@@ -1995,7 +2006,9 @@ func TestPoolOverviewStrip(t *testing.T) {
 			"openai", "anthropic", "dev", "reviewer",
 			"m-open", "—",
 			"0 eligible · 0 dry · 0 expired",
-			"stopped: 0",
+			// The stopped figure rides a hook span: the client updater
+			// slots the JSON payload's count into it on every poll.
+			`stopped: <span class="dd-k-stopped">0</span>`,
 			"title=\"tier1: 0 · tier2: 0 · tier3: 0\"",
 		} {
 			if !strings.Contains(page, want) {
@@ -2010,11 +2023,16 @@ func TestPoolOverviewStrip(t *testing.T) {
 			t.Errorf("keysView(memory mode) = %+v, want NotWired and no sections", got)
 		}
 		page := bare.get(t, "/keys")
-		if strings.Contains(page, "tier1:") || strings.Contains(page, "eligible") {
-			t.Errorf("the not-wired page rendered the strip:\n%s", page)
-		}
 		if !strings.Contains(page, "not wired") {
 			t.Errorf("the not-wired face is missing:\n%s", page)
+		}
+		// The strip's absence reads on the rendered region, not the whole
+		// page: the page shell ships the client updater's own copy of the
+		// strip's literals (ddUpdateKeys rebuilds the cells from JSON), so
+		// the server-rendered fragment is the face under test.
+		frag := bare.get(t, "/keys/body")
+		if strings.Contains(frag, "tier1:") || strings.Contains(frag, "eligible") {
+			t.Errorf("the not-wired region rendered the strip:\n%s", frag)
 		}
 	})
 

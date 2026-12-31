@@ -282,6 +282,11 @@ var ddUpdateWorkers=function(el,data){
   if(waiting)waiting.textContent=String(w.waiting);
   var age=c.querySelector('.dd-w-statusage');
   if(age)age.textContent=w.statusAge;
+  /* the queue label rides the payload too: a worker moving queues
+     mid-session reprices the label here — the roster (its match key)
+     is unchanged, so no mismatch refresh would ever fire for it */
+  var q=c.querySelector('.dd-w-queue');
+  if(q){q.textContent=w.queue;q.classList.toggle('hidden',!w.queue);}
   var wrap=c.querySelector('.dd-w-meterwrap'),meter=c.querySelector('.dd-w-meter');
   if(wrap&&meter){
    wrap.classList.toggle('hidden',!w.slotsFull);
@@ -373,9 +378,13 @@ var tdCell=function(cls,text,th){
 /* --- run detail: slot figures into the card --- */
 var ddUpdateRun=function(el,data){
  if(!data)return;
- // a grade or review completing while the page is open is structural —
- // the hooks the updaters slot into exist only on the server's render
- if((data.gradeCard&&!el.querySelector('.dd-run-grade'))||(data.reviewFound&&!el.querySelector('.dd-run-review'))){
+ // a grade, a review verdict, a suite result, or a close cause arriving
+ // while the page is open is structural — the hooks the updaters slot
+ // into exist only on the server's render, so each arrival's presence
+ // is checked against the DOM the way the walkErr/managed/storeErr
+ // flips are on the other tabs: a mismatch escalates to ddRefreshHTML
+ var cause=data.status==='failed'||data.status==='paused'||data.status==='canceled';
+ if((data.gradeCard&&!el.querySelector('.dd-run-grade'))||(data.reviewFound&&!el.querySelector('.dd-run-review'))||(!!data.testFound!==!!el.querySelector('.dd-run-suite'))||(cause!==!!el.querySelector('.dd-run-cause'))){
   ddRefreshHTML(el,'run');
   return;
  }
@@ -875,6 +884,62 @@ var ddUpdateKeys=function(el,data){
    });
   }
  }
+ // the overview strip rides the payload too: its figures carry no
+ // operator controls, so the client rebuilds the wire sections in place
+ // — the roster is fixed (both wires render on every face, sealed
+ // stores included), so no identity check gates this rebuild. The
+ // degraded flip escalates above, so the waiting cell's dash face
+ // follows the same flag the server rendered with.
+ var ovw=el.querySelector('.dd-k-overview');
+ if(ovw&&data.overview){
+  while(ovw.firstChild)ovw.removeChild(ovw.firstChild);
+  (data.overview.sections||[]).forEach(function(sec){
+   var wrap=document.createElement('div');
+   var h=document.createElement('h2');
+   h.className='text-xs uppercase tracking-wide text-slate-500 mb-2';
+   h.textContent=sec.wire;
+   wrap.appendChild(h);
+   var grid=document.createElement('div');
+   grid.className='grid gap-3 sm:grid-cols-2';
+   [sec.dev,sec.reviewer].forEach(function(cl){
+    var cell=document.createElement('div');
+    var cn=document.createElement('div');
+    cn.className='text-sm font-medium capitalize';
+    cn.textContent=cl.class;
+    cell.appendChild(cn);
+    var m=document.createElement('div');
+    m.className='mono text-sm truncate max-w-[96px]';
+    m.title=cl.model||'—';
+    m.textContent=cl.model||'—';
+    cell.appendChild(m);
+    var b=document.createElement('span');
+    b.className='badge '+cl.badge;
+    b.textContent=cl.badge==='b-run'?'eligible':(cl.badge==='b-fail'?'dry':'idle');
+    cell.appendChild(b);
+    if(cl.fallback){
+     var fb=document.createElement('span');
+     fb.className='badge b-idle';
+     fb.title='reviewer class committed no model — dev stages review rounds';
+     fb.textContent='→ dev';
+     cell.appendChild(fb);
+    }
+    var counts=document.createElement('div');
+    counts.className='text-sm text-slate-500';
+    counts.textContent=cl.eligible+' eligible · '+cl.dry+' dry · '+cl.expired+' expired';
+    cell.appendChild(counts);
+    var wait=document.createElement('div');
+    wait.className='text-sm text-slate-500';
+    wait.title=cl.waitingTip||'';
+    wait.textContent=data.degraded?'— waiting':(cl.waiting+' waiting');
+    cell.appendChild(wait);
+    grid.appendChild(cell);
+   });
+   wrap.appendChild(grid);
+   ovw.appendChild(wrap);
+  });
+  var stp=el.querySelector('.dd-k-stopped');
+  if(stp)stp.textContent=String(data.overview.stopped);
+ }
  // rows: every data cell slots from the JSON; the Actions menu (the one
  // cell whose state lives outside the payload) stays the server's render.
  // A row the server has not rendered yet — or one it dropped, e.g. an
@@ -1227,7 +1292,11 @@ document.addEventListener('toggle',function(e){
  fetch(arm.getAttribute('data-dd-get')).then(function(r){
   return r.ok?r.text():null;
  }).then(function(html){
-  if(!html||arm.querySelector('details[open]')||!arm.isConnected)return;
+  /* every load that does not install the frame re-arms: a refused
+     response resolves here with a null body (only network errors reach
+     .catch), and leaving the flag set would freeze the box on the
+     placeholder face until a structural refresh */
+  if(!html||arm.querySelector('details[open]')||!arm.isConnected){arm.ddArmed=false;return;}
   arm.innerHTML=html;
   if(window.htmx)window.htmx.process(arm);
  }).catch(function(){arm.ddArmed=false;});
@@ -1322,7 +1391,7 @@ document.querySelectorAll('form[action$="/override"],form[action$="/restore"]').
    <span>slots <span class="mono text-slate-900 dark:text-slate-100 dd-w-slots">{{.SlotsBusy}}/{{.SlotsFull}}</span></span>
    <span>queue depth <span class="mono text-slate-900 dark:text-slate-100 dd-w-depth">{{.Depth}}</span></span>
    <span>waiting for slot <span class="mono text-slate-900 dark:text-slate-100 dd-w-waiting">{{.Waiting}}</span></span>
-   {{if .Queue}}<span class="mono">{{.Queue}}</span>{{end}}
+   <span class="mono dd-w-queue{{if not .Queue}} hidden{{end}}">{{.Queue}}</span>
    {{if .StatusAge}}<span>status <span class="dd-w-statusage">{{.StatusAge}}</span></span>{{end}}
   </div>
   <div class="h-1 w-40 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden {{if not .SlotsFull}}hidden{{end}} dd-w-meterwrap">
@@ -1444,7 +1513,7 @@ document.querySelectorAll('form[action$="/override"],form[action$="/restore"]').
 </div>
 
 {{if or (eq .Status "failed") (eq .Status "paused") (eq .Status "canceled")}}
-<div class="card p-4 mb-4 text-sm">
+<div class="card p-4 mb-4 text-sm dd-run-cause">
  {{if .ParkCause}}<div class="mono text-xs text-red-700 dark:text-red-400 break-words">park reason: {{.ParkCause}}</div>{{end}}
  {{if .FailCause}}<div class="mono text-xs text-red-700 dark:text-red-400 break-words">failure: {{.FailCause}}</div>{{end}}
  {{if .StopCause}}<div class="mono text-xs text-red-700 dark:text-red-400 break-words">stop reason: {{.StopCause}}</div>{{end}}
@@ -1557,7 +1626,7 @@ document.querySelectorAll('form[action$="/override"],form[action$="/restore"]').
 </div>
 
 {{if .TestFound}}
-<div class="card p-4 mb-4">
+<div class="card p-4 mb-4 dd-run-suite">
  <div class="flex items-center gap-2 mb-2">
   <span class="badge {{if .TestPassed}}b-run{{else}}b-fail{{end}}">{{if .TestPassed}}suite green{{else}}suite red{{end}}</span>
   {{if .TestCommand}}<span class="mono text-xs text-slate-500">{{.TestCommand}}</span>{{end}}
@@ -2145,7 +2214,7 @@ document.querySelectorAll('form[action$="/override"],form[action$="/restore"]').
 {{if .Locked}}<div class="card p-3 mb-3 text-sm text-amber-700 dark:text-amber-400">Key store locked — the daemon booted without the dash password, so keys cannot be read, saved, or served to workers. Enter the password below to unlock until the next restart, or restart without <span class="mono">--no-auth</span>.</div>
 {{else if .NoPassword}}<div class="card p-3 mb-3 text-sm">No dash password is set — the keys rest under the local master keyfile only. Set one below to seal the store: it gates this screen and, once set, workers spend keys only while the daemon runs unlocked.</div>{{end}}
 <div class="card p-4 mb-4">
- <div class="space-y-4">
+ <div class="space-y-4 dd-k-overview">
  {{range $.Overview.Sections}}
   <div>
    <h2 class="text-xs uppercase tracking-wide text-slate-500 mb-2">{{.Wire}}</h2>
@@ -2170,7 +2239,7 @@ document.querySelectorAll('form[action$="/override"],form[action$="/restore"]').
   </div>
  {{end}}
  </div>
- <div class="mt-2 text-right text-xs text-slate-500">stopped: {{$.Overview.Stopped}}</div>
+ <div class="mt-2 text-right text-xs text-slate-500">stopped: <span class="dd-k-stopped">{{$.Overview.Stopped}}</span></div>
 </div>
 {{if .Stops}}
 <div class="card p-3 mb-3 text-sm dd-k-stops">

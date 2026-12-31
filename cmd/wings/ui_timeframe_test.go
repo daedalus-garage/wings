@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/daedalus-garage/wings/internal/activities"
 	"github.com/daedalus-garage/wings/internal/metricsrelay"
 )
 
@@ -444,10 +445,178 @@ func TestJSONDeterminism(t *testing.T) {
 			t.Errorf("%s JSON not byte-identical across polls:\nfirst:  %s\nsecond: %s", path, a, b)
 		}
 	}
+
+	// The run detail's polled regions ride the same contract: the body
+	// fold's absolute faces read the describe/history endpoints (never
+	// the wall), the ages fold the feed's own stamps, and the CoT box's
+	// one text field carries no clock — two identical asks render two
+	// identical payloads.
+	setDetailRun(t, h, "listq-det")
+	for _, path := range []string{
+		"/runs/listq-det/run-listq-det/body",
+		"/runs/listq-det/run-listq-det/cot",
+	} {
+		a := first(path)
+		b := first(path)
+		if a != b {
+			t.Errorf("%s JSON not byte-identical across polls:\nfirst:  %s\nsecond: %s", path, a, b)
+		}
+	}
+}
+
+// --- timeframe control: the rendered seat and the wider windows ------------
+
+// TestTimeframeControlSeat pins the control pair's rendered face per data
+// tab: each table's header row carries the select and the hidden
+// custom-date input stamped with the tab key — the pair whose choice
+// persists under the dd-tf-<tab> localStorage keys the foot script reads
+// at sync and writes through on every change — the models tab's seat
+// rides its by-model table alone, and the runs feed, whose cost figures
+// answer the run's whole span by contract, carries none.
+func TestTimeframeControlSeat(t *testing.T) {
+	h := newUIHarness(t)
+	kh := newKeysHarness(t)
+	enrollKey(t, kh, "k1", nil)
+
+	selectFor := func(tab string) string {
+		return `data-dd-tab="` + tab + `" aria-label="timeframe">`
+	}
+	dateFor := func(tab string) string {
+		return `data-dd-tab="` + tab + `" aria-label="custom since date">`
+	}
+
+	models := h.get(t, "/models")
+	for _, want := range []string{
+		selectFor("models"), dateFor("models"),
+		`<option value="1w">1w</option>`,
+		`<option value="1mo">1mo</option>`,
+		`<option value="1y">1y</option>`,
+	} {
+		if !strings.Contains(models, want) {
+			t.Errorf("the models page lost the timeframe seat's %q:\n%s", want, models)
+		}
+	}
+
+	if metrics := h.get(t, "/metrics"); !strings.Contains(metrics, selectFor("metrics")) || !strings.Contains(metrics, dateFor("metrics")) {
+		t.Errorf("the metrics page lost its timeframe seat:\n%s", metrics)
+	}
+	if keys := kh.get(t, "/keys"); !strings.Contains(keys, selectFor("keys")) || !strings.Contains(keys, dateFor("keys")) {
+		t.Errorf("the keys page lost its timeframe seat:\n%s", keys)
+	}
+	if runs := h.get(t, "/runs"); strings.Contains(runs, `aria-label="timeframe"`) {
+		t.Errorf("the runs feed carries a timeframe seat its whole-span figures cannot honor:\n%s", runs)
+	}
+
+	// The persistence contract rides the foot script: the tab's choice and
+	// its custom-date half live under the dd-tf-<tab> keys; an emptied
+	// date field drops its key, so the tab falls back to the default face,
+	// never to a stale date.
+	for _, want := range []string{
+		`localStorage.getItem('dd-tf-'+tab)`,
+		`localStorage.getItem('dd-tf-custom-'+tab)`,
+		`localStorage.setItem('dd-tf-'+tab,v)`,
+		`localStorage.removeItem('dd-tf-custom-'+tab)`,
+	} {
+		if !strings.Contains(models, want) {
+			t.Errorf("the foot script lost the timeframe selection's persistence %q", want)
+		}
+	}
+}
+
+// TestJSONWeekMonthYearTimeframes pins the wider window bounds on the
+// JSON faces: 1w drops an 8-day-old call while 1mo (30 days) and 1y (365)
+// keep it, every label names its own window, and the keys fold answers
+// the same bounds per enrolled alias — the tab's selection rides the
+// query the same way on every polled body.
+func TestJSONWeekMonthYearTimeframes(t *testing.T) {
+	h := newUIHarness(t)
+	now := time.Now()
+	old := metricsrelay.Entry{At: now.Add(-8 * 24 * time.Hour), Worker: "w", Model: "mA", InputTokens: 100, OutputTokens: 100, Status: 200}
+	recent := metricsrelay.Entry{At: now.Add(-10 * time.Minute), Worker: "w", Model: "mA", InputTokens: 100, OutputTokens: 100, Status: 200}
+	seedLedger(h, []metricsrelay.Entry{old, recent})
+
+	modelCalls := func(path string) (string, int64) {
+		t.Helper()
+		code, _, body := getJSON(t, h.srv.URL, path)
+		if code != http.StatusOK {
+			t.Fatalf("%s = %d, want 200: %s", path, code, body)
+		}
+		var m modelsBodyJSON
+		if err := json.Unmarshal([]byte(body), &m); err != nil {
+			t.Fatalf("%s not valid JSON: %v: %s", path, err, body)
+		}
+		if len(m.ModelTable.Rows) != 1 || m.ModelTable.Rows[0].Key != "mA" {
+			t.Fatalf("%s modelTable = %+v, want one mA row", path, m.ModelTable.Rows)
+		}
+		return m.Window, m.ModelTable.Rows[0].Calls
+	}
+	if w, c := modelCalls("/models/body"); c != 2 || w == "" {
+		t.Errorf("default face: window %q, calls %d, want the whole ledger's 2", w, c)
+	}
+	if w, c := modelCalls("/models/body?timeframe=1w"); c != 1 || w != "1 week window" {
+		t.Errorf("1w: window %q, calls %d, want the week's 1", w, c)
+	}
+	if w, c := modelCalls("/models/body?timeframe=1mo"); c != 2 || w != "1 month window" {
+		t.Errorf("1mo: window %q, calls %d, want both (the 30-day bound keeps the 8-day-old call)", w, c)
+	}
+	if w, c := modelCalls("/models/body?timeframe=1y"); c != 2 || w != "1 year window" {
+		t.Errorf("1y: window %q, calls %d, want both", w, c)
+	}
+
+	// The metrics totals answer the same bounds.
+	relayCalls := func(path string) (string, int64) {
+		t.Helper()
+		code, _, body := getJSON(t, h.srv.URL, path)
+		if code != http.StatusOK {
+			t.Fatalf("%s = %d, want 200: %s", path, code, body)
+		}
+		var m metricsBodyJSON
+		if err := json.Unmarshal([]byte(body), &m); err != nil {
+			t.Fatalf("%s not valid JSON: %v: %s", path, err, body)
+		}
+		return m.Relay.Window, m.Relay.Calls
+	}
+	if w, c := relayCalls("/metrics/body?timeframe=1w"); c != 1 || w != "1 week window" {
+		t.Errorf("metrics 1w: window %q, calls %d, want the week's 1", w, c)
+	}
+	if w, c := relayCalls("/metrics/body?timeframe=1y"); c != 2 || w != "1 year window" {
+		t.Errorf("metrics 1y: window %q, calls %d, want both", w, c)
+	}
+
+	// The keys fold answers its tab's selection per enrolled alias: no
+	// prices are saved here, so the row's cost stays the dash and the
+	// counts alone tell the window's story.
+	kh := newKeysHarness(t)
+	enrollKey(t, kh, "k1", nil)
+	kh.led.Append(metricsrelay.Entry{At: now.Add(-8 * 24 * time.Hour), Worker: "w", Alias: "k1", Model: "mA", InputTokens: 100, Status: 200})
+
+	keyCalls := func(path string) int64 {
+		t.Helper()
+		code, _, body := getJSON(t, kh.srv.URL, path)
+		if code != http.StatusOK {
+			t.Fatalf("%s = %d, want 200: %s", path, code, body)
+		}
+		var kb keysBodyJSON
+		if err := json.Unmarshal([]byte(body), &kb); err != nil {
+			t.Fatalf("%s not valid JSON: %v: %s", path, err, body)
+		}
+		if len(kb.Rows) != 1 {
+			t.Fatalf("%s rows = %+v, want the enrolled k1", path, kb.Rows)
+		}
+		return kb.Rows[0].Calls
+	}
+	if c := keyCalls("/keys/body"); c != 1 {
+		t.Errorf("keys default face: k1 calls = %d, want the whole ledger's 1", c)
+	}
+	if c := keyCalls("/keys/body?timeframe=1w"); c != 0 {
+		t.Errorf("keys 1w: k1 calls = %d, want the 8-day-old call windowed out", c)
+	}
+	if c := keyCalls("/keys/body?timeframe=1mo"); c != 1 {
+		t.Errorf("keys 1mo: k1 calls = %d, want the month bound keeping the call", c)
+	}
 }
 
 // --- run cost line: override wins over derived -----------------------------
-
 func TestRunLedgerCostOverride(t *testing.T) {
 	led := &metricsrelay.Ledger{}
 	base := time.Now().Add(-time.Hour)
@@ -670,5 +839,136 @@ func TestGradeCardToJSON(t *testing.T) {
 	// nil grade card → nil JSON.
 	if got := gradeCardToJSON(nil); got != nil {
 		t.Errorf("gradeCardToJSON(nil) = %+v, want nil", got)
+	}
+}
+
+// --- the grade row's layout flip -------------------------------------------
+
+// TestRunDetailGradeRowLayout pins the grade row's two faces: a graded run
+// lays the grade card and the metrics card out as one grid row (the
+// dd-run-grade hook inside the grid wrapper), an ungraded run drops the
+// grid wrapper entirely and the metrics card keeps its own bottom margin —
+// the same card never renders a phantom gutter.
+func TestRunDetailGradeRowLayout(t *testing.T) {
+	const grid = `<div class="grid lg:grid-cols-2 gap-3 mb-4">`
+	const metricsCardInGrid = `<div class="card p-4 grid gap-2 text-sm sm:grid-cols-3">`
+	const metricsCardAlone = `<div class="card p-4 mb-4 grid gap-2 text-sm sm:grid-cols-3">`
+
+	t.Run("graded, the cards share the row", func(t *testing.T) {
+		h := newUIHarness(t)
+		id := "listq-iss9"
+		seedGradedRun(t, h, id, time.Now().Add(-time.Hour), activities.GradeStamp{
+			JudgeOne: 3, JudgeTwo: 4.5, Sum: 7.5,
+		})
+		out := h.get(t, "/runs/"+id+"/run-9")
+		if !strings.Contains(out, grid) {
+			t.Errorf("the graded detail page lost the two-card grid row:\n%s", out)
+		}
+		if !strings.Contains(out, `<div class="card p-4 dd-run-grade">`) {
+			t.Errorf("the grade card lost its JSON hook:\n%s", out)
+		}
+		if !strings.Contains(out, metricsCardInGrid) || strings.Contains(out, metricsCardAlone) {
+			t.Errorf("the metrics card must ride the grid (no own margin) on a graded run:\n%s", out)
+		}
+	})
+
+	t.Run("ungraded, the metrics card stands alone", func(t *testing.T) {
+		h := newUIHarness(t)
+		id := "listq-iss9"
+		setDetailRun(t, h, id)
+		// The absence reads on the rendered run region, not the whole page:
+		// the page shell ships the foot script's own copy of the grade hook
+		// (ddUpdateRun's escalation check must keep referencing it so a
+		// grade arriving mid-session still flips the face), and the
+		// ungraded wrapper renders inert with an empty class — the region
+		// fragment is the face under test.
+		region := h.get(t, "/runs/"+id+"/run-"+id+"/body")
+		if strings.Contains(region, grid) || strings.Contains(region, `<div class="card p-4 dd-run-grade">`) {
+			t.Errorf("the ungraded run region rendered the grade row:\n%s", region)
+		}
+		if !strings.Contains(region, metricsCardAlone) {
+			t.Errorf("the ungraded run region lost the metrics card's own margin:\n%s", region)
+		}
+	})
+}
+
+// --- the override's faces on the rendered page -----------------------------
+
+// TestRunDetailOverrideFaces pins the override's page faces: the ledger
+// row renders the derived figure alone until an override is stored, the
+// stored face keeps the derived figure as its visible reference line, the
+// header's Cost cell answers the same effective figure the row does, a
+// restore returns the derived face, and an override survives the store's
+// close and reopen on the same path — the daemon's restart.
+func TestRunDetailOverrideFaces(t *testing.T) {
+	h := newUIHarness(t)
+	id := "listq-iss9"
+	setDetailRun(t, h, id)
+	h.s.swapPrices(map[string]modelPrice{"mA": {In: 3, Out: 2}})
+	h.led.Append(metricsrelay.Entry{
+		At: time.Now().Add(-time.Hour), Worker: "w", Wire: metricsrelay.WireAnthropic,
+		Task: ledgerTaskID(id), Round: "1", Model: "mA", InputTokens: 1_000_000, Status: 200,
+	})
+	storePath := filepath.Join(t.TempDir(), "overrides.db")
+	store, err := openCostOverrideStore(storePath)
+	if err != nil {
+		t.Fatalf("open cost override store: %v", err)
+	}
+	h.s.overrideStore = store
+
+	derivedRow := `<td class="mcell mono" data-th="Cost USD">$3.0000</td>`
+	derivedCostCell := `no priced call renders —">$3.0000</span></div>`
+	out := h.get(t, "/runs/"+id+"/run-"+id)
+	if !strings.Contains(out, derivedRow) {
+		t.Errorf("unoverridden, the ledger row must render the derived figure alone:\n%s", out)
+	}
+	if !strings.Contains(out, derivedCostCell) {
+		t.Errorf("the header's Cost cell must answer the derived total until an override wins:\n%s", out)
+	}
+	if strings.Contains(out, `>derived $3.0000</span>`) {
+		t.Errorf("no override on record, yet the row renders a derived reference line:\n%s", out)
+	}
+
+	// Save $7.5 through the form post: the stored face wins the cell and
+	// the header, and the derived figure drops to the reference line.
+	if code, _, body := postFormNoFollow(t, h.srv.URL, "/runs/"+id+"/run-"+id+"/override",
+		url.Values{"model": {"mA"}, "override": {"7.5"}}); code != http.StatusNoContent {
+		t.Fatalf("save override = %d, want 204: %s", code, body)
+	}
+	out = h.get(t, "/runs/"+id+"/run-"+id)
+	if !strings.Contains(out, `<td class="mcell mono" data-th="Cost USD">$7.5 <span class="text-slate-400 text-xs">derived $3.0000</span></td>`) {
+		t.Errorf("the stored override's row lost the derived reference line:\n%s", out)
+	}
+	if !strings.Contains(out, `no priced call renders —">$7.5000</span></div>`) {
+		t.Errorf("the header's Cost cell must answer the stored figure once it wins:\n%s", out)
+	}
+
+	// The restart: the store closes and reopens on the same path, the way
+	// the daemon rewires it at boot — the stored face must outlive the
+	// handle.
+	store.Close()
+	reopened, err := openCostOverrideStore(storePath)
+	if err != nil {
+		t.Fatalf("reopen cost override store: %v", err)
+	}
+	defer reopened.Close()
+	h.s.overrideStore = reopened
+	out = h.get(t, "/runs/"+id+"/run-"+id)
+	if !strings.Contains(out, `>$7.5 <span class="text-slate-400 text-xs">derived $3.0000</span>`) {
+		t.Errorf("the override did not survive the store's close and reopen:\n%s", out)
+	}
+
+	// Restore (an empty override posts): back to the derived face, the
+	// reference line gone with it.
+	if code, _, body := postFormNoFollow(t, h.srv.URL, "/runs/"+id+"/run-"+id+"/override",
+		url.Values{"model": {"mA"}, "override": {""}}); code != http.StatusNoContent {
+		t.Fatalf("restore override = %d, want 204: %s", code, body)
+	}
+	out = h.get(t, "/runs/"+id+"/run-"+id)
+	if !strings.Contains(out, derivedRow) || !strings.Contains(out, derivedCostCell) {
+		t.Errorf("the restore did not return the derived faces:\n%s", out)
+	}
+	if strings.Contains(out, `>derived $3.0000</span>`) {
+		t.Errorf("a restored run still renders the derived reference line:\n%s", out)
 	}
 }
