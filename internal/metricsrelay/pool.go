@@ -60,6 +60,17 @@ const (
 	QuotaFormatOpenRouterKey = "openrouter-key"
 	QuotaFormatClaude        = "claude"
 	QuotaFormatOpenAI        = "openai"
+	// QuotaFormatVerdict is the Decision API entry's format (the verdict
+	// key dash parity task): its check is the one smallest classify call
+	// (verdict.go — the ProbeDecisionEndpoint request shape) against the
+	// entry's stored url/model/key, binary per the ruling — 200
+	// decision-capable answer = valid, anything else invalid. It has no
+	// usage-percentage source: the quota-state triple stays unknown. The
+	// pool's own form never offers it — the format belongs to the
+	// decision entry alone, and the store's decision row is the only
+	// writer (Keys() skips the decision wire, so no pool scan ever sees
+	// one).
+	QuotaFormatVerdict = "verdict"
 )
 
 const (
@@ -475,6 +486,11 @@ func (p *Pool) QuotaCheck(k *ManagedKey) error {
 	case QuotaFormatClaude, QuotaFormatOpenAI:
 		_, err := p.reactiveQuotaCheck(k)
 		return err
+	case QuotaFormatVerdict:
+		// The Decision API entry's binary classify check (verdict.go):
+		// the verdict persists, the quota triple stays unknown, the entry
+		// is never dried or disabled — observational only.
+		return p.verdictQuotaCheck(k)
 	case "":
 		// Gated off — no declared provider, no quota traffic. The
 		// percentage normalizes to the triple's unknown face: a fresh

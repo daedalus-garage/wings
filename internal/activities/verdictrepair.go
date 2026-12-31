@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/daedalus-garage/wings/internal/config"
+	"github.com/daedalus-garage/wings/internal/metricsrelay"
 )
 
 // repairPromotionThreshold is the confidence a classification of APPROVED
@@ -28,6 +30,20 @@ const repairPromotionThreshold = 0.9
 // the fail-open is the layer's contract, and the strike budget — not a
 // retry loop — is its retry policy.
 const repairTimeout = 60 * time.Second
+
+// verdictReportTimeout bounds one usage-report POST — the report is
+// observability and never rides the repair's own budget (fire-and-forget
+// on its own goroutine, its failure invisible to the consult).
+const verdictReportTimeout = 2 * time.Second
+
+// classifyCall carries the dial facts the usage report needs: whether the
+// classify call went out at all, the HTTP status it reached (0 when the
+// dial never got an answer), and its latency.
+type classifyCall struct {
+	dialed   bool
+	status   int
+	duration time.Duration
+}
 
 // repairReviewVerdict is the NoVerdict repair: it asks the configured
 // decision model (verdict_repair.url / model, key optional) to classify the
@@ -53,9 +69,25 @@ func repairReviewVerdict(ctx context.Context, result ReviewResult) ReviewResult 
 		// real cause — a repair layer that never ran — instead of leaving
 		// the reader to blame a classifier that was never invoked.
 		result.RepairState = "off"
+		// The consult still files its usage report — the off bucket is the
+		// Decision row's outcome mix's third member (Q2), a repair
+		// consultation that dialed nothing. Never blocks: the report is
+		// dropped wholesale when no relay is staged.
+		reportVerdictUsage(metricsrelay.VerdictOutcomeOff, classifyCall{})
 		return result
 	}
-	verdict, confidence, ok := classifyReviewVerdict(ctx, result.Comments)
+	verdict, confidence, ok, call := classifyReviewVerdictCall(ctx, result.Comments)
+	// The consult's outcome (Q2's mix): the promoted bucket is the
+	// high-confidence APPROVED answer — the same condition the promotion
+	// below applies — and everything else that ran is the fail-open: a
+	// refused, timed-out, garbage, or below-threshold classification keeps
+	// the round's pre-repair behavior. One report per consult, its call
+	// facts only when the dial went out.
+	outcome := metricsrelay.VerdictOutcomeFailOpen
+	if ok && verdict == "APPROVED" && confidence >= repairPromotionThreshold {
+		outcome = metricsrelay.VerdictOutcomePromoted
+	}
+	reportVerdictUsage(outcome, call)
 	if !ok {
 		logger.Warn("Verdict repair could not classify the marker-less review; keeping it as changes-requested",
 			"Verdict", "", "Confidence", 0.0, "Repaired", false)
@@ -170,23 +202,34 @@ var verdictDescriptions = map[string]string{
 	"REBUILD":           "the review asks for an implementation change rather than a test change",
 }
 
-// classifyReviewVerdict dials the decision endpoint with one classify-only
-// request — the decision model's native systemone contract (POST <url>
-// plus the request path resolved from the staged WINGS_VERDICT_REPAIR_PATH
-// suffix, the default /systemone when the var is absent; the OpenAI-compat
-// chat paths reject decision-capable models, so no chat-completions
-// fallback exists): state carries the marker-less review as data, and the
-// named "verdict" choice question offers the four markers as criteria,
-// making the answer the pointer head's scored choice rather than generated
-// text. A plain typed HTTP client in the activity path: no tools, no
-// session, no jail, no streaming. It returns the most-likely marker, the
-// classifier's confidence in it, and ok — false on any unconfigured,
-// budget-starved, unreachable, timed-out, or unparseable outcome (the
-// caller's fail-open). Never retried.
+// classifyReviewVerdict is the classify dial's call-fact-less face: the
+// verdict/confidence/ok triple, without the usage report's dial facts —
+// the shape callers that only classify through.
 func classifyReviewVerdict(ctx context.Context, review string) (verdict string, confidence float64, ok bool) {
+	verdict, confidence, ok, _ = classifyReviewVerdictCall(ctx, review)
+	return verdict, confidence, ok
+}
+
+// classifyReviewVerdictCall dials the decision endpoint with one
+// classify-only request — the decision model's native systemone contract
+// (POST <url> plus the request path resolved from the staged
+// WINGS_VERDICT_REPAIR_PATH suffix, the default /systemone when the var is
+// absent; the OpenAI-compat chat paths reject decision-capable models, so
+// no chat-completions fallback exists): state carries the marker-less
+// review as data, and the named "verdict" choice question offers the four
+// markers as criteria, making the answer the pointer head's scored choice
+// rather than generated text. A plain typed HTTP client in the activity
+// path: no tools, no session, no jail, no streaming. It returns the
+// most-likely marker, the classifier's confidence in it, and ok — false on
+// any unconfigured, budget-starved, unreachable, timed-out, or
+// unparseable outcome (the caller's fail-open). Never retried. The fourth
+// return carries the dial facts the usage report files: dialed stays false
+// on every pre-dial skip, status stays 0 when the dial never reached an
+// HTTP answer.
+func classifyReviewVerdictCall(ctx context.Context, review string) (verdict string, confidence float64, ok bool, call classifyCall) {
 	endpoint, model := os.Getenv(config.VerdictRepairURLEnv), os.Getenv(config.VerdictRepairModelEnv)
 	if endpoint == "" || model == "" {
-		return "", 0, false
+		return "", 0, false, classifyCall{}
 	}
 	// The call rides the review activity's remaining StartToClose budget —
 	// the same budget the jailed reviewer round just consumed. A round that
@@ -197,13 +240,13 @@ func classifyReviewVerdict(ctx context.Context, review string) (verdict string, 
 	// headroom discipline as the fallback retry, and the documented
 	// fail-open for a slow endpoint.
 	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < repairTimeout {
-		return "", 0, false
+		return "", 0, false, classifyCall{}
 	}
 	// The question is the marker set itself — verdictMarkers is the single
 	// source, so the choice keys cannot drift from the parser's set.
 	question, ok := verdictQuestion()
 	if !ok {
-		return "", 0, false
+		return "", 0, false, classifyCall{}
 	}
 	reqBody, err := json.Marshal(systemoneRequest{
 		Model:     model,
@@ -211,42 +254,102 @@ func classifyReviewVerdict(ctx context.Context, review string) (verdict string, 
 		Questions: map[string]systemoneQuestion{verdictQuestionKey: question},
 	})
 	if err != nil { // unreachable: struct of marshalable values
-		return "", 0, false
+		return "", 0, false, classifyCall{}
 	}
 	callCtx, cancel := context.WithTimeout(ctx, repairTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(callCtx, http.MethodPost,
 		decisionRequestURL(endpoint), bytes.NewReader(reqBody))
 	if err != nil {
-		return "", 0, false
+		return "", 0, false, classifyCall{}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if key := os.Getenv(config.VerdictRepairKeyEnv); key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
+	start := time.Now()
 	resp, err := http.DefaultClient.Do(req)
+	call = classifyCall{dialed: true, duration: time.Since(start)}
 	if err != nil {
-		return "", 0, false
+		return "", 0, false, call
 	}
 	defer resp.Body.Close()
+	call.status = resp.StatusCode
 	if resp.StatusCode != http.StatusOK {
-		return "", 0, false
+		return "", 0, false, call
 	}
 	answers, err := decodeDecisionAnswers(resp.Body)
 	if err != nil {
-		return "", 0, false
+		return "", 0, false, call
 	}
 	answer, answered := answers[verdictQuestionKey]
 	if !answered || !slices.Contains(verdictMarkers, answer.Choice) {
-		return "", 0, false
+		return "", 0, false, call
 	}
 	// A confidence outside [0,1] — a different scale, a misread field — is
 	// garbage like any other malformed answer: fail open rather than let a
 	// rescaled number impersonate certainty.
 	if answer.Confidence < 0 || answer.Confidence > 1 {
-		return "", 0, false
+		return "", 0, false, call
 	}
-	return answer.Choice, answer.Confidence, true
+	return answer.Choice, answer.Confidence, true, call
+}
+
+// reportVerdictUsage files the consult's one fire-and-forget usage report
+// with the metrics relay (the verdict parity task, design decision 5): the
+// outcome is the consult's, the call facts ride only when a classify call
+// was dialed. The relay root is derived from the staged relay env roots —
+// the same vars the per-round staging reads, exported bare
+// (http://127.0.0.1:<port>) at worker boot — by replacing the path with
+// the report endpoint, the derivation the status probe already uses.
+// Absent, unparsable, or dead, the report is silently dropped on its own
+// goroutine: a dead or absent relay never blocks or fails a repair — the
+// fail-open contract covers its telemetry too.
+func reportVerdictUsage(outcome string, call classifyCall) {
+	root := ""
+	for _, env := range []string{config.MetricsRelayAnthropicEnv, config.MetricsRelayOpenAIEnv} {
+		raw := envLookup(os.Environ(), env)
+		if raw == "" {
+			continue
+		}
+		u, err := url.Parse(raw)
+		if err != nil || u.Host == "" {
+			continue
+		}
+		u.Path = metricsrelay.PathVerdictReport
+		u.RawQuery, u.Fragment, u.User = "", "", nil
+		root = u.String()
+		break
+	}
+	if root == "" {
+		return
+	}
+	payload := struct {
+		Outcome    string `json:"outcome"`
+		Status     *int   `json:"status,omitempty"`
+		DurationMS *int64 `json:"duration_ms,omitempty"`
+	}{Outcome: outcome}
+	if call.dialed {
+		status := call.status
+		ms := call.duration.Milliseconds()
+		payload.Status, payload.DurationMS = &status, &ms
+	}
+	body, err := json.Marshal(payload)
+	if err != nil { // unreachable: struct of marshalable values
+		return
+	}
+	req, err := http.NewRequest(http.MethodPost, root, bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	go func() {
+		client := &http.Client{Timeout: verdictReportTimeout}
+		resp, err := client.Do(req)
+		if err == nil {
+			resp.Body.Close()
+		}
+	}()
 }
 
 // verdictQuestion builds the named verdict choice question from the

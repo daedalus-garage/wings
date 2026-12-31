@@ -188,10 +188,15 @@ type Entry struct {
 // concurrent append and query; the daemon process is its only writer and
 // reader.
 type Ledger struct {
-	mu       sync.Mutex
-	store    *Store
-	entries  []Entry // memory mode only
-	onAppend func(Entry)
+	mu      sync.Mutex
+	store   *Store
+	entries []Entry // memory mode only
+	// verdictCalls are the repair path's verdict-usage reports in memory
+	// mode — sqlite mode rides the store's verdict_calls table instead.
+	// Unbounded like the entries slice: the reports land one per
+	// marker-less review round, the no-disk posture's own scale.
+	verdictCalls []VerdictCall // memory mode only
+	onAppend     func(Entry)
 }
 
 // NewLedger returns a ledger persisting through the store.
@@ -234,6 +239,40 @@ func (l *Ledger) onAppendRead() func(Entry) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.onAppend
+}
+
+// AppendVerdictCall records one repair consult's verdict-usage report:
+// sqlite mode writes the verdict_calls row, memory mode appends the
+// slice. Best-effort like Append — the reporter fails open regardless of
+// what becomes of its report.
+func (l *Ledger) AppendVerdictCall(v VerdictCall) {
+	if l.store != nil {
+		l.store.AppendVerdictCall(v)
+		return
+	}
+	l.mu.Lock()
+	l.verdictCalls = append(l.verdictCalls, v)
+	l.mu.Unlock()
+}
+
+// VerdictCalls returns every recorded verdict call, oldest first — the
+// Decision row's metric fold's full-window read. The result is a fresh
+// slice; callers may filter it in place. A failed store read answers nil
+// (logged) — the fold degrades to zeros, never a fabricated metric.
+func (l *Ledger) VerdictCalls() []VerdictCall {
+	if l.store != nil {
+		calls, err := l.store.VerdictCalls()
+		if err != nil {
+			log.Printf("metricsrelay: verdict calls read: %v", err)
+			return nil
+		}
+		return calls
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]VerdictCall, len(l.verdictCalls))
+	copy(out, l.verdictCalls)
+	return out
 }
 
 // Len reports the ledger's current size.
@@ -705,6 +744,11 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		r.serveCapture(w, req)
 	case req.URL.Path == "/capture/latest" && req.Method == http.MethodGet:
 		r.serveLatestCapture(w, req)
+	case req.URL.Path == PathVerdictReport && req.Method == http.MethodPost:
+		// The repair path's fire-and-forget verdict-usage report (the
+		// verdict parity task): one nullable payload per repair consult,
+		// loopback like everything else on this listener.
+		r.serveVerdictReport(w, req)
 	// The managed pool's surfaces (off entirely with no pool wired): the
 	// seat proxies beside the worker proxies, and the CRUD endpoints the
 	// keys screen's remote callers ride — loopback only, like everything

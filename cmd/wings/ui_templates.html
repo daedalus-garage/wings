@@ -2138,31 +2138,43 @@ document.querySelectorAll('form[action$="/override"],form[action$="/restore"]').
      or resize closes the menus rather than let a fixed card drift off
      its trigger. */
   (function(){
+   /* the menu regions: the pool table's poll div and the Decision
+      section — the decision row's Actions dropdown lives outside the
+      polled region, so both get the same close-on-click, fixed-lift
+      treatment (the parity task's decision-row dropdown). */
+   var regions = [];
    var poll = document.querySelector('div[data-dd-get="/keys/body"]');
-   if (!poll) return;
+   if (poll) regions.push(poll);
+   var decision = document.getElementById('decision-api');
+   if (decision) regions.push(decision);
+   if (!regions.length) return;
    function closeMenus(){
-    poll.querySelectorAll('details.key-actions[open]').forEach(function(d){ d.open = false; });
+    regions.forEach(function(region){
+     region.querySelectorAll('details.key-actions[open]').forEach(function(d){ d.open = false; });
+    });
    }
-   poll.addEventListener('click', function(e){
-    var d = e.target.closest ? e.target.closest('details.key-actions') : null;
-    if (d && !e.target.closest('summary')) d.open = false;
+   regions.forEach(function(region){
+    region.addEventListener('click', function(e){
+     var d = e.target.closest ? e.target.closest('details.key-actions') : null;
+     if (d && !e.target.closest('summary')) d.open = false;
+    });
+    /* toggle does not bubble — the capture listener on the region is
+       the only vantage that sees the menus' toggles wholesale. */
+    region.addEventListener('toggle', function(e){
+     var d = e.target, menu = d.querySelector && d.querySelector('.absolute');
+     if (!menu) return;
+     if (!d.open) { menu.style.position = menu.style.top = menu.style.left = ''; return; }
+     var r = d.querySelector('summary').getBoundingClientRect();
+     menu.style.position = 'fixed';
+     if (r.bottom + menu.offsetHeight + 8 > window.innerHeight) {
+      menu.style.left = (r.right - menu.offsetWidth) + 'px';
+      menu.style.top = (r.top - menu.offsetHeight - 8) + 'px';
+     } else {
+      menu.style.left = (r.right - menu.offsetWidth) + 'px';
+      menu.style.top = (r.bottom - 4) + 'px';
+     }
+    }, true);
    });
-   /* toggle does not bubble — the capture listener on the poll div is
-      the only vantage that sees the menus' toggles wholesale. */
-   poll.addEventListener('toggle', function(e){
-    var d = e.target, menu = d.querySelector && d.querySelector('.absolute');
-    if (!menu) return;
-    if (!d.open) { menu.style.position = menu.style.top = menu.style.left = ''; return; }
-    var r = d.querySelector('summary').getBoundingClientRect();
-    menu.style.position = 'fixed';
-    if (r.bottom + menu.offsetHeight + 8 > window.innerHeight) {
-     menu.style.left = (r.right - menu.offsetWidth) + 'px';
-     menu.style.top = (r.top - menu.offsetHeight - 8) + 'px';
-    } else {
-     menu.style.left = (r.right - menu.offsetWidth) + 'px';
-     menu.style.top = (r.bottom - 4) + 'px';
-    }
-   }, true);
    window.addEventListener('scroll', closeMenus, true);
    window.addEventListener('resize', closeMenus);
   })();
@@ -2183,24 +2195,9 @@ document.querySelectorAll('form[action$="/override"],form[action$="/restore"]').
  {{end}}
  <div id="decision-api" class="mt-4">
   <div class="mb-1 font-medium">Decision API</div>
-   <p class="text-xs text-slate-500 mb-2">The marker-less review verdict repair's endpoint (the <span class="mono">/v1</span> base, systemone decision contract), exported at worker boot under the env names below — the source the review activity reads. {{if .Decision.Managed}}These are the dash-managed entry's values (alias <span class="mono">verdict_repair</span>, wire <span class="mono">decision</span>) — a saved entry overrides the config's <span class="mono">verdict_repair</span> section at worker boot{{if .Decision.Sealed}} only while the store is unsealed; this store is password-sealed and workers hold no dash password, so their boots read it locked and the config's section stands{{end}}.{{else}}These are the config's <span class="mono">verdict_repair</span> section's values; a dash-managed entry, once saved{{if .DecisionForm.Open}} below{{end}}, overrides them at worker boot{{if .Decision.Sealed}} only while the store is unsealed — this store is password-sealed and workers hold no dash password, so their boots would read it locked and keep this section{{end}}.{{end}}</p>
-  <div class="card overflow-x-auto mb-4">
-   <table class="w-full text-sm text-left">
-    <thead class="text-left text-xs text-slate-500 border-b border-slate-200 dark:border-slate-800">
-     <tr><th scope="col" class="p-3">URL</th><th scope="col">Model</th><th scope="col">Key</th><th scope="col">Boot export</th></tr>
-    </thead>
-    <tbody>
-     <tr class="border-b last:border-0 border-slate-100 dark:border-slate-800/70 align-top">
-      <td class="p-3 mono text-xs">{{.Decision.URL}}</td>
-      <td class="mono text-xs pt-3">{{.Decision.Model}}</td>
-      <td class="mono text-xs pt-3" title="masked — the key material is never rendered">{{.Decision.Key}}</td>
-      <td class="mono text-xs pt-3">{{.Decision.Export}}</td>
-     </tr>
-    </tbody>
-   </table>
-   {{if not .Decision.Set}}<div class="p-3 text-xs text-amber-700 dark:text-amber-400 border-t border-slate-200 dark:border-slate-800">Not configured — the repair layer is off, and every marker-less review verdict parks unrouted. {{if .DecisionForm.Open}}Save the entry below (url and model required, key optional).{{else}}Set the <span class="mono">verdict_repair</span> section (url, model, optional key) in the config{{if .View.Locked}}, or unlock the store above to edit the entry here{{end}}.{{end}}</div>{{end}}
+  <div id="decision-body">
+{{template "frag_decision_body" .}}
   </div>
-  {{if .DecisionForm.Open}}{{template "frag_decision_form" .DecisionForm}}{{else if .DecisionForm.Err}}<div class="rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-600 dark:text-red-400 mb-3">{{.DecisionForm.Err}}</div>{{end}}
  </div>
 </main>
 {{template "foot"}}
@@ -2671,6 +2668,15 @@ document.querySelectorAll('form[action$="/override"],form[action$="/restore"]').
     {{if .Errors.model}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.model}}</p>{{end}}
    </div>
    <div>
+    <label class="lbl" for="df-quota">Quota format <span class="font-normal">(optional)</span></label>
+    <select id="df-quota" name="quota_format" class="inp mono">
+     <option value="" {{if not .QuotaFormat}}selected{{end}}>— none —</option>
+     <option value="verdict" {{if eq .QuotaFormat "verdict"}}selected{{end}}>verdict</option>
+    </select>
+    <p class="text-xs text-slate-500 mt-1"><span class="mono">verdict</span> runs the format's one small classify check — a 200 decision-capable answer is valid, anything else invalid. No usage percentage exists for it: the quota face stays unknown.</p>
+    {{if .Errors.quota_format}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.quota_format}}</p>{{end}}
+   </div>
+   <div>
     <label class="lbl" for="df-key">API key <span class="font-normal">(optional)</span></label>
     <input id="df-key" name="key" type="password" class="inp mono" placeholder="{{if .HasKey}}saved ({{.KeyMasked}}) — retype to change{{else}}unset — a local relay needs none{{end}}" autocomplete="new-password">
     <p class="text-xs text-slate-500 mt-1">Write-only: {{if .Editing}}blank keeps the saved key{{else}}stored once, never rendered back{{end}}; sent as the Bearer material when set.</p>
@@ -2689,4 +2695,38 @@ document.querySelectorAll('form[action$="/override"],form[action$="/restore"]').
 {{if .Err}}<span class="text-red-600 dark:text-red-400">probe failed — {{.Err}}{{if .Status}} (status <span class="mono">{{.Status}}</span>){{end}} at {{.At}}</span>
 {{else}}<span class="text-emerald-700 dark:text-emerald-400">endpoint live — classify answered, status <span class="mono">{{.Status}}</span> at {{.At}}</span>
 {{end}}
+{{end}}
+
+{{define "frag_decision_body"}}{{/* the Decision API section's refreshable body: the prose, the row with its quota/validity/verdict-call faces and the Actions dropdown (the parity task's design decisions 3 and 4 — Edit, Validate, Check Now, Delete; no Replicate: one reserved entry, no Re-enable: no dry state), and the form slot. The row's Validate, Check Now, and Delete post back here (hx-target #decision-body), so the faces re-render from the store in place. */}}
+   <p class="text-xs text-slate-500 mb-2">The marker-less review verdict repair's endpoint (the <span class="mono">/v1</span> base, systemone decision contract), exported at worker boot under the env names below — the source the review activity reads. {{if .Decision.Managed}}These are the dash-managed entry's values (alias <span class="mono">verdict_repair</span>, wire <span class="mono">decision</span>) — a saved entry overrides the config's <span class="mono">verdict_repair</span> section at worker boot{{if .Decision.Sealed}} only while the store is unsealed; this store is password-sealed and workers hold no dash password, so their boots read it locked and the config's section stands{{end}}.{{else}}These are the config's <span class="mono">verdict_repair</span> section's values; a dash-managed entry, once saved{{if .DecisionForm.Open}} below{{end}}, overrides them at worker boot{{if .Decision.Sealed}} only while the store is unsealed — this store is password-sealed and workers hold no dash password, so their boots would read it locked and keep this section{{end}}.{{end}}</p>
+   {{if .DecisionFlash}}<div class="card p-3 text-sm mb-3">{{.DecisionFlash}}</div>{{end}}
+   <div class="card overflow-x-auto mb-4">
+    <table class="w-full text-sm text-left">
+     <thead class="text-left text-xs text-slate-500 border-b border-slate-200 dark:border-slate-800">
+      <tr><th scope="col" class="p-3">URL</th><th scope="col">Model</th><th scope="col">Key</th><th scope="col">Boot export</th><th scope="col">Quota</th><th scope="col">Validity</th><th scope="col">Verdict calls</th><th scope="col"></th></tr>
+     </thead>
+     <tbody>
+      <tr class="border-b last:border-0 border-slate-100 dark:border-slate-800/70 align-top">
+       <td class="p-3 mono text-xs">{{.Decision.URL}}</td>
+       <td class="mono text-xs pt-3">{{.Decision.Model}}</td>
+       <td class="mono text-xs pt-3" title="masked — the key material is never rendered">{{.Decision.Key}}</td>
+       <td class="mono text-xs pt-3">{{.Decision.Export}}</td>
+       <td class="mono text-xs pt-3">{{if .Decision.QuotaFormat}}{{.Decision.QuotaFormat}}{{else}}<span class="text-slate-500">—</span>{{end}}</td>
+       <td class="text-xs pt-3" title="the stored validate verdict — the row's Validate action persists it"><span class="{{.Decision.ValidateCls}}">{{.Decision.ValidateLabel}}</span>{{if .Decision.ValidatedAgo}} <span class="text-slate-500">· {{.Decision.ValidatedAgo}}</span>{{end}}</td>
+       <td class="mono text-xs pt-3" title="the repair path's verdict-usage reports: promoted / fail-open / off — off rounds dialed nothing, so the call count covers dialed classify calls only; failures are dialed calls with no HTTP answer or a non-2xx">{{.Decision.Metrics.Calls}} calls · promoted {{.Decision.Metrics.Promoted}} · fail-open {{.Decision.Metrics.FailOpen}} · off {{.Decision.Metrics.Off}} · failures {{.Decision.Metrics.Failures}}<br>p50 {{.Decision.Metrics.P50}} · p95 {{.Decision.Metrics.P95}} · last {{.Decision.Metrics.Last}}</td>
+      {{if .Decision.Managed}}<td class="p-3"><details class="key-actions relative inline-block text-left">
+       <summary class="btn !px-2 !py-1 text-xs inline-flex items-center gap-1 cursor-pointer select-none">Actions <span class="text-slate-400">▾</span></summary>
+       <div class="absolute right-0 top-full mt-1 w-44 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg z-10 py-1">
+        <a class="block px-3 py-1.5 text-xs hover:bg-slate-100 dark:hover:bg-slate-800" href="#decision-form">Edit</a>
+        <button type="button" class="block w-full text-left px-3 py-1.5 text-xs hover:bg-slate-100 dark:hover:bg-slate-800 {{.Decision.ValidateCls}}" hx-post="/keys/decision/validate" hx-target="#decision-body" hx-swap="innerHTML">{{.Decision.ValidateLabel}}</button>
+        <button type="button" class="block w-full text-left px-3 py-1.5 text-xs hover:bg-slate-100 dark:hover:bg-slate-800" hx-post="/keys/decision/check" hx-target="#decision-body" hx-swap="innerHTML">Check Now</button>
+        <button type="button" class="block w-full text-left px-3 py-1.5 text-xs text-red-600 dark:text-red-400 hover:bg-slate-100 dark:hover:bg-slate-800" hx-post="/keys/decision/delete" hx-confirm="Delete the dash-managed verdict_repair entry? Worker boots fall back to the config's verdict_repair section at their next boot." hx-target="#decision-body" hx-swap="innerHTML">Delete</button>
+       </div>
+      </details></td>{{else}}<td></td>{{end}}
+      </tr>
+     </tbody>
+    </table>
+    {{if not .Decision.Set}}<div class="p-3 text-xs text-amber-700 dark:text-amber-400 border-t border-slate-200 dark:border-slate-800">Not configured — the repair layer is off, and every marker-less review verdict parks unrouted. {{if .DecisionForm.Open}}Save the entry below (url and model required, key optional).{{else}}Set the <span class="mono">verdict_repair</span> section (url, model, optional key) in the config{{if .View.Locked}}, or unlock the store above to edit the entry here{{end}}.{{end}}</div>{{end}}
+   </div>
+   {{if .DecisionForm.Open}}{{template "frag_decision_form" .DecisionForm}}{{else if .DecisionForm.Err}}<div class="rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-600 dark:text-red-400 mb-3">{{.DecisionForm.Err}}</div>{{end}}
 {{end}}
