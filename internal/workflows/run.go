@@ -407,6 +407,19 @@ type pipelineRun struct {
 	// never resumed from either reviewer's session.
 	judgeSession string
 
+	// scopeViolations is the run's append-only write-scope violation
+	// record (maintainer ruling, 2026-12-31): one entry per
+	// VerifyWriteScopeActivity verify that flagged round-attributable
+	// frozen-path writes or deletions. Writer: enforceWriteScope
+	// (internal/workflows/writescope.go), which appends before every
+	// route-back/park; reader: review(), which renders the record into
+	// every dispatched reviewer round's focus. A later clean verify never
+	// clears earlier entries — a violation fixed by a revert stays on the
+	// record, because it is still a fact about the work under judgment.
+	// Workflow-local like the judge fields above: replay re-derives it
+	// deterministically from the recorded scope-check activity results.
+	scopeViolations []string
+
 	devSession, testSession             string
 	devReviewSession, testReviewSession string
 
@@ -1636,6 +1649,22 @@ type reviewOpts struct {
 	skill    string
 }
 
+// renderScopeViolations renders the run's accumulated write-scope
+// violation record as the block review() appends to every dispatched
+// reviewer round's focus. It names the violated paths, the stage and role
+// that wrote them, and states the fixed-or-not framing: the record is
+// history and context for the reviewer's awareness — it instructs no
+// verdict, and the violating edits may have since been reverted.
+func (r *pipelineRun) renderScopeViolations() string {
+	var b strings.Builder
+	b.WriteString("Write-scope violations recorded during this run (historical context, not a verdict):")
+	for _, e := range r.scopeViolations {
+		b.WriteString("\n- " + e)
+	}
+	b.WriteString("\nThese edits crossed the round's phase write scope at the time; they may have since been reverted. Treat the record as background on the work under judgment.")
+	return b.String()
+}
+
 // review asks the reviewer for a verdict on the worktree's current state,
 // retrying the same round across timeouts — there is no partial work to
 // continue, the verdict simply never arrived. opts.touchesJail marks the
@@ -1750,6 +1779,18 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 			}
 			return result, nil
 		}
+	}
+	// The run's write-scope violation record (scopeViolations) rides
+	// every dispatched reviewer round (maintainer ruling, 2026-12-31):
+	// a round that crossed its phase write scope is a fact about the
+	// work under judgment even after a revert, so the reviewer sees the
+	// record as historical context in its focus. One append here — the
+	// shared seam every reviewer seat dispatches through (code, test,
+	// skill, triage) — rendered from workflow-local state, so replay
+	// re-derives it; the unchanged-diff swift carry above dispatches no
+	// reviewer round, so it carries no record.
+	if len(r.scopeViolations) > 0 {
+		opts.focus += "\n\n" + r.renderScopeViolations()
 	}
 	for {
 		var result activities.ReviewResult
