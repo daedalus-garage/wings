@@ -142,6 +142,11 @@ type workerRow struct {
 	// StatusAge describes the status file's freshness ("2s ago", "stale",
 	// or "" when the worker published none).
 	StatusAge string `json:"status_age,omitempty"`
+	// statusAt is the fresh status file's own stamp, kept beside the
+	// rendered age so the dash can derive the age from its data-derived
+	// clock (payload determinism) instead of the wall clock this string
+	// folds against for the report table.
+	statusAt time.Time
 }
 
 // usageReport is the whole report — the JSON document and the source of
@@ -292,6 +297,7 @@ func collectWorkerRows() []workerRow {
 				row.SlotsTotal = st.SlotsTotal
 				row.RoundsWaiting = st.RoundsWaiting
 				row.StatusAge = time.Since(st.Updated).Round(time.Second).String() + " ago"
+				row.statusAt = st.Updated
 			} else if row.Running {
 				row.StatusAge = "stale"
 			}

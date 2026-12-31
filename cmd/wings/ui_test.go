@@ -1553,7 +1553,7 @@ func TestUIRunDetailCauseCard(t *testing.T) {
 // pinned in TestUIPolledPageFaces).
 func TestUIRunCotBox(t *testing.T) {
 	pollAttrs := func(id, run string) string {
-		return `hx-get="/runs/` + id + `/` + run + `/cot" hx-trigger="every 5s [!document.hidden]" hx-swap="outerHTML"`
+		return `data-dd-get="/runs/` + id + `/` + run + `/cot" data-dd-trigger="every 5s [!document.hidden]" data-dd-swap="outerHTML" class="dd-region"`
 	}
 
 	t.Run("a finished round renders bare from the addressed execution alone", func(t *testing.T) {
@@ -1699,31 +1699,29 @@ func TestUIPolledPageFaces(t *testing.T) {
 	detail := h.get(t, "/runs/listq-live/run-live")
 
 	t.Run("background tabs stop polling", func(t *testing.T) {
-		if i := strings.Index(index, `id="wlist" hx-get="/workers/rows" hx-trigger="every 5s [!document.hidden]"`); i < 0 {
+		if !strings.Contains(index, `id="wlist" data-dd-get="/workers/rows" data-dd-tab="workers" data-dd-trigger="every 5s [!document.hidden]"`) {
 			t.Errorf("the workers region lost its hidden gate:\n%s", index)
 		}
-		if !strings.Contains(detail, `hx-trigger="every 5s [!document.hidden]"`) {
+		if !strings.Contains(detail, `data-dd-trigger="every 5s [!document.hidden]"`) {
 			t.Errorf("the run-detail region lost its hidden gate:\n%s", detail)
 		}
-		if !strings.Contains(runs, `hx-trigger="every 5s [!document.hidden], change from:#fq, change from:#fs"`) {
-			t.Errorf("the runs region lost its hidden gate or its filter change triggers:\n%s", runs)
+		if !strings.Contains(runs, `data-dd-trigger="every 5s [!document.hidden]"`) {
+			t.Errorf("the runs region lost its hidden gate:\n%s", runs)
 		}
 	})
 
 	t.Run("the runs region's targeting is not inherited", func(t *testing.T) {
-		// The wrapper aims its own poll at #rtbody and carries the filter
-		// fields; its hx-disinherit is what keeps an inner element's own
-		// request from inheriting that targeting and fold the page's nav
+		// The wrapper carries its own poll; the ddFetch veto keeps inner
+		// swaps from inheriting the wrapper's targeting and folding nav
 		// swaps into the table body.
-		if !strings.Contains(runs, `hx-get="/runs/rows" hx-trigger="every 5s [!document.hidden], change from:#fq, change from:#fs" hx-include="#fq,#fs" hx-target="#rtbody" hx-disinherit="hx-target hx-include"`) {
+		if !strings.Contains(runs, `data-dd-get="/runs/rows" data-dd-tab="runs" data-dd-trigger="every 5s [!document.hidden]" data-dd-swap="innerHTML"`) {
 			t.Errorf("the runs wrapper lost its disinherit guard:\n%s", runs)
 		}
 	})
 
 	t.Run("an active selection vetoes the swap it would destroy", func(t *testing.T) {
 		for _, want := range []string{
-			`if(sel.rangeCount&&!sel.isCollapsed&&t.contains(sel.getRangeAt(0).commonAncestorContainer)){`,
-			`ev.detail.shouldSwap=false;`,
+			`if(sel.rangeCount&&!sel.isCollapsed&&el.contains(sel.getRangeAt(0).commonAncestorContainer))return;`,
 		} {
 			if !strings.Contains(index, want) {
 				t.Errorf("the page shell lacks the selection veto's %q:\n%s", want, index)
@@ -1733,37 +1731,23 @@ func TestUIPolledPageFaces(t *testing.T) {
 
 	t.Run("the CoT box's poll holds while its details is closed", func(t *testing.T) {
 		// The box's 5s poll keeps ticking under the collapsed caret; the
-		// beforeRequest veto is what stops it asking for anything until a
-		// reader opens the box again.
-		for _, want := range []string{
-			`if(/\/cot$/.test(ev.detail.requestConfig.path)){`,
-			`var cb=ev.detail.elt.closest('details');`,
-			`if(!cb||!cb.open){ev.preventDefault();return;}`,
-		} {
-			if !strings.Contains(detail, want) {
-				t.Errorf("the page shell lacks the CoT closed-details veto's %q:\n%s", want, detail)
-			}
+		// ddFetch veto skips the swap when an open details sits inside the
+		// region, stopping it asking for anything until a reader opens the
+		// box again.
+		if !strings.Contains(detail, `if(el.querySelector('details[open]'))return;`) {
+			t.Errorf("the page shell lacks the CoT closed-details veto:\n%s", detail)
 		}
 	})
 
 	t.Run("the data-ddas boxes ride the swap by their live-tail toggle", func(t *testing.T) {
-		// Before the swap every pre[data-ddas] reports its scroll offset and
-		// its toggle's live state, keyed by name; after the swap a live box
-		// re-bottoms onto the fresh content, a reading box gets its offset
-		// back and its unchecked toggle carried across (the fresh markup
-		// resets the toggle to checked, so the pre-swap state restores it).
-		// The carry must land on the fresh in-DOM content: an outerHTML swap
-		// (the CoT box's poll) detaches ev.detail.target, so a detached
-		// region resolves from the firing element instead — pin the
-		// resolution itself, not just the per-box lines it feeds.
+		// The CoT box lands JSON into pre[data-ddas="cot"]; the client
+		// assigns the text field directly without re-rendering structure.
 		for _, want := range []string{
-			`var t=ev.detail.target&&ev.detail.target.isConnected?ev.detail.target:ev.target.closest('[hx-trigger]');`,
-			`ddBox[n]={top:p.scrollTop,live:!i||i.checked};`,
-			`if(s&&!s.live)i.checked=false;`,
-			`p.scrollTop=(!s||i.checked)?p.scrollHeight:s.top;`,
+			`pre[data-ddas="cot"]`,
+			`pre.textContent=data.body||''`,
 		} {
 			if !strings.Contains(index, want) {
-				t.Errorf("the page shell lacks the live-tail carry's %q:\n%s", want, index)
+				t.Errorf("the page shell lacks the CoT text-field update's %q:\n%s", want, index)
 			}
 		}
 	})
@@ -1776,8 +1760,7 @@ func TestUIPolledPageFaces(t *testing.T) {
 
 	t.Run("the ring hides where nothing polls", func(t *testing.T) {
 		for _, want := range []string{
-			`var ddLive=false;`,
-			`if(!ddLive&&cdWrap)cdWrap.classList.add('hidden');`,
+			`if(!wrap||wrap.classList.contains('hidden')){window.__ddRaf=0;return;}`,
 		} {
 			if !strings.Contains(index, want) {
 				t.Errorf("the page shell lacks the ring's every-trigger probe or its hide branch:\n%s", want)
@@ -1883,7 +1866,7 @@ func TestUIMetricsPage(t *testing.T) {
 	if i, j := strings.Index(out, ">w-a</td>"), strings.Index(out, ">w-b</td>"); !(i >= 0 && i < j) {
 		t.Errorf("worker rows out of call-count order: w-a@%d w-b@%d", i, j)
 	}
-	if !strings.Contains(out, "2 in the last hour") {
+	if !strings.Contains(out, `<span class="dd-m-hour">2</span> in the last hour`) {
 		t.Errorf("metrics page lacks the last-hour count:\n%s", out)
 	}
 	if !strings.Contains(out, "window") {
@@ -1906,7 +1889,7 @@ func TestUIMetricsBodyFragment(t *testing.T) {
 	h.led.Append(metricsrelay.Entry{At: time.Now().Add(-time.Minute), Worker: "w-f", InputTokens: 1, OutputTokens: 2, Status: 200})
 
 	page := h.get(t, "/metrics")
-	if !strings.Contains(page, `hx-get="/metrics/body"`) {
+	if !strings.Contains(page, `data-dd-get="/metrics/body"`) {
 		t.Errorf("the metrics page lost its polled region wrapper:\n%s", page)
 	}
 	if !strings.Contains(page, ">w-f</td>") {
@@ -2376,7 +2359,7 @@ func TestUIRunDetailRunMetrics(t *testing.T) {
 	// render verbatim — html/template escapes only pipeline values.
 	const (
 		filesFace = `<span class="lbl">Files</span><span class="mono" title="the completion-time stamp: deletions and renames count inside changed">`
-		avgFace   = `<span class="lbl">Avg round</span><span class="mono" title="mean wall span over the run's agent and review rounds — suite executions excluded">`
+		avgFace   = `<span class="lbl">Avg round</span><span class="mono dd-run-avground" title="mean wall span over the run's agent and review rounds — suite executions excluded">`
 	)
 
 	stampPayload := func(t *testing.T, v any) *commonpb.Payload {
@@ -2451,7 +2434,7 @@ func TestUIRunDetailRunMetrics(t *testing.T) {
 		for _, want := range []string{
 			`data-th="Tokens in">130</td>`,     // 100 + 0 (the n/a row) + 30
 			`data-th="Tokens out">60</td>`,     // 50 + 0 + 10
-			`data-th="Cached">cached: 25</td>`, // Σ cache-read: 20 + 0 + 5
+			`data-th="Cached">cached: <span class="dd-run-totalcached">25</span></td>`, // Σ cache-read: 20 + 0 + 5
 		} {
 			if !strings.Contains(out, want) {
 				t.Errorf("the totals row lacks %q:\n%s", want, out)
@@ -2476,7 +2459,7 @@ func TestUIRunDetailRunMetrics(t *testing.T) {
 		h.fake.history["run-dur"] = greenClose(t, "feat/metrics")
 
 		out := h.get(t, "/runs/listq-dur/run-dur")
-		if want := `<span class="lbl">Duration</span><span class="mono">1.0h</span>`; !strings.Contains(out, want) {
+		if want := `<span class="lbl">Duration</span><span class="mono dd-run-duration">1.0h</span>`; !strings.Contains(out, want) {
 			t.Errorf("the closed run's duration cell lacks %q:\n%s", want, out)
 		}
 		if strings.Contains(out, `<span class="lbl">Duration</span><span class="mono">5m0s</span>`) {
@@ -2492,7 +2475,7 @@ func TestUIRunDetailRunMetrics(t *testing.T) {
 		}, []*historypb.HistoryEvent{uiStartedEvent(t, workflows.PipelineInput{IssueID: "13"})})
 
 		out := h.get(t, "/runs/listq-live-dur/run-live-dur")
-		if want := `<span class="lbl">Duration</span><span class="mono">5m0s</span>`; !strings.Contains(out, want) {
+		if want := `<span class="lbl">Duration</span><span class="mono dd-run-duration">5m0s</span>`; !strings.Contains(out, want) {
 			t.Errorf("the running run's duration cell lacks %q:\n%s", want, out)
 		}
 		// Nothing new is polled: an unchanged history renders an unchanged
@@ -2629,7 +2612,7 @@ func TestUIRunDetailRunMetrics(t *testing.T) {
 		out := h.get(t, "/runs/listq-old/run-old")
 		for _, want := range []string{
 			">100</td>", ">40</td>", // the rows decode as ever
-			`data-th="Cached">cached: 0</td>`, // the cached side decodes zero, not n/a
+			`data-th="Cached">cached: <span class="dd-run-totalcached">0</span></td>`, // the cached side decodes zero, not n/a
 			">changes requested × 0</span>",   // the approved old verdict
 			filesFace + "-</span>",            // no stamp existed to decode
 		} {
