@@ -396,6 +396,17 @@ type pipelineRun struct {
 	// from recorded results.
 	lastVerdictRebuild map[reviewerKey]bool
 
+	// judgeRan latches the reviewer-conflict arbitration: one short-lived
+	// RoleJudge round per run (maintainer ruling, 2026-12-31). Once it has
+	// ruled, a recurring conflict falls back to the standing rebuild cap —
+	// the judge is the tie-breaker, never a loop participant. Workflow-local
+	// like every counter here: replay re-derives it from the recorded
+	// arbitration dispatch.
+	judgeRan bool
+	// judgeSession carries the judge's own conversation id (RoleJudge) —
+	// never resumed from either reviewer's session.
+	judgeSession string
+
 	devSession, testSession             string
 	devReviewSession, testReviewSession string
 
@@ -2077,6 +2088,36 @@ func (r *pipelineRun) review(opts reviewOpts) (activities.ReviewResult, error) {
 				r.reviewTimeouts, focus, err)
 		}
 	}
+}
+
+// judgeArbitrate resolves a code-review/test-review disagreement with one
+// short-lived judge round (maintainer ruling, 2026-12-31): the test
+// reviewer keeps issuing REBUILD verdicts against a tree the code reviewer
+// just approved — the two seats are fighting over the same code, and
+// neither may overrule the other. A fresh RoleJudge reviewer reads the
+// dissenting finding, the green suite evidence, and the worktree itself,
+// and rules once, binding: APPROVED ends the conflict in the standing
+// state's favor; CHANGES_REQUESTED hands one dev fix round its finding;
+// NEEDS_MAINTAINER parks. The judge is fresh by contract — no session is
+// resumed from either reviewer, and the swift-carry path cannot answer a
+// first-round seat. Runs at most once per run (judgeRan latched before the
+// dispatch so replay re-derives the same arbitration from its recorded
+// result); after it has ruled, recurring conflicts ride the standing
+// rebuild cap to the maintainer park. testLogs carries the green suite's
+// output when the caller has it in hand — the same evidence a code review
+// round receives (codePhaseSuiteLogs); empty degrades to read-only
+// judgment, never a failed round.
+func (r *pipelineRun) judgeArbitrate(testFinding, testLogs string) (activities.ReviewResult, error) {
+	r.judgeRan = true
+	focus := fmt.Sprintf("judge arbitration: the code reviewer and the test reviewer disagree over the implementation. The test reviewer requested a rebuild with the finding quoted below, after the code reviewer approved this same tree (the suite is green). Read the finding against the actual code and rule on the conflict: APPROVED when the finding is a misclassification and the approved state stands; CHANGES_REQUESTED when the finding is a genuine implementation defect, naming exactly what the fix round must change; NEEDS_MAINTAINER only when the conflict cannot be resolved by editing files in this worktree alone. The task under judgment:\n\n%s", r.input.Prompt)
+	reply := fmt.Sprintf("The test reviewer's rebuild finding — the dissent under arbitration:\n\n%s", testFinding)
+	return r.review(reviewOpts{
+		focus:      focus,
+		agentReply: reply,
+		testLogs:   testLogs,
+		role:       activities.RoleJudge,
+		session:    &r.judgeSession,
+	})
 }
 
 // normalizedVerdictBody collapses whitespace in a review's comments body so

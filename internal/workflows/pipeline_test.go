@@ -7003,30 +7003,58 @@ func TestFeatureDevWorkflowTestReviewRebuildLoopsThroughDevCycle(t *testing.T) {
 	env.AssertExpectations(t)
 }
 
+// judgeScriptFinding is the arbitration seat's changes-requested ruling the
+// cap scripts ride: the third REBUILD verdict is the judge threshold
+// (judgeAfterRebuilds), and the gate spends it on the once-per-run
+// arbitration round whose binding changes-requested routes one dev fix
+// round before the loop resumes under the standing caps. The body is
+// distinct from every test-review finding so no identical-verdict streak
+// spans the judge.
+const judgeScriptFinding = "judge arbitration: the finding is genuine — guard the dropped error path"
+
 // rebuildScript builds the reviewer verdicts for a run that absorbs n
-// REBUILD cycles: the phase-1 code review approves, and every rebuild
-// cycle's inner code review approves immediately so the loop returns to
-// the test review. Each cycle's finding body is suffixed with its round
-// number — a real non-converging loop rewords its findings, and a constant
-// body would trip the identical-verdict runaway guard (3 consecutive
-// whitespace-identical verdicts park the run) long before the rebuild cap
-// this script exists to pin. Call order is exactly the returned slice's
-// order.
+// REBUILD cycles under the judge gate: the phase-1 code review approves,
+// and every rebuild cycle's inner code review approves immediately so the
+// loop returns to the test review. The third REBUILD verdict is the judge
+// threshold (judgeAfterRebuilds): the gate dispatches the once-per-run
+// arbitration seat instead of spending that rebuild, its binding
+// changes-requested routes one dev fix round, and the code gate re-checks
+// the fixed tree before the remaining cycles resume — so n spent rebuilds
+// take n+1 test-review REBUILD verdicts. Each cycle's finding body is
+// suffixed with its round number — a real non-converging loop rewords its
+// findings, and a constant body would trip the identical-verdict runaway
+// guard (3 consecutive whitespace-identical verdicts park the run) long
+// before the rebuild cap this script exists to pin. Call order is exactly
+// the returned slice's order.
 func rebuildScript(n int, finding string) []activities.ReviewResult {
 	script := []activities.ReviewResult{{Approved: true}} // phase 1 code review
-	for i := 0; i < n; i++ {
+	verdicts, spent := 0, 0
+	for spent < n {
+		verdicts++
 		script = append(script,
-			activities.ReviewResult{Rebuild: true, Comments: fmt.Sprintf("%s (rebuild %d)", finding, i+1)}, // test review
-			activities.ReviewResult{Approved: true})                                                        // rebuild's code review
+			activities.ReviewResult{Rebuild: true, Comments: fmt.Sprintf("%s (rebuild %d)", finding, verdicts)}) // test review
+		if verdicts == 3 { // the judgeAfterRebuilds threshold (pinned by TestFeatureDevWorkflowJudgeGateArmsOnThirdRebuild)
+			script = append(script,
+				activities.ReviewResult{Comments: judgeScriptFinding}, // the judge's binding changes-requested
+				activities.ReviewResult{Approved: true})               // the code gate re-check after the judge's fix round
+			continue
+		}
+		spent++
+		script = append(script,
+			activities.ReviewResult{Approved: true}) // rebuild's code review
 	}
 	return script
 }
 
-// TestFeatureDevWorkflowRebuildCapParks pins the green stage's one bound:
-// the 9th REBUILD verdict parks the run for a maintainer restart instead of
-// cycling on the provider budget forever. Eight rebuild rounds are absorbed
-// first; the park carries the round count and the last finding's comments,
-// and the attempt's work is preserved (cleanup, no finalize).
+// TestFeatureDevWorkflowRebuildCapParks pins the green stage's one bound
+// after the judge has ruled: recurring REBUILD verdicts ride the ordinary
+// rebuildRound path (the judgeArbitrate latch is set — no second judge
+// dispatch) and the 9th verdict parks the run for a maintainer restart
+// instead of cycling on the provider budget forever. The judge rules the
+// third conflict a genuine defect (one binding dev fix round), eight
+// rebuild rounds are absorbed, and the park carries the round count and
+// the last finding's comments; the attempt's work is preserved (cleanup,
+// no finalize).
 func TestFeatureDevWorkflowRebuildCapParks(t *testing.T) {
 	env := newTestEnv(t)
 	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
@@ -7065,15 +7093,23 @@ func TestFeatureDevWorkflowRebuildCapParks(t *testing.T) {
 			t.Errorf("park error %q should contain %q", err, want)
 		}
 	}
-	// Eight rebuild rounds ran (implement + tests + 8 rebuilds); the park
-	// precedes a ninth dev round.
-	if len(rec.inputs) != 10 {
-		t.Errorf("agent ran %d times, want 10 (implement + tests + 8 rebuilds; none after the park)", len(rec.inputs))
+	// The once-per-run latch: every conflict after the judge's ruling takes
+	// the ordinary rebuildRound path — exactly one arbitration round, no
+	// matter how many further REBUILD verdicts arrive.
+	if len(judgeRounds(rev.inputs)) != 1 {
+		t.Errorf("judge dispatched %d times, want 1 (the latch routes every later conflict through rebuildRound)", len(judgeRounds(rev.inputs)))
 	}
-	// Phase 1 code review, then per rebuild cycle a test review and its
-	// code review, then the ninth (parking) test review: 1 + 2*8 + 1.
-	if len(rev.inputs) != 18 {
-		t.Errorf("reviewer ran %d times, want 18 (1 code + 8×[test + code] + 1 parking test review)", len(rev.inputs))
+	// implement + tests + 8 rebuilds + the judge's fix round; the park
+	// precedes a ninth rebuild dev round.
+	if len(rec.inputs) != 11 {
+		t.Errorf("agent ran %d times, want 11 (implement + tests + 8 rebuilds + 1 judge fix round; none after the park)", len(rec.inputs))
+	}
+	// Phase-1 code review, two spent rebuild cycles, the judged third
+	// verdict (conflicted test review + judge + the fix's gate re-check),
+	// six further spent cycles, then the ninth (parking) test review:
+	// 1 + 2*2 + 3 + 2*6 + 1.
+	if len(rev.inputs) != 21 {
+		t.Errorf("reviewer ran %d times, want 21 (1 code + 2×[test + code] + [test + judge + code] + 6×[test + code] + 1 parking test review)", len(rev.inputs))
 	}
 	if cleanupCount != 1 {
 		t.Errorf("cleanup ran %d times, want 1 (the attempt's work is preserved for continue)", cleanupCount)
@@ -7084,7 +7120,9 @@ func TestFeatureDevWorkflowRebuildCapParks(t *testing.T) {
 // TestFeatureDevWorkflowRebuildsUnderCapComplete pins the cap's boundary:
 // eight absorbed REBUILD rounds still converge — the ninth verdict is the
 // parker, not the eighth, so a healthy loop at the cap's edge is never
-// parked.
+// parked. The third conflict rides the judge's changes-requested ruling
+// (one binding dev fix round) without moving the counter; the loop's
+// remaining verdicts spend their rebuilds and the tenth approves.
 func TestFeatureDevWorkflowRebuildsUnderCapComplete(t *testing.T) {
 	env := newTestEnv(t)
 	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
@@ -7114,10 +7152,14 @@ func TestFeatureDevWorkflowRebuildsUnderCapComplete(t *testing.T) {
 	if branch != "wings/issue-42" {
 		t.Errorf("workflow result = %q, want the preserved branch name", branch)
 	}
-	// implement + tests + 8 rebuilds — no park, no tests-fix round (the
-	// resumed review approves the passing suite directly).
-	if len(rec.inputs) != 10 {
-		t.Errorf("agent ran %d times, want 10 (implement + tests + 8 rebuilds)", len(rec.inputs))
+	// implement + tests + 8 rebuilds + the judge's fix round — no park, no
+	// tests-fix round (the resumed review approves the passing suite
+	// directly), and exactly one arbitration round for the third conflict.
+	if len(rec.inputs) != 11 {
+		t.Errorf("agent ran %d times, want 11 (implement + tests + 8 rebuilds + 1 judge fix round)", len(rec.inputs))
+	}
+	if len(judgeRounds(rev.inputs)) != 1 {
+		t.Errorf("judge dispatched %d times, want 1", len(judgeRounds(rev.inputs)))
 	}
 	env.AssertExpectations(t)
 }
@@ -7125,9 +7167,11 @@ func TestFeatureDevWorkflowRebuildsUnderCapComplete(t *testing.T) {
 // TestFeatureDevWorkflowRebuildCountIgnoresFixRounds pins the cap's
 // monotonicity: a tests-fix round (changes requested, no REBUILD) does not
 // reset the rebuild counter — 8 rebuilds, one fix round, and one more
-// rebuild is already past the cap and parks. Without the monotonic count
-// the loop would keep cycling; the round-count assertions catch that
-// without waiting out the test timeout.
+// rebuild is already past the cap and parks. The judge's own changes-
+// requested fix round (the third conflict's binding ruling) does not reset
+// the counter either. Without the monotonic count the loop would keep
+// cycling; the round-count assertions catch that without waiting out the
+// test timeout.
 func TestFeatureDevWorkflowRebuildCountIgnoresFixRounds(t *testing.T) {
 	env := newTestEnv(t)
 	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
@@ -7135,9 +7179,10 @@ func TestFeatureDevWorkflowRebuildCountIgnoresFixRounds(t *testing.T) {
 
 	rec := &agentRecorder{env: env}
 	rec.record()
-	// The new call order interleaves the code gate into every green pass:
-	// after the fix round's tests-fix, the loop's next green pass re-runs
-	// the gate (an approving code review) before the parking test review.
+	// The call order interleaves the code gate into every green pass:
+	// after the judge's fix round and after the tests-fix round, the
+	// loop's next green pass re-runs the gate (an approving code review)
+	// before the loop resumes.
 	rev := &reviewerRecorder{env: env, stub: append(rebuildScript(8, "rebuild finding"),
 		activities.ReviewResult{Approved: false, Comments: "tests still fail"},     // a tests-fix round
 		activities.ReviewResult{Approved: true},                                    // the gate re-check after the fix
@@ -7165,16 +7210,21 @@ func TestFeatureDevWorkflowRebuildCountIgnoresFixRounds(t *testing.T) {
 			t.Errorf("park error %q should contain %q", err, want)
 		}
 	}
-	// implement + tests + 8 rebuilds + 1 tests-fix; the park precedes a
-	// ninth rebuild round.
-	if len(rec.inputs) != 11 {
-		t.Errorf("agent ran %d times, want 11 (implement + tests + 8 rebuilds + 1 tests-fix)", len(rec.inputs))
+	if len(judgeRounds(rev.inputs)) != 1 {
+		t.Errorf("judge dispatched %d times, want 1", len(judgeRounds(rev.inputs)))
 	}
-	// Phase 1's gate approval, 8 full rebuild cycles, the fix round's test
-	// review, the gate re-check after the fix, and the parking test review:
-	// 1 + 2*8 + 1 + 1 + 1.
-	if len(rev.inputs) != 20 {
-		t.Errorf("reviewer ran %d times, want 20 (1 code + 8×[test + code] + fix-round test + gate re-check + parking test)", len(rev.inputs))
+	// implement + tests + 8 rebuilds + the judge's fix round + 1 tests-fix;
+	// the park precedes a ninth rebuild round.
+	if len(rec.inputs) != 12 {
+		t.Errorf("agent ran %d times, want 12 (implement + tests + 8 rebuilds + 1 judge fix round + 1 tests-fix)", len(rec.inputs))
+	}
+	// Phase-1 gate approval, two spent rebuild cycles, the judged third
+	// verdict (conflicted test review + judge + the fix's gate re-check),
+	// six further spent cycles, the fix round's test review, the gate
+	// re-check after the fix, and the parking test review:
+	// 1 + 2*2 + 3 + 2*6 + 1 + 1 + 1.
+	if len(rev.inputs) != 23 {
+		t.Errorf("reviewer ran %d times, want 23 (1 code + 2×[test + code] + [test + judge + code] + 6×[test + code] + fix-round test + gate re-check + parking test)", len(rev.inputs))
 	}
 	env.AssertExpectations(t)
 }

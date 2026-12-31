@@ -76,6 +76,12 @@ const (
 	// every earlier sub-task's reviews resolve as the plain reviewer. Only
 	// the tiny flow produces it, always fresh-review (never resumed).
 	RoleFinalReview SessionRole = "final-review"
+	// RoleJudge scopes the reviewer-conflict arbitration round — the
+	// short-lived third seat the pipeline dispatches once, when the code
+	// reviewer and the test reviewer keep overturning each other over the
+	// same tree (see pipelineRun.judgeArbitrate). Its own conversation,
+	// never resumed from another role's.
+	RoleJudge SessionRole = "judge"
 	// RoleTriage scopes the test-phase entry classification — the
 	// read-only round that judges a red suite's failures before the
 	// tester loop begins (allowed-to-fail / move-forward-green, or
@@ -103,6 +109,7 @@ type runRecord struct {
 	TestReview  string             `json:"test_review,omitempty"`
 	FinalReview string             `json:"final_review,omitempty"`
 	Triage      string             `json:"triage,omitempty"`
+	Judge       string             `json:"judge,omitempty"`
 	Rounds      []RoundAttribution `json:"rounds,omitempty"`
 }
 
@@ -120,6 +127,7 @@ type legacySessionState struct {
 	TestReview  string             `json:"test_review,omitempty"`
 	FinalReview string             `json:"final_review,omitempty"`
 	Triage      string             `json:"triage,omitempty"`
+	Judge       string             `json:"judge,omitempty"`
 	Rounds      []RoundAttribution `json:"rounds,omitempty"`
 }
 
@@ -285,6 +293,8 @@ func (r *runRecord) role(role SessionRole) string {
 		return r.FinalReview
 	case RoleTriage:
 		return r.Triage
+	case RoleJudge:
+		return r.Judge
 	default:
 		return r.Dev
 	}
@@ -304,6 +314,8 @@ func (r *runRecord) set(role SessionRole, id string) {
 		r.FinalReview = id
 	case RoleTriage:
 		r.Triage = id
+	case RoleJudge:
+		r.Judge = id
 	default:
 		r.Dev = id
 	}
@@ -314,7 +326,7 @@ func recordFromLegacy(l legacySessionState) runRecord {
 	return runRecord{
 		Dev: l.Dev, Planner: l.Planner, Test: l.Test, DevReview: l.DevReview,
 		TestReview: l.TestReview, FinalReview: l.FinalReview,
-		Triage: l.Triage, Rounds: l.Rounds,
+		Triage: l.Triage, Judge: l.Judge, Rounds: l.Rounds,
 	}
 }
 

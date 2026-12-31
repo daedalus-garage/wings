@@ -262,9 +262,9 @@ func TestFeatureDevWorkflowTestPhaseSkillReviews(t *testing.T) {
 
 		// Three executions: preflight baseline, the phase-2 round, and the
 		// one after the fix — the skill's first look re-ran nothing.
-if len(suiteRec.runs) != 5 {
-		t.Fatalf("suite ran %d times, want 5 (baseline, phase 2, post-fix, extra skill rounds)", len(suiteRec.runs))
-	}
+		if len(suiteRec.runs) != 5 {
+			t.Fatalf("suite ran %d times, want 5 (baseline, phase 2, post-fix, extra skill rounds)", len(suiteRec.runs))
+		}
 		if len(rev.inputs) != 5 {
 			t.Fatalf("reviewer ran %d times, want 5 (code + entry code + test + entry test x2)", len(rev.inputs))
 		}
@@ -358,9 +358,9 @@ if len(suiteRec.runs) != 5 {
 
 		// Three executions: baseline, the first phase-2 round, the
 		// post-rebuild one the re-entry ran before any review.
-if len(suiteRec.runs) != 7 {
-		t.Fatalf("suite ran %d times, want 7 (baseline, phase 2, post-rebuild, extra skill rounds)", len(suiteRec.runs))
-	}
+		if len(suiteRec.runs) != 7 {
+			t.Fatalf("suite ran %d times, want 7 (baseline, phase 2, post-rebuild, extra skill rounds)", len(suiteRec.runs))
+		}
 		if len(rev.inputs) != 8 {
 			t.Fatalf("reviewer ran %d times, want 8 (2 phase-1 default+skill, default test, skill rebuild, then 2+1+1 on the re-entry)", len(rev.inputs))
 		}
@@ -658,22 +658,39 @@ func TestFeatureDevWorkflowTestSkillFixesAdvanceForward(t *testing.T) {
 }
 
 // skillChainRebuildScript builds the reviewer verdicts for a one-entry skill
-// run that absorbs n default-reviewer REBUILD cycles: the phase-1 default
-// and skill code reviews approve, and every rebuild cycle's re-entered dev
-// gate approves immediately (default first, then the skill). Each finding
-// body is suffixed with its round number — a real non-converging loop rewords
-// its findings, and a constant body would trip the identical-verdict runaway
-// guard long before the rebuild cap this script exists to pin.
+// run that absorbs n default-reviewer REBUILD cycles under the judge gate:
+// the phase-1 default and skill code reviews approve, and every rebuild
+// cycle's re-entered dev gate approves immediately (default first, then the
+// skill). The third REBUILD verdict is the judge threshold
+// (judgeAfterRebuilds): the gate dispatches the once-per-run arbitration
+// seat instead of spending that rebuild, its binding changes-requested
+// routes one dev fix round, and the re-entered gate re-checks the fixed
+// tree before the remaining cycles resume — so n spent rebuilds take n+1
+// test-review REBUILD verdicts. Each finding body is suffixed with its
+// round number — a real non-converging loop rewords its findings, and a
+// constant body would trip the identical-verdict runaway guard long before
+// the rebuild cap this script exists to pin.
 func skillChainRebuildScript(n int, finding string) []activities.ReviewResult {
 	script := []activities.ReviewResult{
 		{Approved: true}, // phase-1 default code review
 		{Approved: true}, // phase-1 skill code review
 	}
-	for i := 0; i < n; i++ {
+	verdicts, spent := 0, 0
+	for spent < n {
+		verdicts++
 		script = append(script,
-			activities.ReviewResult{Rebuild: true, Comments: fmt.Sprintf("%s (rebuild %d)", finding, i+1)}, // default test review
-			activities.ReviewResult{Approved: true},                                                        // the rebuild's code review
-			activities.ReviewResult{Approved: true})                                                        // the skill's code review
+			activities.ReviewResult{Rebuild: true, Comments: fmt.Sprintf("%s (rebuild %d)", finding, verdicts)}) // default test review
+		if verdicts == 3 { // the judgeAfterRebuilds threshold (pinned by TestFeatureDevWorkflowJudgeGateArmsOnThirdRebuild)
+			script = append(script,
+				activities.ReviewResult{Comments: judgeScriptFinding}, // the judge's binding changes-requested
+				activities.ReviewResult{Approved: true},               // the re-entered default code review after the judge's fix round
+				activities.ReviewResult{Approved: true})               // the re-entered skill code review
+			continue
+		}
+		spent++
+		script = append(script,
+			activities.ReviewResult{Approved: true}, // the rebuild's default code review
+			activities.ReviewResult{Approved: true}) // the rebuild's skill code review
 	}
 	return script
 }
@@ -682,7 +699,9 @@ func skillChainRebuildScript(n int, finding string) []activities.ReviewResult {
 // ownership: the rebuild counter is the phase's, not the default reviewer's —
 // after eight default-reviewer rebuilds, a skill's first REBUILD is already
 // rebuild 9 and parks the run. A per-reviewer counter would let the two
-// reviewers cycle twice the budget.
+// reviewers cycle twice the budget. The third conflict rides the judge's
+// changes-requested ruling (one binding dev fix round, the counter
+// untouched) without buying the default reviewer a ninth rebuild of its own.
 func TestFeatureDevWorkflowSkillRebuildSharesTheCap(t *testing.T) {
 	env := newTestEnv(t)
 	env.OnActivity(activities.CreateWorktreeActivity, mock.Anything, mock.Anything).
@@ -725,19 +744,24 @@ func TestFeatureDevWorkflowSkillRebuildSharesTheCap(t *testing.T) {
 	if got := rev.inputs[len(rev.inputs)-1].SkillEntry; got != "/suite" {
 		t.Errorf("parking review SkillEntry = %q, want the skill's", got)
 	}
-	// Eight rebuild rounds ran (implement + tests + 8 rebuilds); the park
-	// precedes a ninth dev round.
-	if len(rec.inputs) != 10 {
-		t.Errorf("agent ran %d times, want 10 (implement + tests + 8 rebuilds; none after the park)", len(rec.inputs))
+	if len(judgeRounds(rev.inputs)) != 1 {
+		t.Errorf("judge dispatched %d times, want 1", len(judgeRounds(rev.inputs)))
 	}
-	// Phase-1 default+skill code reviews, then per rebuild cycle a default
-	// test review and its two code reviews, then the re-entered phase's
-	// default test review and the skill's parking one: 2 + 3*8 + 2.
-	if len(rev.inputs) != 28 {
-		t.Errorf("reviewer ran %d times, want 28 (2 phase-1 + 8×[test + code + skill code] + green test + parking skill test)", len(rev.inputs))
+	// implement + tests + 8 rebuilds + the judge's fix round; the park
+	// precedes a ninth rebuild dev round.
+	if len(rec.inputs) != 11 {
+		t.Errorf("agent ran %d times, want 11 (implement + tests + 8 rebuilds + 1 judge fix round; none after the park)", len(rec.inputs))
 	}
-	if len(suiteRec.runs) != 28 {
-		t.Errorf("suite ran %d times, want 28 (baseline, phase 2, and one per rebuild re-entry)", len(suiteRec.runs))
+	// Phase-1 default+skill code reviews, two spent rebuild cycles, the
+	// judged third verdict (conflicted test review + judge + the fix's
+	// re-entered gate pair), six further spent cycles, then the re-entered
+	// phase's default test review and the skill's parking one:
+	// 2 + 3*2 + 4 + 3*6 + 2.
+	if len(rev.inputs) != 32 {
+		t.Errorf("reviewer ran %d times, want 32 (2 phase-1 + 2×[test + code + skill code] + [test + judge + code + skill code] + 6×[test + code + skill code] + green test + parking skill test)", len(rev.inputs))
+	}
+	if len(suiteRec.runs) != 31 {
+		t.Errorf("suite ran %d times, want 31 (baseline, phase 2, the judge fix's re-entry, and one pass per rebuild re-entry)", len(suiteRec.runs))
 	}
 	env.AssertExpectations(t)
 }
