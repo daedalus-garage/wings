@@ -564,6 +564,7 @@ func runMetricsDaemon(cfg config.Config, rotateKeys ...bool) error {
 	// all (storage_backend: memory is the decided no-disk posture).
 	ledger := &metricsrelay.Ledger{}
 	var pstore *priceStore
+	var ocstore *costOverrideStore
 	var pool *metricsrelay.Pool
 	if cfg.Metrics.StorageBackend != "memory" {
 		path, err := metricsDBPath(cfg)
@@ -589,6 +590,13 @@ func runMetricsDaemon(cfg config.Config, rotateKeys ...bool) error {
 			return fmt.Errorf("open model prices: %w", err)
 		}
 		defer pstore.Close()
+		// The per-run cost override table's own connection to the same
+		// file — beside model_prices, same coexistence shape.
+		ocstore, err = openCostOverrideStore(path)
+		if err != nil {
+			return fmt.Errorf("open model cost overrides: %w", err)
+		}
+		defer ocstore.Close()
 		if store.Locked() {
 			fmt.Printf("metrics: key store locked (booted without the dash password) — workers cannot spend keys until it is unlocked on the Keys screen\n")
 		}
@@ -608,6 +616,7 @@ func runMetricsDaemon(cfg config.Config, rotateKeys ...bool) error {
 	// The dashboard server is built first: the feed below reads its price
 	// snapshot for the per-model cost counters.
 	uiSrv := newUIServer(cfg, ledger, gl, pstore)
+	uiSrv.overrideStore = ocstore
 	registry := metricsrelay.NewRegistry(metricsRegistrationTTL)
 	// The keys screen reads the pool in-process (D21): the pool object for
 	// the runtime faces, the store handle for the persistent half, the

@@ -131,78 +131,957 @@ window.__ddPoll=window.__ddPoll||{iv:5000,dl:0,paused:false};
  }catch(e){}
 })();
 window.__ddPaused=function(){return __ddPoll.paused};
-var ddTrigger=function(sec){
- return 'every '+sec+'s [!document.hidden && !window.__ddPaused()]';
-};
-/* one global cadence anchor: dl is when the active region fetches next,
-   and the ring counts down to exactly that moment. A swap re-anchors only
-   a passed deadline — navigating mid-cycle keeps both the remaining wait
-   and the fetch schedule, so the cadence never restarts under the
-   operator's feet (the window state survives boosted swaps). */
+/* one global cadence anchor: dl is when the active region fetches next. */
 if(Date.now()>=__ddPoll.dl)__ddPoll.dl=Date.now()+__ddPoll.iv;
-/* per-swap boot: re-arm every polled region at the time left to the
-   anchor, never the stored interval — a fresh full-interval timer here is
-   what let a mid-cycle navigation restart the fetch schedule (a rewrite
-   plus htmx.process makes htmx tear down its old poll timer and start a
-   new one — the filter term alone would leave the period fixed), and the
-   header widgets this swap just created get wired. */
-var ddLive=false;
-var ddRearm=function(){
- document.querySelectorAll('[hx-trigger*="every"]').forEach(function(el){
-  ddLive=true;
-  var cur=el.getAttribute('hx-trigger');
-  /* swap out only the every term: a region may carry further specs after
-     it (the runs rows' change from:#fq/#fs), and rewriting the whole
-     attribute would deregister them */
-  var next=cur.replace(/every \d+s \[[^\]]*\]/,ddTrigger(Math.max(1,Math.ceil((__ddPoll.dl-Date.now())/1000))));
-  if(next!==cur){
-   el.setAttribute('hx-trigger',next);
-   htmx.process(el);
+/* timeframe selection per tab, persisted in localStorage, rides every
+   data fetch as ?timeframe=. 24h/1w/1mo/1y are rolling windows ending now;
+   custom is a since-date → now, read in the operator's local frame (the
+   server binds the same local midnight — a UTC-midnight read would refuse
+   "today" on a UTC+ host for the day's early hours). Malformed/future
+   dates fall back to the default payload (whole ledger). */
+var ddTfFor=function(tab){
+ try{
+  var v=localStorage.getItem('dd-tf-'+tab);
+  if(!v)return '';
+  if(v==='custom'){
+   var d=localStorage.getItem('dd-tf-custom-'+tab);
+   if(!d)return '';
+   var p=/^(\d{4})-(\d{2})-(\d{2})$/.exec(d);
+   if(!p)return ''; // malformed → default
+   var sel=new Date(+p[1],p[2]-1,p[3]); /* local midnight of the chosen day */
+   var today=new Date();today.setHours(0,0,0,0);
+   if(isNaN(sel.getTime())||sel>today)return ''; // future → default
+   return 'custom:'+d;
+  }
+  return v;
+ }catch(e){return ''};
+};
+var ddTfSet=function(tab,v){
+ try{localStorage.setItem('dd-tf-'+tab,v)}catch(e){}
+};
+/* the JSON fetch loop replaces htmx polling: each [data-dd-get] region is
+   fetched with Accept: application/json and the tab's timeframe, then only
+   data fields are updated — never editable inputs, open modals, filter
+   controls, or form state. A veto (an active selection in the target)
+   skips the fetch for that region this tick. Open details does not veto
+   the fetch: the slot path never swaps structure, so the run tab's live
+   tails keep updating under an open details — a structural refresh the
+   updaters escalate to aborts at ddRefreshHTML's own details[open]
+   check. */
+var ddFetch=function(force,only){
+ if(!force&&__ddPoll.paused)return;
+ document.querySelectorAll('[data-dd-get]').forEach(function(el){
+  var tab=el.getAttribute('data-dd-tab')||'';
+  if(!tab)return; /* every polled region carries a tab; a stray without one stays untouched */
+  if(only&&tab!==only)return;
+  var tf=ddTfFor(tab);
+  var url=el.getAttribute('data-dd-get');
+  var sep=url.indexOf('?')>=0?'&':'?';
+  if(tab==='runs'){
+   var fq=document.getElementById('fq'),fs=document.getElementById('fs');
+   if(fq&&fq.value){url+=sep+'queue='+encodeURIComponent(fq.value);sep='&';}
+   if(fs&&fs.value){url+=sep+'status='+encodeURIComponent(fs.value);sep='&';}
+  }
+  if(tf)url+=sep+'timeframe='+encodeURIComponent(tf);
+  /* veto: an active selection inside the target skips — assigning text or
+     rebuilding a tbody under a selection destroys it; a region riding
+     inside a closed details (the CoT box) holds too. Open details inside
+     the target vetoes nothing here: the slot path never swaps structure,
+     and ddRefreshHTML re-checks before any structural swap. */
+  var sel=document.getSelection();
+  if(sel.rangeCount&&!sel.isCollapsed&&el.contains(sel.getRangeAt(0).commonAncestorContainer))return;
+  var det=el.closest('details');
+  if(det&&!det.open)return;
+  var trg=el.getAttribute('data-dd-trigger')||'';
+  if(trg.indexOf('[!document.hidden]')>=0&&document.hidden)return;
+  fetch(url,{headers:{Accept:'application/json'}}).then(function(r){
+   if(!r.ok)throw new Error(''+r.status);
+   return r.json();
+  }).then(function(data){
+   ddUpdate(el,tab,data);
+   var lp=document.getElementById('lp');
+   if(lp){lp.textContent=new Date().toTimeString().slice(0,8);lp.classList.remove('text-red-600','dark:text-red-400')}
+  }).catch(function(){
+   var lp=document.getElementById('lp');
+   if(lp){lp.textContent='poll failed';lp.classList.add('text-red-600','dark:text-red-400')}
+  });
+ });
+};
+/* update one polled region from its JSON payload. The convention: figures
+   are preformatted strings or raw numbers; the client slots them into the
+   matching data-th cells / text nodes. The mix is per kind, not per
+   endpoint — counts and token totals ride raw numbers the client formats
+   (ddToks), money, times, and percentages ride the server's preformatted
+   strings — one rule per kind across all seven endpoints. */
+var ddUpdate=function(el,tab,data){
+ if(tab==='workers'){ddUpdateWorkers(el,data);return;}
+ if(tab==='runs'){ddUpdateRuns(el,data);return;}
+ if(tab==='run'){ddUpdateRun(el,data);return;}
+ if(tab==='cot'){ddUpdateCot(el,data);return;}
+ if(tab==='models'){ddUpdateModels(el,data);return;}
+ if(tab==='metrics'){ddUpdateMetrics(el,data);return;}
+ if(tab==='keys'){ddUpdateKeys(el,data);return;}
+};
+/* --- workers: update each card's live figures in place. The cards the
+   server rendered carry the operator controls (New Task, View runs, probe
+   badges' titles) — the poll matches them by data-dd-worker and slots the
+   JSON figures into their hooks, never wiping the card. A roster change
+   (a worker the server has not rendered, or one it dropped) is the
+   server fragment's to make — ddRefreshHTML. --- */
+var ddUpdateWorkers=function(el,data){
+ if(!data||!data.workers)return;
+ var byName={},jsonNames={};
+ el.querySelectorAll('[data-dd-worker]').forEach(function(c){byName[c.getAttribute('data-dd-worker')]=c;});
+ var mismatch=false;
+ data.workers.forEach(function(w){
+  jsonNames[w.name]=1;
+  if(!byName[w.name])mismatch=true;
+ });
+ el.querySelectorAll('[data-dd-worker]').forEach(function(c){
+  if(!jsonNames[c.getAttribute('data-dd-worker')])mismatch=true;
+ });
+ if(mismatch){ddRefreshHTML(el,'workers');return;}
+ data.workers.forEach(function(w){
+  var c=byName[w.name];
+  if(!c)return;
+  var badge=c.querySelector('.dd-w-badge');
+  if(badge){
+   badge.className='dd-w-badge badge '+(w.running?'b-run':'b-idle');
+   badge.textContent=w.running?('running · pid '+w.pid):'not running';
+  }
+  var probes=c.querySelector('.dd-w-probes');
+  if(probes){
+   while(probes.firstChild)probes.removeChild(probes.firstChild);
+   if(w.running){
+    if(w.probeNA){
+     var na=document.createElement('span');
+     na.className='badge b-idle';
+     na.textContent=w.probeNA;
+     probes.appendChild(na);
+    }else{
+     var pm=document.createElement('span');
+     pm.className='badge '+(w.probeMainOK?'b-run':'b-fail');
+     pm.setAttribute('title',(w.probeMainOK?'last probe reached the primary provider ('+w.probeMain+')':'last probe failed ('+w.probeMain+') — next rounds may stall or fail over to the fallback')+'; TTL-cached, may be stale');
+     pm.textContent='primary '+(w.probeMainOK?'✓':'✗');
+     probes.appendChild(pm);
+     if(w.probeFBArmed){
+      var pf=document.createElement('span');
+      pf.className='badge '+(w.probeFBOK?'b-run':'b-fail');
+      pf.setAttribute('title',(w.probeFBOK?'last probe reached the fallback provider ('+w.probeFB+')':'last probe failed ('+w.probeFB+') — the fallback may not carry the next round either')+'; TTL-cached, may be stale');
+      pf.textContent='fallback '+(w.probeFBOK?'✓':'✗');
+      probes.appendChild(pf);
+     }
+    }
+   }
+  }
+  var slots=c.querySelector('.dd-w-slots');
+  if(slots)slots.textContent=w.slotsBusy+'/'+w.slotsFull;
+  var depth=c.querySelector('.dd-w-depth');
+  if(depth)depth.textContent=String(w.depth);
+  var waiting=c.querySelector('.dd-w-waiting');
+  if(waiting)waiting.textContent=String(w.waiting);
+  var age=c.querySelector('.dd-w-statusage');
+  if(age)age.textContent=w.statusAge;
+  var wrap=c.querySelector('.dd-w-meterwrap'),meter=c.querySelector('.dd-w-meter');
+  if(wrap&&meter){
+   wrap.classList.toggle('hidden',!w.slotsFull);
+   meter.style.width=(w.slotsFull?Math.floor(w.slotsBusy*100/w.slotsFull):0)+'%';
+  }
+  var work=c.querySelector('.dd-w-work');
+  if(work){
+   while(work.firstChild)work.removeChild(work.firstChild);
+   if(w.work&&w.work.length){
+    w.work.forEach(function(j,i){
+     if(i)work.appendChild(document.createTextNode(' · '));
+     var r=document.createElement('span');
+     r.className='mono';
+     r.textContent=j.repo;
+     work.appendChild(r);
+     work.appendChild(document.createTextNode(' · '));
+     var iss=document.createElement('span');
+     iss.className='mono';
+     iss.textContent='#'+j.issue;
+     work.appendChild(iss);
+     work.appendChild(document.createTextNode(' → '));
+     var st=document.createElement('span');
+     st.className='mono text-emerald-700 dark:text-emerald-400';
+     st.textContent=j.stage+' (round '+j.round+')';
+     work.appendChild(st);
+    });
+   }else{
+    var idle=document.createElement('span');
+    idle.className='text-slate-500';
+    idle.textContent='idle';
+    work.appendChild(idle);
+   }
   }
  });
 };
-ddRearm();
-var cdWrap=document.getElementById('cdw-wrap');
-if(!ddLive&&cdWrap)cdWrap.classList.add('hidden');
-var cdw=document.getElementById('cdw');
-if(cdw){
- cdw.setAttribute('aria-pressed',__ddPoll.paused?'false':'true');
- cdw.onclick=function(){
-  __ddPoll.paused=!__ddPoll.paused;
-  cdw.setAttribute('aria-pressed',__ddPoll.paused?'false':'true');
-  try{localStorage.setItem('dd-paused',__ddPoll.paused?'1':'0')}catch(e){}
-  if(!__ddPoll.paused){__ddPoll.dl=Date.now()+__ddPoll.iv;ddRearm();}
+/* --- runs: replace the table body. The rows mirror frag_runs exactly —
+   classes, data-th labels, and the empty face (the walk error or the
+   no-matches note) — so a poll cycled page and a fresh load agree. --- */
+var ddUpdateRuns=function(el,data){
+ if(!data||!data.rows)return;
+ var tbody=el.querySelector('#rtbody');
+ if(!tbody){
+  tbody=document.createElement('tbody');
+  tbody.id='rtbody';
+  el.appendChild(tbody);
+ }
+ while(tbody.firstChild)tbody.removeChild(tbody.firstChild);
+ if(!data.rows.length){
+  var empty=document.createElement('tr');
+  empty.className='mcard';
+  var ec=document.createElement('td');
+  ec.colSpan=8;
+  ec.className='p-6 text-center text-slate-500';
+  ec.textContent=data.walkErr?('Run feed unavailable: '+data.walkErr):'No runs match.';
+  empty.appendChild(ec);
+  tbody.appendChild(empty);
+  return;
+ }
+ data.rows.forEach(function(r){
+  var tr=document.createElement('tr');
+  tr.className='mcard border-b last:border-0 border-slate-100 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40';
+  var td=tdCell('mcell p-3','','Workflow id');
+  var a=document.createElement('a');
+  a.className='mono text-emerald-700 dark:text-emerald-400 hover:underline';
+  a.href='/runs/'+r.workflowID+'/'+r.runID;
+  a.textContent=r.workflowID;
+  td.appendChild(a);
+  tr.appendChild(td);
+  var bt=document.createElement('td');
+  bt.className='mcell';
+  bt.setAttribute('data-th','Status');
+  var b=document.createElement('span');
+  b.className='badge '+r.badge;
+  b.textContent=r.status;
+  bt.appendChild(b);
+  tr.appendChild(bt);
+  tr.appendChild(tdCell('mcell mono',r.issue?'#'+r.issue:'-','Issue'));
+  tr.appendChild(tdCell('mcell mono',r.repo||'-','Repo'));
+  tr.appendChild(tdCell('mcell mono',r.queue,'Queue'));
+  tr.appendChild(tdCell('mcell text-slate-500 mono',r.started,'Started'));
+  tr.appendChild(tdCell('mcell text-slate-500',r.lastAt,'Last interaction'));
+  tr.appendChild(tdCell('mcell text-slate-500',r.lastCoT,'Last CoT'));
+  tbody.appendChild(tr);
+ });
+};
+var tdCell=function(cls,text,th){
+ var t=document.createElement('td');t.className=cls;if(th)t.setAttribute('data-th',th);t.textContent=text;return t;
+};
+/* --- run detail: slot figures into the card --- */
+var ddUpdateRun=function(el,data){
+ if(!data)return;
+ // a grade or review completing while the page is open is structural —
+ // the hooks the updaters slot into exist only on the server's render
+ if((data.gradeCard&&!el.querySelector('.dd-run-grade'))||(data.reviewFound&&!el.querySelector('.dd-run-review'))){
+  ddRefreshHTML(el,'run');
+  return;
+ }
+ var slot=function(sel,val){var n=el.querySelector(sel);if(n)n.textContent=val;};
+ var sb=el.querySelector('.dd-run-status');
+ if(sb){sb.className='badge '+data.badge+' dd-run-status';sb.textContent=data.status;}
+ slot('.dd-run-started',data.started);
+ slot('.dd-run-lastat',data.lastAt);
+ slot('.dd-run-duration',data.duration);
+ slot('.dd-run-avground',data.avgRound);
+ var files=el.querySelector('.dd-run-files .mono');
+ if(files)files.textContent=data.filesFound?(data.filesCreated+' created · '+data.filesChanged+' changed'):'-';
+ slot('.dd-run-totalcost',data.totalCost);
+ slot('.dd-run-metriccost',data.totalCost); /* the run-metrics card's cost line — the same fold, the same override precedence */
+ slot('.dd-run-totalin',data.totalIn);
+ slot('.dd-run-totalout',data.totalOut);
+ slot('.dd-run-totalcached',data.totalCached);
+ slot('.dd-run-ledgertotal',data.ledgerTotal);
+ // grade figures — the card's roster and judges' reports stay the
+ // server's render (they complete once; nothing live in them)
+ if(data.gradeCard){
+  slot('.dd-run-grade-sum',data.gradeCard.sum);
+  var gj=el.querySelector('.dd-run-grade-judges');
+  if(gj){
+   var gms=gj.querySelectorAll('.mono');
+   if(gms.length>=2){gms[0].textContent=data.gradeCard.judgeOne;gms[1].textContent=data.gradeCard.judgeTwo;}
+  }
+ }
+ // review verdict
+ var rb=el.querySelector('.dd-run-review');
+ if(rb){rb.className='badge '+data.reviewBadge+' dd-run-review';rb.textContent=data.reviewVd;}
+ slot('.dd-run-reviewchanges','changes requested × '+data.changesRequested);
+ var rbody=el.querySelector('.dd-run-reviewbody');
+ if(rbody)rbody.textContent=data.reviewBody||'';
+ // live tails — each data-ddas box's toggle gates its own refresh; the
+ // carry mirrors ddUpdateCot: a live box re-bottoms, a disengaged tail
+ // keeps its scroll offset while the fresh text moves under it
+ var tail=function(preSel,cbSel,val){
+  var pre=el.querySelector(preSel);
+  if(!pre)return;
+  var cb=el.querySelector(cbSel);
+  var live=!cb||cb.checked;
+  var top=pre.scrollTop;
+  pre.textContent=val||'';
+  pre.scrollTop=live?pre.scrollHeight:top;
  };
-}
-var ddi=document.getElementById('dd-interval');
-if(ddi){
- ddi.value=__ddPoll.iv/1000;
- ddi.onchange=function(){
-  var iv=parseInt(ddi.value,10);
-  if(!(iv>=2&&iv<=120)){ddi.value=__ddPoll.iv/1000;return;}
-  __ddPoll.iv=iv*1000;
-  try{localStorage.setItem('dd-interval',String(iv))}catch(e){}
-  __ddPoll.dl=Date.now()+__ddPoll.iv;
-  ddRearm();
+ tail('pre[data-ddas="log"]','input[data-ddas="log"]',data.logTail);
+ tail('pre[data-ddas="test"]','input[data-ddas="test"]',data.testExcerpt);
+ // ledger cost rows — the empty face is the tbody row the range-else renders
+ var lc=el.querySelector('.dd-run-ledger');
+ if(lc&&data.ledgerCost){
+  while(lc.firstChild)lc.removeChild(lc.firstChild);
+  if(!data.ledgerCost.length){
+   var lempty=document.createElement('tr');
+   lempty.className='mcard';
+   var letd=document.createElement('td');
+   letd.colSpan=3;
+   letd.className='p-4 text-center text-slate-500';
+   letd.textContent='—';
+   lempty.appendChild(letd);
+   lc.appendChild(lempty);
+  }
+  data.ledgerCost.forEach(function(rc){
+   var tr=document.createElement('tr');
+   tr.className='mcard border-t border-slate-200 dark:border-slate-800';
+   tr.appendChild(tdCell('mcell py-1 mono',rc.model,'Model'));
+   tr.appendChild(tdCell('mcell',String(rc.calls),'Calls'));
+   var cc=tdCell('mcell mono',rc.cost,'Cost USD');
+   if(rc.derived){
+    cc.appendChild(document.createTextNode(' '));
+    var dv=document.createElement('span');
+    dv.className='text-slate-400 text-xs';
+    dv.textContent='derived '+rc.derived;
+    cc.appendChild(dv);
+   }
+   tr.appendChild(cc);
+   lc.appendChild(tr);
+  });
+ }
+ // usage table body
+ var ub=el.querySelector('.dd-run-usage');
+ if(ub&&data.usage){
+  while(ub.firstChild)ub.removeChild(ub.firstChild);
+  if(!data.usage.length){
+   var empty=document.createElement('tr');
+   empty.className='mcard';
+   var ec=document.createElement('td');
+   ec.colSpan=8;
+   ec.className='p-4 text-center text-slate-500';
+   ec.textContent='No captured usage for this run\'s agents.';
+   empty.appendChild(ec);
+   ub.appendChild(empty);
+  }
+  data.usage.forEach(function(u){
+   var tr=document.createElement('tr');
+   tr.className='mcard border-b last:border-0 border-slate-100 dark:border-slate-800/70';
+   tr.appendChild(tdCell('mcell p-3 mono',String(u.round),'Round'));
+   tr.appendChild(tdCell('mcell',u.role,'Role'));
+   tr.appendChild(tdCell('mcell mono',u.agent||'-','Agent'));
+   tr.appendChild(tdCell('mcell mono',u.alias||'-','Key'));
+   if(u.na){
+    var na=document.createElement('td');
+    na.colSpan=4;
+    na.className='mcell text-slate-500';
+    na.textContent='n/a';
+    tr.appendChild(na);
+   }else{
+    tr.appendChild(tdCell('mcell mono',String(u.in),'Tokens in'));
+    tr.appendChild(tdCell('mcell mono',String(u.out),'Tokens out'));
+    tr.appendChild(tdCell('mcell mono',u.duration,'Duration'));
+    tr.appendChild(tdCell('mcell mono',u.cost,'Cost USD'));
+   }
+   ub.appendChild(tr);
+  });
+ }
+ // rounds rail — the empty face hides when history arrives
+ var nodes=data.nodes||[];
+ var ne=el.querySelector('.dd-run-nodesempty');
+ if(ne)ne.classList.toggle('hidden',!!nodes.length);
+ var nr=el.querySelector('.dd-run-nodes');
+ if(nr){
+  nr.classList.toggle('hidden',!nodes.length);
+  while(nr.firstChild)nr.removeChild(nr.firstChild);
+  nodes.forEach(function(n){
+   var div=document.createElement('div');
+   div.className='pl-4 py-1.5 -ml-[2px] border-l-2 border-transparent';
+   var b=document.createElement('span');
+   b.className='badge '+n.badge;
+   b.textContent=n.outcome;
+   div.appendChild(b);
+   var s=document.createElement('span');
+   s.className='text-sm';
+   s.appendChild(document.createTextNode(n.role));
+   if(n.agent){
+    s.appendChild(document.createTextNode(' · '));
+    var ag=document.createElement('span');
+    ag.className='mono';
+    ag.textContent=n.agent;
+    s.appendChild(ag);
+   }
+   div.appendChild(s);
+   var d=document.createElement('span');
+   d.className='text-xs text-slate-500 mono ml-2';
+   d.textContent=n.duration;
+   div.appendChild(d);
+   nr.appendChild(div);
+  });
+ }
+};
+/* --- CoT: single text field into the pre. The reader carries across an
+   update the way the htmx swap did: the live-tail toggle re-bottoms the
+   box, a disengaged tail keeps its scroll offset. */
+var ddUpdateCot=function(el,data){
+ if(!data)return;
+ var pre=el.querySelector('pre[data-ddas="cot"]');
+ if(!pre){
+  if(!data.body)return; /* nothing yet: the placeholder face stays */
+  el.textContent='';
+  pre=document.createElement('pre');
+  pre.setAttribute('data-ddas','cot');
+  pre.className='mono text-xs whitespace-pre-wrap break-words max-h-96 overflow-y-auto mt-2 text-slate-700 dark:text-slate-300';
+  el.appendChild(pre);
+ }
+ var cb=el.querySelector('input[data-ddas="cot"]');
+ var live=!cb||cb.checked;
+ var top=pre.scrollTop;
+ pre.textContent=data.body||'';
+ pre.scrollTop=live?pre.scrollHeight:top;
+};
+/* --- models: tiles + usage tables --- */
+var ddUpdateModels=function(el,data){
+ if(!data)return;
+ var slot=function(sel,val){var n=el.querySelector(sel);if(n)n.textContent=val;};
+ /* the header's window label sits outside the region (beside the what-if
+    button), so the payload's window re-reads it — a timeframe change must
+    not leave the header asserting the previous span over re-windowed
+    figures */
+ var wn=document.querySelector('.dd-m-window');
+ if(wn&&data.window)wn.textContent=data.window;
+ if(data.tiles){
+  slot('.dd-t-tokensperrun',data.tiles.tokensPerRun);
+  slot('.dd-t-tokensperworker',data.tiles.tokensPerWorker);
+  slot('.dd-t-devloop',data.tiles.devLoop);
+  slot('.dd-t-testloop',data.tiles.testLoop);
+  slot('.dd-t-drift',data.tiles.drift);
+  slot('.dd-t-roundspan',data.tiles.roundSpan);
+ }
+ ddUpdateUsageTable(el,'div[data-dd-table="models"] table',data.modelTable);
+ ddUpdateUsageTable(el,'div[data-dd-table="workers"] table',data.workerTable);
+};
+var ddUpdateUsageTable=function(el,sel,table){
+ if(!table)return;
+ var t=el.querySelector(sel);
+ if(!t)return;
+ var tbody=t.querySelector('tbody');
+ if(!tbody)return;
+ while(tbody.firstChild)tbody.removeChild(tbody.firstChild);
+ if(!table.rows||!table.rows.length){
+  var empty=document.createElement('tr');
+  empty.className='mcard';
+  var ec=document.createElement('td');
+  /* span the header's full width: the Models table's header row carries
+     the timeframe seat (a 22nd column), the by-worker table's does not */
+  ec.colSpan=t.querySelectorAll('thead th').length||21;
+  ec.className='p-4 text-center text-slate-500';
+  ec.textContent='Nothing relayed yet.';
+  empty.appendChild(ec);
+  tbody.appendChild(empty);
+  return;
+ }
+ table.rows.forEach(function(r){
+  var tr=document.createElement('tr');
+  tr.className='mcard border-b last:border-0 border-slate-100 dark:border-slate-800/70';
+  tr.appendChild(tdCell('mcell p-3 mono',(r.src?'otel-':'')+r.key,table.head));
+  tr.appendChild(tdCell('mcell',r.consumer||'—','Consumer'));
+  tr.appendChild(tdCell('mcell',String(r.calls),'Calls'));
+  tr.appendChild(tdCell('mcell mono',ddToks(r.in),'In'));
+  tr.appendChild(tdCell('mcell mono',ddToks(r.out),'Out'));
+  tr.appendChild(tdCell('mcell mono',ddToks(r.cacheRead),'Cache R'));
+  tr.appendChild(tdCell('mcell mono',ddToks(r.cacheWrite),'Cache W'));
+  tr.appendChild(tdCell('mcell',String(r.runs),'Runs'));
+  tr.appendChild(tdCell('mcell',String(r.dev),'Dev'));
+  tr.appendChild(tdCell('mcell',String(r.test),'Test'));
+  tr.appendChild(tdCell('mcell',String(r.review),'Review'));
+  tr.appendChild(tdCell('mcell mono',r.src?'—':r.hitPct,'Hit %'));
+  tr.appendChild(tdCell('mcell',r.src?'—':String(r.ok2xx),'2xx'));
+  tr.appendChild(tdCell('mcell',r.src?'—':String(r.r429),'429'));
+  tr.appendChild(tdCell('mcell',r.src?'—':String(r.r4xx),'4xx'));
+  tr.appendChild(tdCell('mcell'+(r.src?'':(r.r5xx>0?' text-red-600 dark:text-red-400':'')),r.src?'—':String(r.r5xx),'5xx'));
+  tr.appendChild(tdCell('mcell mono',r.src?'—':r.p50,'p50'));
+  tr.appendChild(tdCell('mcell mono',r.src?'—':r.p95,'p95'));
+  tr.appendChild(tdCell('mcell mono',r.src?'—':r.rpm,'req/min'));
+  tr.appendChild(tdCell('mcell text-slate-500',r.last,'Last'));
+  tr.appendChild(tdCell('mcell mono',r.priced?r.cost:'—','Cost USD'));
+  tbody.appendChild(tr);
+ });
+};
+/* --- metrics: headline counters + sessions. The workers table's shell
+   always renders (its header row carries the timeframe control — Q3's
+   ruled seat, untouched here: the updater writes tbodies only), so
+   its rows move in place — the empty face is a tbody row the client owns
+   too. Only true structural flips (the walk-error note, the managed
+   block's presence) are the server fragment's to make — a flip re-renders
+   the control seat, and ddRefreshHTML re-syncs it from the stored choice. --- */
+var ddUpdateMetrics=function(el,data){
+ if(!data)return;
+ var slot=function(sel,val){var n=el.querySelector(sel);if(n)n.textContent=val;};
+ if(!!data.walkErr!==!!el.querySelector('.dd-m-walkerr')||!!data.managed!==!!el.querySelector('.dd-m-managed')){
+  ddRefreshHTML(el,'metrics');
+  return;
+ }
+ if(data.relay){
+  slot('.dd-m-calls',data.relay.calls);
+  slot('.dd-m-hour',data.relay.hour);
+  var err=el.querySelector('.dd-m-errors');
+  if(err){
+   err.textContent=data.relay.errors;
+   err.classList.toggle('text-red-600',data.relay.errors>0);
+   err.classList.toggle('dark:text-red-400',data.relay.errors>0);
+  }
+  slot('.dd-m-in',data.relay.in);
+  slot('.dd-m-out',data.relay.out);
+  slot('.dd-m-window',data.relay.window);
+  var wl=el.querySelector('.dd-m-workers');
+  if(wl){
+   while(wl.firstChild)wl.removeChild(wl.firstChild);
+   var wr=data.relay.worker||[];
+   if(!wr.length){
+    var tr=document.createElement('tr');
+    var td=document.createElement('td');
+    td.colSpan=8;
+    td.className='py-2 text-sm text-slate-500';
+    td.textContent='No relayed calls recorded yet.';
+    tr.appendChild(td);
+    wl.appendChild(tr);
+   }
+   wr.forEach(function(w){
+    var tr=document.createElement('tr');
+    tr.className='border-t border-slate-200 dark:border-slate-800';
+    tr.appendChild(tdCell('py-1 mono',w.worker));
+    tr.appendChild(tdCell('text-xs',w.consumer||'—'));
+    tr.appendChild(tdCell('',String(w.calls)));
+    tr.appendChild(tdCell('',String(w.in)));
+    tr.appendChild(tdCell('',String(w.out)));
+    tr.appendChild(tdCell('',String(w.errors)));
+    tr.appendChild(tdCell('',w.last));
+    wl.appendChild(tr);
+   });
+  }
+ }
+ if(data.sessions){
+  var sl=el.querySelector('.dd-m-sessions');
+  if(sl){
+   while(sl.firstChild)sl.removeChild(sl.firstChild);
+   data.sessions.forEach(function(s){
+    var tr=document.createElement('tr');
+    tr.className='border-t border-slate-200 dark:border-slate-800';
+    tr.appendChild(tdCell('py-1 mono',s.queue));
+    tr.appendChild(tdCell('',String(s.running)));
+    tr.appendChild(tdCell('',String(s.waiting)));
+    tr.appendChild(tdCell('',String(s.total)));
+    sl.appendChild(tr);
+   });
+  }
+ }
+ slot('.dd-m-walkerr',data.walkErr?('Run feed unavailable: '+data.walkErr):'');
+ ddUpdateManaged(el,data.managed);
+};
+/* --- metrics, managed half: the enrolled keys' and seats' figures slot
+   into the server's rows (matched by their edit/seat links, like the
+   Keys tab); the two seat breakdowns carry no operator controls, so the
+   client rebuilds their tbodies. An identity change (an entry or seat
+   the server has not rendered, or one it dropped) is the server
+   fragment's to make — the timeframe window only ever shrinks figures,
+   never the row set. --- */
+var ddUpdateManaged=function(el,m){
+ if(!m)return;
+ var mismatch=false;
+ var keys=m.keys||[],seats=m.seats||[];
+ var index=function(sel,href){
+  var by={};
+  var tb=el.querySelector(sel);
+  if(!tb){mismatch=true;return by;} /* JSON has rows the server did not lay out */
+  tb.querySelectorAll('tr').forEach(function(tr){
+   var a=tr.querySelector('a[href^="'+href+'"]');
+   if(a)by[a.textContent]=tr;
+  });
+  return by;
  };
-}
-/* the ring: one requestAnimationFrame loop for the document's life (a
-   swap only replaces the circles it redraws), depleting continuously
-   across the interval instead of stepping once a second, with the
-   seconds left rendered inside it. A paused ring holds full and amber
-   with the pause glyph; a feed that stops answering lets the ring empty
-   — the honest stall signal. A page nothing polls (the wrap carries the
-   ddLive guard's hidden class) stops the loop outright — a hidden widget
-   gets no frames, and the script's boot line below restarts it when a
-   swap brings a poll region back — instead of paying 60 no-op reschedules
-   a second on pages that never poll. */
+ var mk=index('.dd-mm-keys','/keys?edit=');
+ var ms=index('.dd-mm-seats','/keys?seat=');
+ var jsonNames={};
+ keys.forEach(function(k){jsonNames[k.alias]=1;if(!mk[k.alias])mismatch=true;});
+ seats.forEach(function(s){jsonNames['s:'+s.name]=1;if(!ms[s.name])mismatch=true;});
+ Object.keys(mk).forEach(function(a){if(!jsonNames[a])mismatch=true;});
+ Object.keys(ms).forEach(function(n){if(!jsonNames['s:'+n])mismatch=true;});
+ if(mismatch){ddRefreshHTML(el,'metrics');return;}
+ keys.forEach(function(k){
+  var tr=mk[k.alias];
+  var st=tr.querySelector('.dd-mk-status');
+  if(st){
+   while(st.firstChild)st.removeChild(st.firstChild);
+   var sb=document.createElement('span');
+   sb.className='badge '+(k.badge||'b-idle');
+   sb.textContent=k.status;
+   st.appendChild(sb);
+  }
+  var slot=function(sel,val){var n=tr.querySelector(sel);if(n)n.textContent=val;};
+  slot('.dd-mk-calls',String(k.calls));
+  slot('.dd-mk-in',String(k.in));
+  slot('.dd-mk-out',String(k.out));
+  slot('.dd-mk-cost',k.cost);
+  var ws=tr.querySelector('.dd-mk-workers');
+  if(ws){
+   while(ws.firstChild)ws.removeChild(ws.firstChild);
+   if(k.workers&&k.workers.length){
+    k.workers.forEach(function(w,i){
+     if(i)ws.appendChild(document.createTextNode(', '));
+     var s=document.createElement('span');
+     s.className='mono';
+     s.textContent=w;
+     ws.appendChild(s);
+    });
+   }else{
+    var none=document.createElement('span');
+    none.className='text-slate-500';
+    none.textContent='none assigned';
+    ws.appendChild(none);
+   }
+  }
+ });
+ seats.forEach(function(s){
+  var tr=ms[s.name];
+  var slot=function(sel,val){var n=tr.querySelector(sel);if(n)n.textContent=val;};
+  slot('.dd-ms-calls',String(s.calls));
+  slot('.dd-ms-in',String(s.in));
+  slot('.dd-ms-out',String(s.out));
+  slot('.dd-ms-cost',s.cost);
+ });
+ var rebuild=function(sel,rows,cells){
+  var tb=el.querySelector(sel);
+  if(!tb)return;
+  while(tb.firstChild)tb.removeChild(tb.firstChild);
+  (rows||[]).forEach(function(r){
+   var tr=document.createElement('tr');
+   tr.className='border-t border-slate-200 dark:border-slate-800';
+   cells(tr,r);
+   tb.appendChild(tr);
+  });
+ };
+ rebuild('.dd-mm-seatkeys',m.seatKeys,function(tr,r){
+  tr.appendChild(tdCell('py-1 mono',r.seat));
+  tr.appendChild(tdCell('mono text-slate-500',r.alias));
+  tr.appendChild(tdCell('',String(r.calls)));
+ });
+ rebuild('.dd-mm-seatmodels',m.seatModels,function(tr,r){
+  tr.appendChild(tdCell('py-1 mono',r.seat));
+  tr.appendChild(tdCell('mono',r.model||'unknown'));
+  tr.appendChild(tdCell('',String(r.calls)));
+  tr.appendChild(tdCell('mono',String(r.in)));
+  tr.appendChild(tdCell('mono',String(r.out)));
+ });
+};
+/* --- keys: overview strip + in-place table updates. The rows the server
+   rendered carry the operator controls (Actions menu, quota, pool, status,
+   consumers, masked key; the seats carry Delete) — the poll matches rows by
+   their alias/seat link and slots the JSON figures into their hooks, never
+   wiping a tbody. A row the server has not rendered yet waits for the next
+   full load. --- */
+var ddToks=function(n){
+ n=Number(n)||0;
+ if(n>=1000000)return (n/1000000).toFixed(2)+'M';
+ if(n>=1000)return (n/1000).toFixed(1)+'k';
+ return String(n);
+};
+/* a structural change (a row, seat, or worker the server has not rendered,
+   or one it dropped) needs the server's own fragment: the operator controls
+   the poll preserves live in the server render, not in a client-side copy
+   of it. The refresh re-fetches the region URL without the JSON header and
+   swaps the fragment in — only when the identity sets diverge, never for
+   figure drift (that is what the field updates are for). The selection
+   veto already ran this tick; an open details holds only this swap, never
+   the fetch — a menu opened mid-flight aborts at the check below. */
+var ddRefreshHTML=function(el,tab){
+ var url=el.getAttribute('data-dd-get');
+ var tf=ddTfFor(tab);
+ var sep=url.indexOf('?')>=0?'&':'?';
+ /* the runs filters ride the structural refresh like the poll's JSON
+    fetch — without them a roster change on a filtered view would swap in
+    unfiltered rows until the next tick re-filters */
+ if(tab==='runs'){
+  var fq=document.getElementById('fq'),fs=document.getElementById('fs');
+  if(fq&&fq.value){url+=sep+'queue='+encodeURIComponent(fq.value);sep='&';}
+  if(fs&&fs.value){url+=sep+'status='+encodeURIComponent(fs.value);sep='&';}
+ }
+ if(tf)url+=sep+'timeframe='+encodeURIComponent(tf);
+ fetch(url).then(function(r){
+  return r.ok?r.text():null;
+ }).then(function(html){
+  if(!html||el.querySelector('details[open]'))return;
+  el.innerHTML=html;
+  if(window.htmx)window.htmx.process(el);
+  /* the swap re-rendered the filtered tabs' timeframe seat (the header
+     row rides inside the region): the fresh pair re-reads the stored
+     choice and re-arms — the operator's selection lives in localStorage
+     and survives the swap. Accepted cost: a pick still open in the
+     native date input dies with the old seat — structural refreshes
+     fire only on identity flips, never on figure drift. */
+  ddTFsync(el);ddTFarm(el);
+ });
+};
+var ddUpdateKeys=function(el,data){
+ if(!data||data.notWired)return;
+ var slot=function(sel,val){var n=el.querySelector(sel);if(n)n.textContent=val;};
+ // the store-error banner is a structural face like the degraded note:
+ // a store that starts failing (or recovers) mid-session flips it, and
+ // the server fragment owns the node — slotting into a page that rendered
+ // none would swallow the failure until a reload
+ if(!!data.storeErr!==!!el.querySelector('.dd-k-storeerr')){
+  ddRefreshHTML(el,'keys');
+  return;
+ }
+ slot('.dd-k-storeerr',data.storeErr?('store read failed: '+data.storeErr):'');
+ // the degraded note renders only when the relay is degraded — a flip is
+ // the server fragment's to make (the strip's figures slot beneath it)
+ if(!!data.degraded!==!!el.querySelector('.dd-k-degradednote')){
+  ddRefreshHTML(el,'keys');
+  return;
+ }
+ // stops: the strip hides when drained; appearing where the server
+ // rendered none is structural — the server's fragment owns it
+ var st=el.querySelector('.dd-k-stops');
+ var stops=data.stops||[];
+ if(stops.length&&!st){ddRefreshHTML(el,'keys');return;}
+ if(st){
+  st.classList.toggle('hidden',!stops.length);
+  if(stops.length){
+   while(st.firstChild)st.removeChild(st.firstChild);
+   var lbl=document.createElement('div');
+   lbl.className='lbl mb-1';
+   lbl.textContent='Stopped FIFO — unserved, stop order';
+   st.appendChild(lbl);
+   stops.forEach(function(s){
+    var div=document.createElement('div');
+    div.className='mono text-xs py-0.5';
+    var wire=document.createElement('span');
+    wire.className='text-slate-500';
+    wire.textContent=s.wire;
+    div.appendChild(wire);
+    div.appendChild(document.createTextNode(' · '+s.worker+' · priority '+s.priority+' · '));
+    var reason=document.createElement('span');
+    reason.className='text-amber-700 dark:text-amber-400';
+    reason.textContent=s.reason;
+    div.appendChild(reason);
+    div.appendChild(document.createTextNode(' · stopped '+s.at));
+    st.appendChild(div);
+   });
+  }
+ }
+ // rows: every data cell slots from the JSON; the Actions menu (the one
+ // cell whose state lives outside the payload) stays the server's render.
+ // A row the server has not rendered yet — or one it dropped, e.g. an
+ // Actions-menu delete — is structural and refreshes the fragment.
+ var rt=el.querySelector('.dd-k-rows');
+ if(rt&&data.rows){
+  var byAlias={},domAliases=[];
+  rt.querySelectorAll('tr').forEach(function(tr){
+   var a=tr.querySelector('a[href^="/keys?edit="]');
+   if(a){byAlias[a.textContent]=tr;domAliases.push(a.textContent);}
+  });
+  var missing=false;
+  data.rows.forEach(function(r){
+   if(!byAlias[r.alias])missing=true;
+  });
+  if(missing){ddRefreshHTML(el,'keys');return;}
+  var jsonAliases={};
+  data.rows.forEach(function(r){jsonAliases[r.alias]=1;});
+  var removed=false;
+  domAliases.forEach(function(a){
+   if(!jsonAliases[a]){byAlias[a].remove();removed=true;}
+  });
+  if(removed&&!data.rows.length){
+   while(rt.firstChild)rt.removeChild(rt.firstChild);
+   var tr=document.createElement('tr');
+   var td=document.createElement('td');
+   td.colSpan=15;
+   td.className='p-6 text-center text-slate-500';
+   td.textContent='No keys enrolled — add the first one below.';
+   tr.appendChild(td);
+   rt.appendChild(tr);
+   return;
+  }
+  data.rows.forEach(function(r){
+   var tr=byAlias[r.alias];
+   /* the usage cell's face renders whole — three text runs around one
+      titled span — so the update rebuilds those runs inside the hooked td */
+   var usage=tr.querySelector('.dd-k-usage');
+   if(usage){
+    while(usage.firstChild)usage.removeChild(usage.firstChild);
+    usage.appendChild(document.createTextNode(r.calls+' calls · '));
+    var tio=document.createElement('span');
+    tio.title='tokens in / out';
+    tio.textContent=ddToks(r.in)+'/'+ddToks(r.out);
+    usage.appendChild(tio);
+    usage.appendChild(document.createTextNode(' · '+r.cost));
+   }
+   var q=tr.querySelector('.dd-k-quota');
+   if(q){
+    while(q.firstChild)q.removeChild(q.firstChild);
+    if(r.quotaWindowType){
+     var qb=document.createElement('span');
+     qb.className='badge b-idle mono';
+     qb.textContent=r.quotaWindowType;
+     q.appendChild(qb);
+     q.appendChild(document.createTextNode(' '));
+    }
+    q.appendChild(document.createTextNode(r.quotaUsedPercent));
+    if(r.quotaReset&&r.quotaReset!=='—')q.appendChild(document.createTextNode(' · '+r.quotaReset));
+    if(r.quotaNext&&r.quotaNext!=='—')q.appendChild(document.createTextNode(' · '+r.quotaNext));
+   }
+   var pool=tr.querySelector('.dd-k-pool');
+   if(pool){
+    while(pool.firstChild)pool.removeChild(pool.firstChild);
+    var pb=document.createElement('span');
+    pb.className='badge '+(r.enabled?'b-run':'b-idle');
+    pb.textContent=r.enabled?'enabled':'disabled';
+    pool.appendChild(pb);
+   }
+   var stat=tr.querySelector('.dd-k-status');
+   if(stat){
+    while(stat.firstChild)stat.removeChild(stat.firstChild);
+    var sb=document.createElement('span');
+    sb.className='badge '+r.badge;
+    sb.textContent=r.status;
+    stat.appendChild(sb);
+    if(r.note){
+     var nd=document.createElement('div');
+     nd.className='text-xs text-slate-500 mt-0.5';
+     nd.textContent=r.note;
+     stat.appendChild(nd);
+    }
+   }
+   var cs=tr.querySelector('.dd-k-consumers');
+   if(cs){
+    while(cs.firstChild)cs.removeChild(cs.firstChild);
+    if(r.workers&&r.workers.length){
+     r.workers.forEach(function(w,i){
+      if(i)cs.appendChild(document.createTextNode(', '));
+      var ws=document.createElement('span');
+      ws.className='mono';
+      ws.textContent=w;
+      cs.appendChild(ws);
+     });
+    }else{
+     var nw=document.createElement('span');
+     nw.className='text-slate-500';
+     nw.textContent='no workers assigned';
+     cs.appendChild(nw);
+    }
+    var sd=document.createElement('div');
+    sd.className='text-slate-500';
+    if(r.seats&&r.seats.length){
+     sd.appendChild(document.createTextNode('seats: '));
+     r.seats.forEach(function(name,i){
+      if(i)sd.appendChild(document.createTextNode(', '));
+      var ss=document.createElement('span');
+      ss.className='mono';
+      ss.textContent=name;
+      sd.appendChild(ss);
+     });
+    }else{
+     sd.appendChild(document.createTextNode('no seats bound'));
+    }
+    cs.appendChild(sd);
+   }
+   var holds=tr.querySelector('.dd-k-holds');
+   if(holds){
+    while(holds.firstChild)holds.removeChild(holds.firstChild);
+    if(data.degraded){
+     holds.textContent='—';
+    }else if(r.holdCount>0){
+     var h=document.createElement('span');
+     h.className='text-amber-700 dark:text-amber-400';
+     h.textContent=r.holdCount+' held';
+     holds.appendChild(h);
+     var hd=document.createElement('div');
+     hd.className='text-slate-500';
+     (r.holding||[]).forEach(function(name,i){
+      if(i)hd.appendChild(document.createTextNode(', '));
+      var hcs=document.createElement('span');
+      hcs.className='mono';
+      hcs.textContent=name;
+      hd.appendChild(hcs);
+     });
+     holds.appendChild(hd);
+    }else{
+     var nh=document.createElement('span');
+     nh.className='text-slate-500';
+     nh.textContent='no holds';
+     holds.appendChild(nh);
+    }
+   }
+  });
+ }
+ // seats: usage + enabled badge per seat, the Delete button untouched; a
+ // seat the server dropped (Actions-menu delete) leaves the same way
+ var seat=el.querySelector('.dd-k-seats');
+ if(seat&&data.seats){
+  var bySeat={},domSeats=[];
+  seat.querySelectorAll('tr').forEach(function(tr){
+   var a=tr.querySelector('a[href^="/keys?seat="]');
+   if(a){bySeat[a.textContent]=tr;domSeats.push(a.textContent);}
+  });
+  var seatMissing=false;
+  data.seats.forEach(function(s){
+   if(!bySeat[s.name])seatMissing=true;
+  });
+  if(seatMissing){ddRefreshHTML(el,'keys');return;}
+  var jsonSeats={};
+  data.seats.forEach(function(s){jsonSeats[s.name]=1;});
+  var seatRemoved=false;
+  domSeats.forEach(function(n){
+   if(!jsonSeats[n]){bySeat[n].remove();seatRemoved=true;}
+  });
+  if(seatRemoved&&!data.seats.length){
+   while(seat.firstChild)seat.removeChild(seat.firstChild);
+   var str=document.createElement('tr');
+   var std=document.createElement('td');
+   std.colSpan=10;
+   std.className='p-6 text-center text-slate-500';
+   std.textContent='No seats — a seat is a named caller riding one bound key through ';
+   var smono=document.createElement('span');
+   smono.className='mono';
+   smono.textContent='/seat/<name>/<wire>/…';
+   std.appendChild(smono);
+   std.appendChild(document.createTextNode('.'));
+   str.appendChild(std);
+   seat.appendChild(str);
+   return;
+  }
+  data.seats.forEach(function(s){
+   var tr=bySeat[s.name];
+   var calls=tr.querySelector('.dd-k-s-calls');
+   if(calls)calls.textContent=String(s.calls);
+   var tin=tr.querySelector('.dd-k-s-in');
+   if(tin)tin.textContent=ddToks(s.in);
+   var tout=tr.querySelector('.dd-k-s-out');
+   if(tout)tout.textContent=ddToks(s.out);
+   var cost=tr.querySelector('.dd-k-s-cost');
+   if(cost)cost.textContent=s.cost;
+   var en=tr.querySelector('.dd-k-s-en');
+   if(en){
+    while(en.firstChild)en.removeChild(en.firstChild);
+    var eb=document.createElement('span');
+    eb.className='badge '+(s.enabled?'b-run':'b-idle');
+    eb.textContent=s.enabled?'enabled':'disabled';
+    en.appendChild(eb);
+   }
+  });
+ }
+};
+/* cadence loop: requestAnimationFrame drives the ring and the fetch cadence */
 var ddC=2*Math.PI*8;
 var ddFrame=function(){
  var wrap=document.getElementById('cdw-wrap');
- if(!wrap||wrap.classList.contains('hidden')){
-  window.__ddRaf=0;
-  return;
- }
+ if(!wrap||wrap.classList.contains('hidden')){window.__ddRaf=0;return;}
  window.__ddRaf=requestAnimationFrame(ddFrame);
  var el=document.getElementById('cd');
  if(!el)return;
@@ -225,119 +1104,135 @@ var ddFrame=function(){
  el.setAttribute('stroke-dasharray',ddC);
  el.setAttribute('stroke-dashoffset',ddC*(1-frac));
  if(num)num.textContent=String(Math.max(0,Math.ceil(left/1000)));
+ if(Date.now()>=__ddPoll.dl){
+  ddFetch();
+  __ddPoll.dl=Date.now()+__ddPoll.iv;
+ }
 };
-/* boot (re)start: the loop only idles as 0 when the last frame stopped it
-   on a non-polling page, and every boosted swap re-runs this script — so
-   this line is what carries the loop across a navigation onto a polling
-   page. */
-if(!window.__ddRaf)window.__ddRaf=requestAnimationFrame(ddFrame);
-/* document-level htmx listeners register once — this script re-runs on
-   every boosted swap, and a listener per swap accumulates. */
-if(!window.__ddWired){
- window.__ddWired=true;
- document.body.addEventListener('htmx:afterRequest',function(ev){
-  var lp=document.getElementById('lp');
-  if(ev.detail.successful){
-   /* the anchor moves only once it has passed: a successful request that
-      was not the anchor's fetch — a boosted navigation, a form post —
-      must not shift the cadence. The re-arm restores the full period for
-      a region re-armed at remaining time, now that its deadline crossed. */
-   if(Date.now()>=__ddPoll.dl){
-    __ddPoll.dl=Date.now()+__ddPoll.iv;
-    ddRearm();
-   }
-   if(lp){lp.textContent=new Date().toTimeString().slice(0,8);lp.classList.remove('text-red-600','dark:text-red-400')}
-  }else if(lp){
-   lp.textContent='poll failed';
-   lp.classList.add('text-red-600','dark:text-red-400');
-  }
- });
- /* a poll's innerHTML swap replaces the region's DOM wholesale, so a swap
-    landing on open reading state destroys it: a selection — mid-drag
-    included — dies, and an open details (the run detail's log tail and
-    CoT box) collapses. A poll whose target holds an active selection or
-    an open details skips its swap (the next content change retries); a
-    plain click leaves a collapsed caret and a closed details, which veto
-    nothing. Otherwise every long text box (the data-ddas pres) rides the
-    swap by its toggle: enabled, the box re-bottoms — the live tail the
-    refresh's latest data promises; disabled, the reader's scroll offset
-    and the toggle's own state are carried across (the toggle resets to
-    its checked default in the fresh markup, so the pre-swap state is
-    what restores it — no persistence beyond the page, by design). The
-    hx-trigger-ancestor match keeps this scoped to the polled regions —
-    boosted navigations and the New-Task panel swap through the same
-    events. A vetoed poll still counts as polled — the ring resets and
-    last-polled advances — so the stall signal stays about the feed, not
-    the withheld swap. */
- var ddBox={};
- document.body.addEventListener('htmx:beforeSwap',function(ev){
-  var t=ev.detail.target;
-  if(!ev.detail.shouldSwap||!t||!t.closest('[hx-trigger]'))return;
-  var sel=document.getSelection();
-  if(sel.rangeCount&&!sel.isCollapsed&&t.contains(sel.getRangeAt(0).commonAncestorContainer)){
-   ev.detail.shouldSwap=false;
-   return;
-  }
-  if(t.querySelector('details[open]')){
-   ev.detail.shouldSwap=false;
-   return;
-  }
-  ddBox={};
-  document.querySelectorAll('pre[data-ddas]').forEach(function(p){
-   var n=p.getAttribute('data-ddas');
-   var i=p.parentElement.querySelector('input[data-ddas="'+n+'"]');
-   ddBox[n]={top:p.scrollTop,live:!i||i.checked};
-  });
- });
- document.body.addEventListener('htmx:afterSwap',function(ev){
-  /* an outerHTML swap detaches the detail target (htmx replaces it wholesale
-     and fires afterSwap on the inserted elements), so a detached region
-     resolves from the firing element instead — the fresh content itself */
-  var t=ev.detail.target&&ev.detail.target.isConnected?ev.detail.target:ev.target.closest('[hx-trigger]');
-  if(!t||!t.closest('[hx-trigger]'))return;
-  t.querySelectorAll('pre[data-ddas]').forEach(function(p){
-   var n=p.getAttribute('data-ddas'),s=ddBox[n];
-   var i=p.parentElement.querySelector('input[data-ddas="'+n+'"]');
-   if(!i)return;
-   if(s&&!s.live)i.checked=false;
-   p.scrollTop=(!s||i.checked)?p.scrollHeight:s.top;
-  });
- });
- /* the Models tab's what-if modal: every fetch into #preview-body opens
-    the dialog, so the shell is up at once and the fold fills it — and a
-    re-submit inside the modal (same target) lands harmlessly, since
-    showModal throws on an already-open dialog. */
- document.body.addEventListener('htmx:beforeRequest',function(ev){
-  var t=ev.detail.target;
-  if(t&&t.id==='preview-body'){
-   var d=document.getElementById('preview-dlg');
-   if(d&&!d.open)d.showModal();
-  }
-  /* the CoT box's poll holds its fetches while its details is closed: the
-     poller keeps ticking under the collapsed caret, but nothing is asked
-     for until a reader opens it — reopening mid-round resumes the stream
-     at the next tick. */
-  if(/\/cot$/.test(ev.detail.requestConfig.path)){
-   var cb=ev.detail.elt.closest('details');
-   if(!cb||!cb.open){ev.preventDefault();return;}
-  }
- });
+/* pause/resume ring */
+var cdw=document.getElementById('cdw');
+if(cdw){
+ cdw.setAttribute('aria-pressed',__ddPoll.paused?'false':'true');
+ cdw.onclick=function(){
+  __ddPoll.paused=!__ddPoll.paused;
+  cdw.setAttribute('aria-pressed',__ddPoll.paused?'false':'true');
+  try{localStorage.setItem('dd-paused',__ddPoll.paused?'1':'0')}catch(e){}
+  if(!__ddPoll.paused){__ddPoll.dl=Date.now()+__ddPoll.iv;}
+ };
 }
-/* the runs filters re-render the rows immediately (the poll region's
-   change trigger) and sync the location so a filtered view survives a
-   reload and can be shared; replaceState rather than push, because
-   nothing here listens for popstate — a Back that moved the URL without
-   the rows would desync the two */
+var ddi=document.getElementById('dd-interval');
+if(ddi){
+ ddi.value=__ddPoll.iv/1000;
+ ddi.onchange=function(){
+  var iv=parseInt(ddi.value,10);
+  if(!(iv>=2&&iv<=120)){ddi.value=__ddPoll.iv/1000;return;}
+  __ddPoll.iv=iv*1000;
+  try{localStorage.setItem('dd-interval',String(iv))}catch(e){}
+  __ddPoll.dl=Date.now()+__ddPoll.iv;
+ };
+}
+/* the ring hides where nothing polls: a page without a tabbed region
+   (the error face, the New-Task form) has no cadence to drive — hiding
+   the wrap makes ddFrame's hide branch stop the loop on its first
+   frame instead of spinning a decorative ring that fetches nothing. */
+var ddWrapBoot=document.getElementById('cdw-wrap');
+if(ddWrapBoot&&!document.querySelector('[data-dd-get][data-dd-tab]'))ddWrapBoot.classList.add('hidden');
+/* boot the frame loop */
+if(!window.__ddRaf)window.__ddRaf=requestAnimationFrame(ddFrame);
+/* the boot fetch: the server rendered the default face, but a stored
+   timeframe (and the runs filters) must apply now — not at the first
+   tick, up to a full operator-set interval later. The anchor restarts
+   from the fetch, keeping one full interval between fetches. */
+ddFetch();__ddPoll.dl=Date.now()+__ddPoll.iv;
+/* timeframe controls: per-tab select + custom date input. Selection
+   persists in localStorage and rides every data fetch. The pairs render
+   in the data tables' header rows (Q3's ruled seat): the JSON updaters
+   never rewrite a header row, so a data refresh never swaps the control
+   out from under the operator; a structural fragment refresh re-renders
+   the seat, and ddRefreshHTML re-syncs and re-arms the fresh pair from
+   the stored choice. They boot once per page render. ddTFsync keeps
+   every control of a tab reading the same stored choice, ddTFarm arms
+   the handlers. */
+var ddTFsync=function(root){
+ root=root||document;
+ root.querySelectorAll('.dd-tf').forEach(function(sel){
+  var tab=sel.getAttribute('data-dd-tab');
+  var dateInput=sel.parentElement.querySelector('.dd-tf-date[data-dd-tab="'+tab+'"]');
+  var v='';try{v=localStorage.getItem('dd-tf-'+tab)||''}catch(e){}
+  sel.value=v;
+  if(dateInput){
+   dateInput.classList.toggle('hidden',v!=='custom');
+   var d='';try{d=localStorage.getItem('dd-tf-custom-'+tab)||''}catch(e){}
+   if(d)dateInput.value=d;
+  }
+ });
+};
+var ddTFarm=function(root){
+ root=root||document;
+ root.querySelectorAll('.dd-tf').forEach(function(sel){
+  var tab=sel.getAttribute('data-dd-tab');
+  var dateInput=sel.parentElement.querySelector('.dd-tf-date[data-dd-tab="'+tab+'"]');
+  sel.onchange=function(){
+   ddTfSet(tab,sel.value);
+   if(dateInput)dateInput.classList.toggle('hidden',sel.value!=='custom');
+   ddTFsync(document); /* every control of the tab re-reads the choice */
+  };
+  if(dateInput){
+   dateInput.onchange=function(){
+    var d=dateInput.value;
+    if(d)ddTfSet('custom-'+tab,d);
+    else try{localStorage.removeItem('dd-tf-custom-'+tab)}catch(e){} /* an emptied field drops the stored date: the tab falls back to the default face, not the last date typed */
+    ddTFsync(document);
+   };
+  }
+ });
+};
+ddTFsync(document);ddTFarm(document);
+/* the runs filters re-render the rows immediately and sync the location;
+   the change rides the same JSON fetch the poll uses (ddFetch carries
+   #fq/#fs as query parameters every cycle) */
 var ddfq=document.getElementById('fq'),ddfs=document.getElementById('fs');
 if(ddfq&&ddfs){
  var ddSync=function(){
   history.replaceState(null,'','/runs?queue='+encodeURIComponent(ddfq.value)+'&status='+encodeURIComponent(ddfs.value));
+  /* a filter change re-renders the rows at once even while the poll is
+     paused — the htmx change trigger this loop replaced fired regardless
+     of pause, and a frozen filtered view would hide the operator's own
+     selection. Only the runs region fetches: force bypasses the pause
+     gate, 'runs' keeps the one-region scope the change trigger had. */
+  ddFetch(true,'runs');
  };
  ddfq.addEventListener('change',ddSync);
  ddfs.addEventListener('change',ddSync);
 }
-/* the New-Task mode toggle: Direct Text and File Path are one mode — the
-   radio marks the active tab and shows exactly one of the two fields */
+/* the CoT box's first open loads the server's framed face (frag_cot —
+   the round's head line, the live-tail label, the self-rearm arm); the
+   body then rides the region's JSON poll, ddUpdateCot slotting into the
+   pre the frame rendered. A failed load re-arms on the next open. The
+   listener rides document in capture phase — toggle does not bubble, but
+   capture reaches every details, including ones born later — because a
+   per-details boot listener dies with the node it armed: the run region's
+   structural refresh (ddRefreshHTML, a grade or review arriving)
+   re-renders the box, and the fresh details must arm the same way or its
+   first open paints a bare pre without the frame's chrome. The armed flag
+   lives on the arm element for the same reason. A frame that resolves
+   onto an arm the refresh detached is discarded (isConnected) — the
+   fresh arm re-arms on the next open. */
+document.addEventListener('toggle',function(e){
+ var d=e.target;
+ if(!d||!d.open)return;
+ var arm=d.querySelector('[data-dd-trigger^="toggle once"]');
+ if(!arm||arm.ddArmed)return;
+ arm.ddArmed=true;
+ fetch(arm.getAttribute('data-dd-get')).then(function(r){
+  return r.ok?r.text():null;
+ }).then(function(html){
+  if(!html||arm.querySelector('details[open]')||!arm.isConnected)return;
+  arm.innerHTML=html;
+  if(window.htmx)window.htmx.process(arm);
+ }).catch(function(){arm.ddArmed=false;});
+},true);
+/* the New-Task mode toggle */
 document.querySelectorAll('input[name=mode]').forEach(function(r){
  r.addEventListener('change',function(){
   var file=document.querySelector('input[name=mode]:checked').value==='file';
@@ -349,6 +1244,48 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
   });
  });
 });
+/* the what-if preview: the Models page button and the modal's Recalculate
+   form are plain htmx arms (hx-get into #preview-body). Three listeners
+   dress the arms: every request into the body opens the dialog (the shell
+   is up at once and the fold fills it — showModal throws on an
+   already-open dialog, so a re-submit inside lands harmlessly), the
+   request carries the Models tab's timeframe so the fold matches the
+   tables behind it, and a refused fetch lands as text in the body. */
+document.body.addEventListener('htmx:beforeRequest',function(ev){
+ var t=ev.detail.target;
+ if(t&&t.id==='preview-body'){
+  var d=document.getElementById('preview-dlg');
+  if(d&&!d.open)d.showModal();
+ }
+});
+document.body.addEventListener('htmx:configRequest',function(ev){
+ var p=ev.detail.path||'';
+ if(p.indexOf('/models/preview')!==0)return;
+ var tf=ddTfFor('models');
+ if(tf)ev.detail.path+=(p.indexOf('?')>=0?'&':'?')+'timeframe='+encodeURIComponent(tf);
+});
+document.body.addEventListener('htmx:responseError',function(ev){
+ var t=ev.detail.target;
+ if(t&&t.id==='preview-body')t.textContent='preview failed';
+});
+/* the override card's Set/Restore posts answer 204 — nothing the browser
+   renders — so the Restore buttons and the stored figures would wait for a
+   manual reload while the polled cost face reprices underneath. The run
+   card's restore form answers the same way. The submits are fetched
+   instead (hx-boost is off on these forms): success reloads the page so
+   the card and the face re-render from one server render; a refused post
+   (the visible 400) replays the native submit and its error body. */
+document.querySelectorAll('form[action$="/override"],form[action$="/restore"]').forEach(function(f){
+ f.addEventListener('submit',function(e){
+  e.preventDefault();
+  fetch(f.getAttribute('action'),{method:'POST',body:new URLSearchParams(new FormData(f))})
+   .then(function(r){
+    if(r.ok){location.reload();return;}
+    f.submit();
+   })
+   .catch(function(){f.submit();});
+ });
+});
 </script>
 </body>
 </html>
@@ -358,7 +1295,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 <main class="mx-auto max-w-[103.7rem] px-4 py-6">
  <h1 class="text-lg font-semibold mb-1">Workers on this host</h1>
  <p class="text-sm text-slate-500 mb-4">Per-host scope · polled every 5s</p>
-<div id="wlist" hx-get="/workers/rows" hx-trigger="every 5s [!document.hidden]" hx-swap="innerHTML">
+<div id="wlist" data-dd-get="/workers/rows" data-dd-tab="workers" data-dd-trigger="every 5s [!document.hidden]" data-dd-swap="innerHTML" class="dd-region">
 {{template "frag_workers" .Snap}}
 </div>
 <p class="text-xs text-slate-500 mt-3">Host-scoped view · Workflow controls remain in the CLI</p>
@@ -368,32 +1305,30 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 
 {{define "frag_workers"}}
 {{range .Workers}}
-<div class="card p-4 mb-3 grid gap-3 md:grid-cols-[1fr_auto] md:items-center">
+<div class="card p-4 mb-3 grid gap-3 md:grid-cols-[1fr_auto] md:items-center" data-dd-worker="{{.Name}}">
  <div class="grid gap-2">
   <div class="flex items-center gap-2 flex-wrap">
    <span class="mono font-medium text-[15px]">{{.Name}}</span>
-   {{if .Running}}<span class="badge b-run">running · pid {{.PID}}</span>{{else}}<span class="badge b-idle">not running</span>{{end}}
-   {{if .Running}}
+   <span class="dd-w-badge {{if .Running}}badge b-run{{else}}badge b-idle{{end}}">{{if .Running}}running · pid {{.PID}}{{else}}not running{{end}}</span>
+   <span class="dd-w-probes contents">{{if .Running}}
     {{if .ProbeNA}}<span class="badge b-idle">{{.ProbeNA}}</span>
     {{else}}
      <span class="badge {{if .ProbeMainOK}}b-run{{else}}b-fail{{end}}" title="{{if .ProbeMainOK}}last probe reached the primary provider ({{.ProbeMain}}){{else}}last probe failed ({{.ProbeMain}}) — next rounds may stall or fail over to the fallback{{end}}; TTL-cached, may be stale">primary {{if .ProbeMainOK}}✓{{else}}✗{{end}}</span>
      {{if .ProbeFBArmed}}<span class="badge {{if .ProbeFBOK}}b-run{{else}}b-fail{{end}}" title="{{if .ProbeFBOK}}last probe reached the fallback provider ({{.ProbeFB}}){{else}}last probe failed ({{.ProbeFB}}) — the fallback may not carry the next round either{{end}}; TTL-cached, may be stale">fallback {{if .ProbeFBOK}}✓{{else}}✗{{end}}</span>{{end}}
     {{end}}
-   {{end}}
+   {{end}}</span>
   </div>
   <div class="flex gap-4 flex-wrap text-xs text-slate-500">
-   <span>slots <span class="mono text-slate-900 dark:text-slate-100">{{.SlotsBusy}}/{{.SlotsFull}}</span></span>
-   <span>queue depth <span class="mono text-slate-900 dark:text-slate-100">{{.Depth}}</span></span>
-   <span>waiting for slot <span class="mono text-slate-900 dark:text-slate-100">{{.Waiting}}</span></span>
+   <span>slots <span class="mono text-slate-900 dark:text-slate-100 dd-w-slots">{{.SlotsBusy}}/{{.SlotsFull}}</span></span>
+   <span>queue depth <span class="mono text-slate-900 dark:text-slate-100 dd-w-depth">{{.Depth}}</span></span>
+   <span>waiting for slot <span class="mono text-slate-900 dark:text-slate-100 dd-w-waiting">{{.Waiting}}</span></span>
    {{if .Queue}}<span class="mono">{{.Queue}}</span>{{end}}
-   {{if .StatusAge}}<span>status {{.StatusAge}}</span>{{end}}
+   {{if .StatusAge}}<span>status <span class="dd-w-statusage">{{.StatusAge}}</span></span>{{end}}
   </div>
-  {{if .SlotsFull}}
-  <div class="h-1 w-40 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
-   <div class="h-full bg-emerald-500" style="width:{{div100 .SlotsBusy .SlotsFull}}%"></div>
+  <div class="h-1 w-40 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden {{if not .SlotsFull}}hidden{{end}} dd-w-meterwrap">
+   <div class="h-full bg-emerald-500 dd-w-meter" style="width:{{if .SlotsFull}}{{div100 .SlotsBusy .SlotsFull}}{{else}}0{{end}}%"></div>
   </div>
-  {{end}}
-  <div class="text-sm">
+  <div class="text-sm dd-w-work">
    {{if .Work}}
     {{range $i, $w := .Work}}{{if $i}} · {{end}}<span class="mono">{{$w.Repo}}</span> · <span class="mono">#{{$w.Issue}}</span> → <span class="mono text-emerald-700 dark:text-emerald-400">{{$w.Stage}} (round {{$w.Round}})</span>{{end}}
    {{else}}<span class="text-slate-500">idle</span>{{end}}
@@ -426,7 +1361,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
     </select></div>
   </div>
  </div>
-<div class="overflow-x-auto" hx-get="/runs/rows" hx-trigger="every 5s [!document.hidden], change from:#fq, change from:#fs" hx-include="#fq,#fs" hx-target="#rtbody" hx-disinherit="hx-target hx-include" hx-swap="innerHTML">
+<div class="overflow-x-auto dd-region" data-dd-get="/runs/rows" data-dd-tab="runs" data-dd-trigger="every 5s [!document.hidden]" data-dd-swap="innerHTML">
 <table class="mtable card w-full text-sm min-w-[820px]">
  <thead class="text-left text-xs text-slate-500 border-b border-slate-200 dark:border-slate-800">
   <tr><th scope="col" class="p-3">Workflow id</th><th scope="col">Status</th><th scope="col">Issue</th><th scope="col">Repo</th><th scope="col">Queue</th><th scope="col">Started</th><th scope="col">Last interaction</th><th scope="col">Last CoT</th></tr>
@@ -460,9 +1395,42 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 
 {{define "page_run"}}{{template "head" .Chrome.Title}}{{template "header" .Chrome}}
 <main class="mx-auto max-w-[103.7rem] px-4 py-6">
-<div hx-get="/runs/{{.D.WorkflowID}}/{{.D.RunID}}/body" hx-trigger="every 5s [!document.hidden]" hx-swap="innerHTML">
+<div data-dd-get="/runs/{{.D.WorkflowID}}/{{.D.RunID}}/body" data-dd-tab="run" data-dd-trigger="every 5s [!document.hidden]" data-dd-swap="innerHTML" class="dd-region">
 {{template "frag_run" .D}}
 </div>
+{{if .D.OverrideRows}}
+<div class="card p-4 mb-4">
+ <div class="lbl mb-2">Cost override (per model · POST /runs/{{.D.WorkflowID}}/{{.D.RunID}}/override)</div>
+ <div class="flex gap-3 flex-wrap">
+  {{range .D.OverrideRows}}
+  <div class="flex items-center gap-2">
+   <span class="text-xs mono">{{.Model}}{{if not .Cost}} <span class="text-slate-500" title="no saved rates — the override here adds this run's cost for the model">(unpriced)</span>{{end}}</span>
+   <form method="post" action="/runs/{{$.D.WorkflowID}}/{{$.D.RunID}}/override" hx-boost="false" class="flex items-center gap-2">
+    <input type="hidden" name="model" value="{{.Model}}">
+    <input class="inp !py-1.5 mono w-20" name="override" value="{{if .Overridden}}{{.Cost}}{{end}}" placeholder="{{if .Derived}}derived {{.Derived}}{{else}}$0.0000{{end}}">
+    <button type="submit" class="btn !px-3 !py-1.5 text-xs">Set</button>
+   </form>
+   {{if .Overridden}}
+   <form method="post" action="/runs/{{$.D.WorkflowID}}/{{$.D.RunID}}/override" hx-boost="false" class="flex items-center gap-2">
+    <input type="hidden" name="model" value="{{.Model}}">
+    <input type="hidden" name="override" value="">
+    <button type="submit" class="btn !px-3 !py-1.5 text-xs text-red-600 dark:text-red-400">Restore</button>
+   </form>
+   {{end}}
+  </div>
+  {{end}}
+ </div>
+ <p class="text-xs text-slate-500 mt-2">Enter a cost (e.g. $7.5000) to pin this run's model cost line — a model the Models screen never priced included; an untouched field sets nothing, so Set never pins today's derived figure by accident; Restore returns to the derived ledger figure.</p>
+ {{if .D.OverrideAny}}
+ <div class="mt-3 pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center gap-2 flex-wrap">
+  <form method="post" action="/runs/{{.D.WorkflowID}}/{{.D.RunID}}/restore" hx-boost="false">
+   <button type="submit" class="btn !px-3 !py-1.5 text-xs text-red-600 dark:text-red-400">Restore derived (all models)</button>
+  </form>
+  <span class="text-xs text-slate-500">one action deletes every stored override for this run — the whole face returns to the derived figures</span>
+ </div>
+ {{end}}
+</div>
+{{end}}
 </main>
 {{template "foot"}}
 {{end}}
@@ -471,7 +1439,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 <div class="flex items-center gap-3 flex-wrap mb-4">
  <a class="btn" href="/runs">← Runs</a>
  <h1 class="text-lg font-semibold mono">{{.WorkflowID}}</h1>
- <span class="badge {{.Badge}}">{{.Status}}</span>
+ <span class="badge {{.Badge}} dd-run-status">{{.Status}}</span>
  {{if .TemporalURL}}<a class="btn text-xs" href="{{.TemporalURL}}" target="_blank" rel="noopener">Temporal UI ↗</a>{{end}}
 </div>
 
@@ -484,49 +1452,50 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 </div>
 {{end}}
 
-{{if .GradeCard}}
-<div class="card p-4 mb-4">
- <div class="lbl mb-2">Quality grade</div>
- <div class="flex flex-wrap items-baseline gap-x-4 gap-y-1">
-  <span class="mono text-2xl text-slate-700 dark:text-slate-300">{{.GradeCard.Sum}} <span class="text-slate-500 text-base">/ 10</span></span>
-  <span class="text-sm text-slate-500" title="each judge scored 1–5 in half steps; the grade is the sum — judge one leans on what the run delivered, judge two on how it ran">judge one <span class="mono">{{.GradeCard.JudgeOne}}</span> (what) · judge two <span class="mono">{{.GradeCard.JudgeTwo}}</span> (how)</span>
- </div>
- {{if .GradeCard.Roster}}
- <div class="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-500">
-  {{range .GradeCard.Roster}}<span><span class="lbl">{{.Label}}</span><span class="mono">{{.Models}}</span></span>{{end}}
+<div class="{{if .GradeCard}}grid lg:grid-cols-2 gap-3 mb-4{{end}}">
+ {{if .GradeCard}}
+ <div class="card p-4 dd-run-grade">
+  <div class="lbl mb-2">Quality grade</div>
+  <div class="flex flex-wrap items-baseline gap-x-4 gap-y-1">
+   <span class="mono text-2xl text-slate-700 dark:text-slate-300"><span class="dd-run-grade-sum">{{.GradeCard.Sum}}</span> <span class="text-slate-500 text-base">/ 10</span></span>
+   <span class="text-sm text-slate-500 dd-run-grade-judges" title="each judge scored 1–5 in half steps; the grade is the sum — judge one leans on what the run delivered, judge two on how it ran">judge one <span class="mono">{{.GradeCard.JudgeOne}}</span> (what) · judge two <span class="mono">{{.GradeCard.JudgeTwo}}</span> (how)</span>
+  </div>
+  {{if .GradeCard.Roster}}
+  <div class="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-500">
+   {{range .GradeCard.Roster}}<span><span class="lbl">{{.Label}}</span><span class="mono">{{.Models}}</span></span>{{end}}
+  </div>
+  {{end}}
+  <details class="mt-2">
+   <summary class="text-sm font-medium cursor-pointer select-none">Judges' reports <a class="mono text-xs text-emerald-700 dark:text-emerald-400 hover:underline" href="/runs/{{.GradeCard.GradeRunID}}/{{.GradeCard.GradeRunRunID}}">grade run</a></summary>
+   {{if .GradeCard.JudgeOneReport}}
+   <div class="mt-2 text-sm text-slate-700 dark:text-slate-300"><span class="lbl">Judge one (what)</span><pre class="mono text-xs whitespace-pre-wrap break-words text-slate-700 dark:text-slate-300 mt-1">{{.GradeCard.JudgeOneReport}}</pre></div>
+   {{end}}
+   {{if .GradeCard.JudgeTwoReport}}
+   <div class="mt-2 text-sm text-slate-700 dark:text-slate-300"><span class="lbl">Judge two (how)</span><pre class="mono text-xs whitespace-pre-wrap break-words text-slate-700 dark:text-slate-300 mt-1">{{.GradeCard.JudgeTwoReport}}</pre></div>
+   {{end}}
+  </details>
  </div>
  {{end}}
- <details class="mt-2">
-  <summary class="text-sm font-medium cursor-pointer select-none">Judges' reports <a class="mono text-xs text-emerald-700 dark:text-emerald-400 hover:underline" href="/runs/{{.GradeCard.GradeRunID}}/{{.GradeCard.GradeRunRunID}}">grade run</a></summary>
-  {{if .GradeCard.JudgeOneReport}}
-  <div class="mt-2 text-sm text-slate-700 dark:text-slate-300"><span class="lbl">Judge one (what)</span><pre class="mono text-xs whitespace-pre-wrap break-words text-slate-700 dark:text-slate-300 mt-1">{{.GradeCard.JudgeOneReport}}</pre></div>
-  {{end}}
-  {{if .GradeCard.JudgeTwoReport}}
-  <div class="mt-2 text-sm text-slate-700 dark:text-slate-300"><span class="lbl">Judge two (how)</span><pre class="mono text-xs whitespace-pre-wrap break-words text-slate-700 dark:text-slate-300 mt-1">{{.GradeCard.JudgeTwoReport}}</pre></div>
-  {{end}}
- </details>
-</div>
-{{end}}
-
-<div class="card p-4 mb-4 grid gap-2 text-sm sm:grid-cols-3">
- <div><span class="lbl">Issue</span>{{if .Issue}}#{{.Issue}}{{else}}-{{end}}</div>
- <div><span class="lbl">Repo</span><span class="mono">{{if .Repo}}{{.Repo}}{{else}}-{{end}}</span></div>
- <div><span class="lbl">Branch</span><span class="mono">{{.Branch}}</span></div>
- <div><span class="lbl">Queue</span><span class="mono">{{.Queue}}</span></div>
- <div><span class="lbl">Flow</span><span class="mono">{{if .Flow}}{{.Flow}}{{else}}feature-dev{{end}}</span></div>
- <div><span class="lbl">Depends on</span><span class="mono">{{if .DependsOn}}{{.DependsOn}}{{else}}-{{end}}</span></div>
- <div><span class="lbl">Started</span><span class="mono">{{.Started}}</span></div>
- <div><span class="lbl">Last activity</span><span class="mono">{{.LastAt}}</span></div>
- <div><span class="lbl">Duration</span><span class="mono">{{if .Duration}}{{.Duration}}{{else}}-{{end}}</span></div>
- <div><span class="lbl">Avg round</span><span class="mono" title="mean wall span over the run's agent and review rounds — suite executions excluded">{{if .AvgRound}}{{.AvgRound}}{{else}}-{{end}}</span></div>
- <div><span class="lbl">Files</span><span class="mono" title="the completion-time stamp: deletions and renames count inside changed">{{if .FilesFound}}{{.FilesCreated}} created · {{.FilesChanged}} changed{{else}}-{{end}}</span></div>
- <div><span class="lbl">Run</span><span class="mono">{{if .RunID}}{{.RunID}}{{else}}-{{end}}</span></div>
+ <div class="card p-4 {{if not .GradeCard}}mb-4 {{end}}grid gap-2 text-sm sm:grid-cols-3">
+  <div><span class="lbl">Issue</span>{{if .Issue}}#{{.Issue}}{{else}}-{{end}}</div>
+  <div><span class="lbl">Repo</span><span class="mono">{{if .Repo}}{{.Repo}}{{else}}-{{end}}</span></div>
+  <div><span class="lbl">Branch</span><span class="mono">{{.Branch}}</span></div>
+  <div><span class="lbl">Queue</span><span class="mono">{{.Queue}}</span></div>
+  <div><span class="lbl">Flow</span><span class="mono">{{if .Flow}}{{.Flow}}{{else}}feature-dev{{end}}</span></div>
+  <div><span class="lbl">Depends on</span><span class="mono">{{if .DependsOn}}{{.DependsOn}}{{else}}-{{end}}</span></div>
+  <div><span class="lbl">Started</span><span class="mono dd-run-started">{{.Started}}</span></div>
+  <div><span class="lbl">Last activity</span><span class="mono dd-run-lastat">{{.LastAt}}</span></div>
+  <div><span class="lbl">Duration</span><span class="mono dd-run-duration">{{if .Duration}}{{.Duration}}{{else}}-{{end}}</span></div>
+  <div><span class="lbl">Avg round</span><span class="mono dd-run-avground" title="mean wall span over the run's agent and review rounds — suite executions excluded">{{if .AvgRound}}{{.AvgRound}}{{else}}-{{end}}</span></div>
+  <div class="dd-run-files"><span class="lbl">Files</span><span class="mono" title="the completion-time stamp: deletions and renames count inside changed">{{if .FilesFound}}{{.FilesCreated}} created · {{.FilesChanged}} changed{{else}}-{{end}}</span></div>
+  <div><span class="lbl">Run</span><span class="mono">{{if .RunID}}{{.RunID}}{{else}}-{{end}}</span></div>
+  <div><span class="lbl">Cost</span><span class="mono dd-run-metriccost" title="this run's ledger cost at the Models tab's saved rates — stored overrides win, the derived figure covers the run's whole span (no timeframe filter); no priced call renders —">{{.TotalCost}}</span></div>
+ </div>
 </div>
 
 <div class="card p-4 mb-4">
  <div class="lbl">Rounds</div>
- {{if .Nodes}}
- <div class="border-l-2 border-slate-200 dark:border-slate-700 ml-2">
+ <div class="border-l-2 border-slate-200 dark:border-slate-700 ml-2 dd-run-nodes{{if not .Nodes}} hidden{{end}}">
   {{range .Nodes}}
   <div class="pl-4 py-1.5 -ml-[2px] border-l-2 border-transparent">
    <span class="badge {{.Badge}}">{{.Outcome}}</span>
@@ -535,7 +1504,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
   </div>
   {{end}}
  </div>
- {{else}}<div class="text-sm text-slate-500">No rounds in history yet.</div>{{end}}
+ {{if not .Nodes}}<div class="text-sm text-slate-500 dd-run-nodesempty">No rounds in history yet.</div>{{end}}
 </div>
 
 <div class="card overflow-x-auto mb-4">
@@ -543,7 +1512,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
   <thead class="text-left text-xs text-slate-500 border-b border-slate-200 dark:border-slate-800">
    <tr><th scope="col" class="p-3">Round</th><th scope="col">Role</th><th scope="col">Agent</th><th scope="col" title="the serving pool entry the round's calls rode (D18) — the ledger fold's newest stamp">Key</th><th scope="col">Tokens in</th><th scope="col">Tokens out</th><th scope="col">Duration</th><th scope="col">Cost USD</th></tr>
   </thead>
-  <tbody>
+  <tbody class="dd-run-usage">
   {{range .Usage}}
    <tr class="mcard border-b last:border-0 border-slate-100 dark:border-slate-800/70">
     <td class="mcell p-3 mono" data-th="Round">{{.Round}}</td>
@@ -561,32 +1530,30 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
   {{end}}
   </tbody>
   <tfoot class="border-t border-slate-200 dark:border-slate-800 font-semibold">
-   <tr class="mcard"><td class="mcell p-3" colspan="4">Totals</td><td class="mcell mono" data-th="Tokens in">{{.TotalIn}}</td><td class="mcell mono" data-th="Tokens out">{{.TotalOut}}</td><td colspan="2" class="mcell mono" data-th="Cached">cached: {{.TotalCached}}</td></tr>
-   <tr class="mcard"><td class="mcell p-3" colspan="7">Total cost</td><td class="mcell mono">{{.TotalCost}}</td></tr>
+   <tr class="mcard"><td class="mcell p-3" colspan="4">Totals</td><td class="mcell mono dd-run-totalin" data-th="Tokens in">{{.TotalIn}}</td><td class="mcell mono dd-run-totalout" data-th="Tokens out">{{.TotalOut}}</td><td colspan="2" class="mcell mono" data-th="Cached">cached: <span class="dd-run-totalcached">{{.TotalCached}}</span></td></tr>
+   <tr class="mcard"><td class="mcell p-3" colspan="7">Total cost</td><td class="mcell mono dd-run-totalcost">{{.TotalCost}}</td></tr>
   </tfoot>
  </table>
 </div>
 
 <div class="card p-4 mb-4">
  <div class="lbl">Ledger cost (priced models only)</div>
- {{if .LedgerCost}}
  <table class="mtable w-full text-sm">
   <thead class="text-left text-xs text-slate-500 border-b border-slate-200 dark:border-slate-800">
    <tr><th scope="col" class="font-medium pb-2">Model</th><th scope="col" class="font-medium pb-2">Calls</th><th scope="col" class="font-medium pb-2">Cost USD</th></tr>
   </thead>
-  <tbody>
+  <tbody class="dd-run-ledger">
   {{range .LedgerCost}}
-   <tr class="mcard border-t border-slate-200 dark:border-slate-800"><td class="mcell py-1 mono" data-th="Model">{{.Model}}</td><td class="mcell" data-th="Calls">{{.Calls}}</td><td class="mcell mono" data-th="Cost USD">{{.Cost}}</td></tr>
+   <tr class="mcard border-t border-slate-200 dark:border-slate-800"><td class="mcell py-1 mono" data-th="Model">{{.Model}}</td><td class="mcell" data-th="Calls">{{.Calls}}</td><td class="mcell mono" data-th="Cost USD">{{.Cost}}{{if .Derived}} <span class="text-slate-400 text-xs">derived {{.Derived}}</span>{{end}}</td></tr>
+  {{else}}
+   <tr class="mcard"><td colspan="3" class="p-4 text-center text-slate-500">—</td></tr>
   {{end}}
   </tbody>
   <tfoot class="border-t border-slate-200 dark:border-slate-800 font-semibold">
-   <tr class="mcard"><td class="mcell py-1" colspan="2">Total</td><td class="mcell mono">{{.LedgerTotal}}</td></tr>
+   <tr class="mcard"><td class="mcell py-1" colspan="2">Total</td><td class="mcell mono dd-run-ledgertotal">{{.LedgerTotal}}</td></tr>
   </tfoot>
  </table>
- {{else}}
- <div class="text-sm text-slate-500">—</div>
- {{end}}
- <p class="text-xs text-slate-500 mt-2">Rendered from the relay ledger and the Models tab's price table — a price edit reprices this section on the next render.</p>
+ <p class="text-xs text-slate-500 mt-2">Rendered from the relay ledger and the Models tab's price table — priced models only, plus any model a stored override pins (its hand-set cost lists here too); a price edit reprices this section on the next render.</p>
 </div>
 
 {{if .TestFound}}
@@ -602,8 +1569,8 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 
 {{if .ReviewFound}}
 <div class="card p-4 mb-4">
- <div class="mb-2"><span class="badge {{.ReviewBadge}}">{{.ReviewVd}}</span><span class="text-xs text-slate-500 mono ml-2" title="review rounds that requested changes across this run — genuine verdicts only; NoVerdict rounds are infrastructure failure, not requests">changes requested × {{.ChangesRequested}}</span></div>
- <pre class="mono text-xs whitespace-pre-wrap break-words text-slate-700 dark:text-slate-300">{{.ReviewBody}}</pre>
+ <div class="mb-2"><span class="badge {{.ReviewBadge}} dd-run-review">{{.ReviewVd}}</span><span class="text-xs text-slate-500 mono ml-2 dd-run-reviewchanges" title="review rounds that requested changes across this run — genuine verdicts only; NoVerdict rounds are infrastructure failure, not requests">changes requested × {{.ChangesRequested}}</span></div>
+ <pre class="mono text-xs whitespace-pre-wrap break-words text-slate-700 dark:text-slate-300 dd-run-reviewbody">{{.ReviewBody}}</pre>
 </div>
 {{end}}
 
@@ -615,7 +1582,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 
 <details class="card p-4 mb-4">
  <summary class="text-sm font-medium">Last CoT</summary>
- <div hx-get="/runs/{{.WorkflowID}}/{{.RunID}}/cot" hx-trigger="toggle once from:closest details" hx-swap="innerHTML">
+ <div data-dd-get="/runs/{{.WorkflowID}}/{{.RunID}}/cot" data-dd-tab="cot" data-dd-trigger="toggle once from:closest details [!document.hidden]" data-dd-swap="innerHTML" class="dd-region">
   <p class="text-sm text-slate-500 mt-2">Loads on first open — the box keeps its own 5s poll while it is open, so a round in flight updates live.</p>
  </div>
 </details>
@@ -625,17 +1592,17 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 <div class="card p-4 text-sm text-red-600 dark:text-red-400">{{.}}</div>
 {{end}}
 
-{{define "frag_cot"}}{{/* the addressed execution's last CoT, framed with the task-log section grammar when the log holds a round of this run: .Head is the material's own cotHeader line and .Tail the matching last-update line (the frame rides outside the scrolling box, so a live tail keeps it in view). .Poll arms the box's own poll on the wrapper, or on the placeholder <p> when the execution has no CoT output yet (hx-swap outerHTML keeps the arm self-replacing). The client holds the fetches while the box is closed (the foot script's beforeRequest veto). */}}
+{{define "frag_cot"}}{{/* the addressed execution's last CoT, framed with the task-log section grammar when the log holds a round of this run: .Head is the material's own cotHeader line and .Tail the matching last-update line (the frame rides outside the scrolling box, so a live tail keeps it in view). Every face arms the box's own refresh on the wrapper (the placeholder <p> when the execution has no CoT output yet), run-scoped, always re-armed on each response. The arm declares the box's refresh contract in the data-dd syntax; the fetch itself rides the run detail region's cot tab (the foot script's JSON poll, held while the details is closed) — the arm carries no data-dd-tab, so the loop never polls it twice — and the poll's payload is the single body text field the ruling pins: the client slots it into the pre below and nothing else, so the Head/Tail frame lines stay as the server rendered them while the poll runs; a reload or a structural refresh of the run region re-renders the frame. */}}
 {{if .Err}}
 <div class="text-sm text-red-600 dark:text-red-400">{{.Err}}</div>
 {{else if .Body}}
-<div{{if .Poll}} hx-get="/runs/{{.ID}}/{{.Run}}/cot" hx-trigger="every 5s [!document.hidden]" hx-swap="outerHTML"{{end}}>
+<div data-dd-get="/runs/{{.ID}}/{{.Run}}/cot" data-dd-trigger="every 5s [!document.hidden]" data-dd-swap="outerHTML" class="dd-region">
 <div class="flex items-center justify-between gap-2 mb-1"><span class="mono text-xs text-slate-500 break-all">{{.Head}}</span><label class="text-xs text-slate-500 cursor-pointer select-none shrink-0"><input type="checkbox" data-ddas="cot" checked class="align-[-1px]"> live tail</label></div>
 <pre data-ddas="cot" class="mono text-xs whitespace-pre-wrap break-words max-h-96 overflow-y-auto text-slate-700 dark:text-slate-300">{{.Body}}</pre>
 {{if .Tail}}<div class="mono text-xs text-slate-500 mt-1">{{.Tail}}</div>{{end}}
 </div>
 {{else}}
-<p class="text-sm text-slate-500 mt-2"{{if .Poll}} hx-get="/runs/{{.ID}}/{{.Run}}/cot" hx-trigger="every 5s [!document.hidden]" hx-swap="outerHTML"{{end}}>No CoT output from this execution yet.</p>
+<p class="text-sm text-slate-500 mt-2" data-dd-get="/runs/{{.ID}}/{{.Run}}/cot" data-dd-trigger="every 5s [!document.hidden]" data-dd-swap="outerHTML" class="dd-region">No CoT output from this execution yet.</p>
 {{end}}
 {{end}}
 
@@ -647,11 +1614,48 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 {{template "foot"}}
 {{end}}
 
-{{define "usage_table"}}{{/* the replicated column set both usage tables render; .Head names the key column. Consumer stamps the consumer era the row's calls rode (D20): worker / seat / the unmanaged dash. */}}
+{{define "tf_control"}}{{/* the timeframe control pair: the select and the custom since-date input. . is the tab key the selection persists under in localStorage; ddTFsync keeps every control of a tab reading the same stored choice. The pair renders in the data table's header row as its right-most element — Q3's ruled seat, honored as stamped. The seat is safe by construction: the JSON updaters rebuild only tbodies and slot data fields, never a header row, so a data refresh never swaps the control out from under the operator; a structural fragment refresh (ddRefreshHTML) re-renders the seat and immediately re-syncs and re-arms the fresh pair from the stored choice. */}}
+      <div class="flex items-center gap-2">
+       <select class="dd-tf inp !py-1 !px-2 text-[11px] border border-slate-400 bg-white dark:border-slate-600 dark:bg-slate-950 dark:text-slate-100 focus:outline-none focus:ring-1 focus:ring-emerald-500/60" data-dd-tab="{{.}}" aria-label="timeframe">
+        <option value="">All</option>
+        <option value="24h">24h</option>
+        <option value="1w">1w</option>
+        <option value="1mo">1mo</option>
+        <option value="1y">1y</option>
+        <option value="custom">Custom…</option>
+       </select>
+       <input type="date" class="dd-tf-date hidden inp !py-1 !px-2 text-[11px] border border-slate-400 bg-white dark:border-slate-600 dark:bg-slate-950 dark:text-slate-100 focus:outline-none focus:ring-1 focus:ring-emerald-500/60" data-dd-tab="{{.}}" aria-label="custom since date">
+      </div>
+{{end}}
+
+{{define "usage_table"}}{{/* the replicated column set both usage tables render; .Head names the key column. Consumer stamps the consumer era the row's calls rode (D20): worker / seat / the unmanaged dash. .TF stamps the tab whose timeframe control rides the header row's right-most seat (see tf_control) — the Models tab's by-model table carries it; the by-worker table and every stampless consumer render none. The selection persists per tab in localStorage and rides every data fetch as ?timeframe=. */}}
 <div class="card overflow-x-auto mb-4">
  <table class="mtable w-full text-sm text-center min-w-[1240px]">
   <thead class="text-center text-xs text-slate-500 border-b border-slate-200 dark:border-slate-800">
-   <tr><th scope="col" class="p-3">{{.Head}}</th><th scope="col">Consumer</th><th scope="col">Calls</th><th scope="col">In</th><th scope="col">Out</th><th scope="col">Cache R</th><th scope="col">Cache W</th><th scope="col">Runs</th><th scope="col">Dev</th><th scope="col">Test</th><th scope="col">Review</th><th scope="col">Hit %</th><th scope="col">2xx</th><th scope="col">429</th><th scope="col">4xx</th><th scope="col">5xx</th><th scope="col">p50</th><th scope="col">p95</th><th scope="col">req/min</th><th scope="col">Last</th><th scope="col">Cost USD</th></tr>
+   <tr>
+    <th scope="col" class="p-3">{{.Head}}</th>
+    <th scope="col">Consumer</th>
+    <th scope="col">Calls</th>
+    <th scope="col">In</th>
+    <th scope="col">Out</th>
+    <th scope="col">Cache R</th>
+    <th scope="col">Cache W</th>
+    <th scope="col">Runs</th>
+    <th scope="col">Dev</th>
+    <th scope="col">Test</th>
+    <th scope="col">Review</th>
+    <th scope="col">Hit %</th>
+    <th scope="col">2xx</th>
+    <th scope="col">429</th>
+    <th scope="col">4xx</th>
+    <th scope="col">5xx</th>
+    <th scope="col">p50</th>
+    <th scope="col">p95</th>
+    <th scope="col">req/min</th>
+    <th scope="col">Last</th>
+    <th scope="col">Cost USD</th>
+    {{if .TF}}<th scope="col" class="p-3">{{template "tf_control" .TF}}</th>{{end}}
+   </tr>
   </thead>
   <tbody>
   {{$h := .Head}}
@@ -674,7 +1678,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
     <td class="mcell mono" data-th="Cost USD">{{if .Priced}}{{usd .Cost}}{{else}}—{{end}}</td>
    </tr>
   {{else}}
-   <tr class="mcard"><td colspan="21" class="p-4 text-center text-slate-500">Nothing relayed yet.</td></tr>
+   <tr class="mcard"><td colspan="{{if .TF}}22{{else}}21{{end}}" class="p-4 text-center text-slate-500">Nothing relayed yet.</td></tr>
   {{end}}
   </tbody>
  </table>
@@ -686,8 +1690,8 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
  <div class="flex items-end justify-between flex-wrap gap-3 mb-4">
   <h1 class="text-lg font-semibold">Models</h1>
   <div class="flex items-center gap-3">
-   <span class="text-xs text-slate-500">{{.V.Window}}</span>
-   <button class="btn" hx-get="/models/preview" hx-target="#preview-body" hx-swap="innerHTML">What-if preview</button>
+   <span class="text-xs text-slate-500 dd-m-window">{{.V.Window}}</span>
+   <button class="btn" type="button" hx-get="/models/preview" hx-target="#preview-body" hx-swap="innerHTML">What-if preview</button>
   </div>
  </div>
 
@@ -725,11 +1729,11 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
  </div>
  {{end}}
 
- <div hx-get="/models/body" hx-trigger="every 5s [!document.hidden]" hx-swap="innerHTML">
+ <div data-dd-get="/models/body" data-dd-tab="models" data-dd-trigger="every 5s [!document.hidden]" data-dd-swap="innerHTML" class="dd-region">
 {{template "frag_models" .V}}
  </div>
 
- {{/* the what-if modal: native <dialog>, kept outside the polled region like the price form — a poll may never clobber an open modal. The first fetch into #preview-body opens it (the document-level htmx listener in the foot script); re-submitting the name inside refetches the fragment. Nothing it shows is ever stored. */}}
+ {{/* the what-if modal: native <dialog>, kept outside the polled region like the price form — a poll may never clobber an open modal. The first fetch into #preview-body opens it (the foot script's htmx listener); re-submitting the name inside refetches the fragment. Nothing it shows is ever stored. */}}
  <dialog id="preview-dlg" class="card backdrop:bg-slate-950/70 w-[min(34rem,92vw)]">
   <div class="p-5">
    <div class="flex items-center justify-between gap-3 mb-3">
@@ -745,26 +1749,26 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 
 {{define "frag_models"}}{{/* the Models tab's polled region: the read-only aggregates, re-folded each tick. The price form above stays outside it — a poll may never swap editable inputs out from under the operator. */}}
  <div class="grid sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3 mb-4">
-  <div class="card p-4"><div class="lbl">Tokens / run</div><div class="text-2xl font-semibold mono">{{.Tiles.TokensPerRun}}</div><div class="text-xs text-slate-500 mt-1">in + out over keyed runs</div></div>
-  <div class="card p-4"><div class="lbl">Tokens / worker</div><div class="text-2xl font-semibold mono">{{.Tiles.TokensPerWorker}}</div><div class="text-xs text-slate-500 mt-1">in + out over relayed workers</div></div>
-  <div class="card p-4"><div class="lbl">Dev → review</div><div class="text-2xl font-semibold mono">{{.Tiles.DevLoop}}</div><div class="text-xs text-slate-500 mt-1">hand-off: last dev call → first review — not round time</div></div>
-  <div class="card p-4"><div class="lbl">Test → review</div><div class="text-2xl font-semibold mono">{{.Tiles.TestLoop}}</div><div class="text-xs text-slate-500 mt-1">hand-off: last test call → first review — not round time</div></div>
-  <div class="card p-4"><div class="lbl">Round drift</div><div class="text-2xl font-semibold mono">{{.Tiles.Drift}}</div><div class="text-xs text-slate-500 mt-1">avg input growth within a round</div></div>
-  <div class="card p-4"><div class="lbl">Round span</div><div class="text-2xl font-semibold mono">{{.Tiles.RoundSpan}}</div><div class="text-xs text-slate-500 mt-1">avg first → last call within a keyed round</div></div>
+  <div class="card p-4"><div class="lbl">Tokens / run</div><div class="text-2xl font-semibold mono dd-t-tokensperrun">{{.Tiles.TokensPerRun}}</div><div class="text-xs text-slate-500 mt-1">in + out over keyed runs</div></div>
+  <div class="card p-4"><div class="lbl">Tokens / worker</div><div class="text-2xl font-semibold mono dd-t-tokensperworker">{{.Tiles.TokensPerWorker}}</div><div class="text-xs text-slate-500 mt-1">in + out over relayed workers</div></div>
+  <div class="card p-4"><div class="lbl">Dev → review</div><div class="text-2xl font-semibold mono dd-t-devloop">{{.Tiles.DevLoop}}</div><div class="text-xs text-slate-500 mt-1">hand-off: last dev call → first review — not round time</div></div>
+  <div class="card p-4"><div class="lbl">Test → review</div><div class="text-2xl font-semibold mono dd-t-testloop">{{.Tiles.TestLoop}}</div><div class="text-xs text-slate-500 mt-1">hand-off: last test call → first review — not round time</div></div>
+  <div class="card p-4"><div class="lbl">Round drift</div><div class="text-2xl font-semibold mono dd-t-drift">{{.Tiles.Drift}}</div><div class="text-xs text-slate-500 mt-1">avg input growth within a round</div></div>
+  <div class="card p-4"><div class="lbl">Round span</div><div class="text-2xl font-semibold mono dd-t-roundspan">{{.Tiles.RoundSpan}}</div><div class="text-xs text-slate-500 mt-1">avg first → last call within a keyed round</div></div>
  </div>
 
  <div class="mb-2 font-medium">Usage by model</div>
- {{template "usage_table" .ModelTable}}
+ <div data-dd-table="models">{{template "usage_table" .ModelTable}}</div>
 
  <div class="mb-2 font-medium">Usage by worker</div>
- {{template "usage_table" .WorkerTable}}
+ <div data-dd-table="workers">{{template "usage_table" .WorkerTable}}</div>
 
  <div class="card p-4 text-sm text-slate-500">
   Coverage: the ledger's wings rounds — relay-captured and otel-staged (<span class="mono">otel-</span> rows are export batches, so their per-request columns read —) alike; a claude or codex round below its version floor with no attributable key stages nothing and bypasses both. External telemetry renders only on <a class="text-emerald-700 dark:text-emerald-400 hover:underline" href="/full-metrics" hx-boost="false">/full-metrics</a>. Loop averages measure the stage hand-off only; the Round span tile is the round-length figure; the loop, span, drift, and Tokens/worker tiles read the relay face only — otel batches are minute-deltas, not request records. Per-round rows: <span class="mono">wings dash list</span>. Charts: <a class="text-emerald-700 dark:text-emerald-400 hover:underline" href="/full-metrics" hx-boost="false">/full-metrics</a>.
  </div>
 {{end}}
 
-{{define "frag_preview"}}{{/* the what-if modal's body: the name form plus the read-only fold. No hx-trigger anywhere — the modal never joins the poll rotation. Money figures arrive preformatted; the dash is the no-signal face. */}}
+{{define "frag_preview"}}{{/* the what-if modal's body: the name form plus the read-only fold. No poll anywhere — the modal never joins the rotation; htmx fetches this fragment and the request carries the Models tab's timeframe. Money figures arrive preformatted; the dash is the no-signal face. */}}
  <form hx-get="/models/preview" hx-target="#preview-body" hx-swap="innerHTML" class="flex gap-2 mb-4">
   <input name="model" value="{{if .WhatIf}}{{.WhatIf.Name}}{{end}}" class="inp mono" placeholder="model name (optional)" autofocus>
   <button type="submit" class="btn-p whitespace-nowrap">Recalculate</button>
@@ -800,8 +1804,10 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 
 {{define "page_metrics"}}{{template "head" .Chrome.Title}}{{template "header" .Chrome}}
 <main class="mx-auto max-w-[103.7rem] px-4 py-6">
- <h1 class="text-lg font-semibold mb-4">Metrics</h1>
- <div hx-get="/metrics/body" hx-trigger="every 5s [!document.hidden]" hx-swap="innerHTML">
+ <div class="flex items-end justify-between flex-wrap gap-3 mb-4">
+  <h1 class="text-lg font-semibold">Metrics</h1>
+ </div>
+ <div data-dd-get="/metrics/body" data-dd-tab="metrics" data-dd-trigger="every 5s [!document.hidden]" data-dd-swap="innerHTML" class="dd-region">
 {{template "frag_metrics" .M}}
  </div>
 </main>
@@ -810,53 +1816,53 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 
 {{define "frag_metrics"}}{{/* the metrics view's polled region: everything below the heading, re-rendered from the same walk the page shell used */}}
  <div class="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 mb-4">
-  <div class="card p-4"><div class="lbl">Relay calls</div><div class="text-2xl font-semibold mono">{{.Relay.Calls}}</div><div class="text-xs text-slate-500 mt-1">{{.Relay.Window}} · {{.Relay.Hour}} in the last hour</div></div>
-  <div class="card p-4"><div class="lbl">Tokens in</div><div class="text-2xl font-semibold mono">{{.Relay.In}}</div><div class="text-xs text-slate-500 mt-1">relay-served rounds only</div></div>
-  <div class="card p-4"><div class="lbl">Tokens out</div><div class="text-2xl font-semibold mono">{{.Relay.Out}}</div><div class="text-xs text-slate-500 mt-1">relay-served rounds only</div></div>
-  <div class="card p-4"><div class="lbl">Failed calls</div><div class="text-2xl font-semibold mono {{if gt .Relay.Errors 0}}text-red-600 dark:text-red-400{{end}}">{{.Relay.Errors}}</div><div class="text-xs text-slate-500 mt-1">non-2xx upstream status</div></div>
+  <div class="card p-4"><div class="lbl">Relay calls</div><div class="text-2xl font-semibold mono dd-m-calls">{{.Relay.Calls}}</div><div class="text-xs text-slate-500 mt-1"><span class="dd-m-window">{{.Relay.Window}}</span> · <span class="dd-m-hour">{{.Relay.Hour}}</span> in the last hour</div></div>
+  <div class="card p-4"><div class="lbl">Tokens in</div><div class="text-2xl font-semibold mono dd-m-in">{{.Relay.In}}</div><div class="text-xs text-slate-500 mt-1">relay-served rounds only</div></div>
+  <div class="card p-4"><div class="lbl">Tokens out</div><div class="text-2xl font-semibold mono dd-m-out">{{.Relay.Out}}</div><div class="text-xs text-slate-500 mt-1">relay-served rounds only</div></div>
+  <div class="card p-4"><div class="lbl">Failed calls</div><div class="text-2xl font-semibold mono dd-m-errors {{if gt .Relay.Errors 0}}text-red-600 dark:text-red-400{{end}}">{{.Relay.Errors}}</div><div class="text-xs text-slate-500 mt-1">non-2xx upstream status</div></div>
  </div>
  <div class="grid lg:grid-cols-2 gap-4">
   <div class="card p-4">
    <div class="font-medium mb-2">Sessions by queue</div>
    <table class="w-full text-sm">
     <thead><tr class="text-left text-slate-500"><th scope="col" class="font-medium pb-2">Queue</th><th scope="col" class="font-medium pb-2">Running</th><th scope="col" class="font-medium pb-2">Waiting</th><th scope="col" class="font-medium pb-2">Listed</th></tr></thead>
-    <tbody>
+    <tbody class="dd-m-sessions">
     {{range .Sessions}}<tr class="border-t border-slate-200 dark:border-slate-800">
       <td class="py-1 mono">{{.Queue}}</td><td>{{.Running}}</td><td>{{.Waiting}}</td><td>{{.Total}}</td>
     </tr>{{end}}
     </tbody>
    </table>
-   {{if .WalkErr}}<p class="text-xs text-red-600 dark:text-red-400 mt-2">Run feed unavailable: {{.WalkErr}}</p>{{end}}
+   {{if .WalkErr}}<p class="text-xs text-red-600 dark:text-red-400 mt-2 dd-m-walkerr">Run feed unavailable: {{.WalkErr}}</p>{{end}}
    <p class="text-xs text-slate-500 mt-2">Live counts from the same Temporal walk the Runs feed renders.</p>
   </div>
   <div class="card p-4">
    <div class="font-medium mb-2">Relay-served calls by worker</div>
-   {{if .Relay.Worker}}
+   {{/* the table shell always renders, so the operator can pick a window even before the first relayed call arrives; the empty face is a tbody row the JSON updater owns too. The timeframe control rides the header row's right-most seat (see tf_control) — the one surface the JSON updater never rewrites. */}}
    <table class="w-full text-sm">
-    <thead><tr class="text-left text-slate-500"><th scope="col" class="font-medium pb-2">Worker</th><th scope="col" class="font-medium pb-2">Consumer</th><th scope="col" class="font-medium pb-2">Calls</th><th scope="col" class="font-medium pb-2">In</th><th scope="col" class="font-medium pb-2">Out</th><th scope="col" class="font-medium pb-2">Errors</th><th scope="col" class="font-medium pb-2">Last</th></tr></thead>
-    <tbody>
+    <thead><tr class="text-left text-slate-500"><th scope="col" class="font-medium pb-2">Worker</th><th scope="col" class="font-medium pb-2">Consumer</th><th scope="col" class="font-medium pb-2">Calls</th><th scope="col" class="font-medium pb-2">In</th><th scope="col" class="font-medium pb-2">Out</th><th scope="col" class="font-medium pb-2">Errors</th><th scope="col" class="font-medium pb-2">Last</th><th scope="col" class="font-medium pb-2">{{template "tf_control" "metrics"}}</th></tr></thead>
+    <tbody class="dd-m-workers">
     {{range .Relay.Worker}}<tr class="border-t border-slate-200 dark:border-slate-800">
       <td class="py-1 mono">{{.Worker}}</td><td class="text-xs">{{if .Consumer}}{{.Consumer}}{{else}}—{{end}}</td><td>{{.Calls}}</td><td>{{.In}}</td><td>{{.Out}}</td><td>{{.Errors}}</td><td>{{.Last}}</td>
-    </tr>{{end}}
+    </tr>{{else}}<tr><td colspan="8" class="py-2 text-sm text-slate-500">No relayed calls recorded yet.</td></tr>{{end}}
     </tbody>
    </table>
-   {{else}}<p class="text-sm text-slate-500">No relayed calls recorded yet.</p>{{end}}
    <p class="text-xs text-slate-500 mt-2">Only relay-served rounds appear here — a round dialing its CLI-default upstream directly never passes the relay. Seats list beside the workers with their consumer type, never merged into them. Per-round rows: <span class="mono">wings dash list</span>.</p>
   </div>
  </div>
  {{if .Managed}}
+ <div class="dd-m-managed">
  <div class="card p-4 mt-4">
   <div class="font-medium mb-2">Managed keys</div>
   {{if .Managed.Keys}}
   <div class="overflow-x-auto">
   <table class="w-full text-sm min-w-[640px]">
    <thead><tr class="text-left text-slate-500"><th scope="col" class="font-medium pb-2">Key</th><th scope="col" class="font-medium pb-2">Status</th><th scope="col" class="font-medium pb-2">Calls</th><th scope="col" class="font-medium pb-2">In</th><th scope="col" class="font-medium pb-2">Out</th><th scope="col" class="font-medium pb-2">Cost USD</th><th scope="col" class="font-medium pb-2">Assigned workers</th></tr></thead>
-   <tbody>
+   <tbody class="dd-mm-keys">
    {{range .Managed.Keys}}<tr class="border-t border-slate-200 dark:border-slate-800">
      <td class="py-1 mono"><a class="text-emerald-700 dark:text-emerald-400 hover:underline" href="/keys?edit={{.Alias}}">{{.Alias}}</a></td>
-     <td><span class="badge {{.Badge}}">{{.Status}}</span></td>
-     <td>{{.Calls}}</td><td class="mono">{{.In}}</td><td class="mono">{{.Out}}</td><td class="mono">{{.Cost}}</td>
-     <td class="text-xs">{{if .Workers}}{{range $i, $w := .Workers}}{{if $i}}, {{end}}{{$w}}{{end}}{{else}}<span class="text-slate-500">none assigned</span>{{end}}</td>
+     <td class="dd-mk-status"><span class="badge {{.Badge}}">{{.Status}}</span></td>
+     <td class="dd-mk-calls">{{.Calls}}</td><td class="mono dd-mk-in">{{.In}}</td><td class="mono dd-mk-out">{{.Out}}</td><td class="mono dd-mk-cost">{{.Cost}}</td>
+     <td class="text-xs dd-mk-workers">{{if .Workers}}{{range $i, $w := .Workers}}{{if $i}}, {{end}}{{$w}}{{end}}{{else}}<span class="text-slate-500">none assigned</span>{{end}}</td>
    </tr>{{end}}
    </tbody>
   </table>
@@ -869,10 +1875,10 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
   {{if .Managed.Seats}}
   <table class="w-full text-sm">
    <thead><tr class="text-left text-slate-500"><th scope="col" class="font-medium pb-2">Seat</th><th scope="col" class="font-medium pb-2">Calls</th><th scope="col" class="font-medium pb-2">In</th><th scope="col" class="font-medium pb-2">Out</th><th scope="col" class="font-medium pb-2">Cost USD</th></tr></thead>
-   <tbody>
+   <tbody class="dd-mm-seats">
    {{range .Managed.Seats}}<tr class="border-t border-slate-200 dark:border-slate-800">
      <td class="py-1 mono"><a class="text-emerald-700 dark:text-emerald-400 hover:underline" href="/keys?seat={{.Seat}}">{{.Seat}}</a></td>
-     <td>{{.Calls}}</td><td class="mono">{{.In}}</td><td class="mono">{{.Out}}</td><td class="mono">{{.Cost}}</td>
+     <td class="dd-ms-calls">{{.Calls}}</td><td class="mono dd-ms-in">{{.In}}</td><td class="mono dd-ms-out">{{.Out}}</td><td class="mono dd-ms-cost">{{.Cost}}</td>
    </tr>{{end}}
    </tbody>
   </table>
@@ -880,7 +1886,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
   {{if .Managed.SeatKeys}}
   <div class="text-xs text-slate-500 mt-3 mb-1">By bound key</div>
   <table class="w-full text-sm">
-   <tbody>
+   <tbody class="dd-mm-seatkeys">
    {{range .Managed.SeatKeys}}<tr class="border-t border-slate-200 dark:border-slate-800">
      <td class="py-1 mono">{{.Seat}}</td><td class="mono text-slate-500">{{.Alias}}</td><td>{{.Calls}}</td>
    </tr>{{end}}
@@ -891,7 +1897,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
   <div class="text-xs text-slate-500 mt-3 mb-1">By model</div>
   <table class="w-full text-sm">
    <thead><tr class="text-left text-slate-500"><th scope="col" class="font-medium pb-2">Seat</th><th scope="col" class="font-medium pb-2">Model</th><th scope="col" class="font-medium pb-2">Calls</th><th scope="col" class="font-medium pb-2">In</th><th scope="col" class="font-medium pb-2">Out</th></tr></thead>
-   <tbody>
+   <tbody class="dd-mm-seatmodels">
    {{range .Managed.SeatModels}}<tr class="border-t border-slate-200 dark:border-slate-800">
      <td class="py-1 mono">{{.Seat}}</td><td class="mono">{{if .Model}}{{.Model}}{{else}}unknown{{end}}</td><td>{{.Calls}}</td><td class="mono">{{.In}}</td><td class="mono">{{.Out}}</td>
    </tr>{{end}}
@@ -899,6 +1905,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
   </table>
   {{end}}
   <p class="text-xs text-slate-500 mt-2">Seats sit beside — never inside — the worker bands: static one-key consumers on the relay's seat paths, attributed <span class="mono">seat:&lt;name&gt;</span>.</p>
+ </div>
  </div>
  {{end}}
  <div class="card p-4 mt-4 text-sm text-slate-500 flex items-center justify-between flex-wrap gap-3">
@@ -980,7 +1987,9 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 
 {{define "page_keys"}}{{template "head" .Chrome.Title}}{{template "header" .Chrome}}
 <main class="mx-auto max-w-[103.7rem] px-4 py-6">
- <h1 class="text-lg font-semibold mb-1">Keys</h1>
+ <div class="flex items-end justify-between flex-wrap gap-3 mb-1">
+  <h1 class="text-lg font-semibold">Keys</h1>
+ </div>
  <p class="text-sm text-slate-500 mb-4">Managed key pool · desktop view · runtime state read in-process from the relay</p>
  <div id="keys-flash" class="mb-3"></div>
  <div id="keys-toast" class="hidden fixed bottom-4 right-4 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2 text-sm text-emerald-700 dark:text-emerald-400 shadow-lg" role="status" aria-live="polite"></div>
@@ -993,7 +2002,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
  </div>
  {{end}}
  <div id="key-auth-slot" class="mb-3">{{template "frag_key_auth" .Auth}}</div>
-  <div hx-get="/keys/body" hx-trigger="every 5s [!document.hidden]" hx-swap="innerHTML">
+  <div data-dd-get="/keys/body" data-dd-tab="keys" data-dd-trigger="every 5s [!document.hidden]" data-dd-swap="innerHTML" class="dd-region">
 {{template "frag_keys" .View}}
   </div>
   <script>
@@ -1060,7 +2069,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
      or resize closes the menus rather than let a fixed card drift off
      its trigger. */
   (function(){
-   var poll = document.querySelector('div[hx-get="/keys/body"]');
+   var poll = document.querySelector('div[data-dd-get="/keys/body"]');
    if (!poll) return;
    function closeMenus(){
     poll.querySelectorAll('details.key-actions[open]').forEach(function(d){ d.open = false; });
@@ -1128,11 +2137,11 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 {{template "foot"}}
 {{end}}
 
-{{define "frag_keys"}}{{/* the Keys tab's polled region: the entry table, the stopped-FIFO strip, and the seats table. The forms below stay outside it — a poll may never swap editable inputs. */}}
+{{define "frag_keys"}}{{/* the Keys tab's polled region: the entry table, the stopped-FIFO strip, and the seats table. The forms below stay outside it — a poll may never swap editable inputs. The entry table's header row carries the Keys tab's timeframe seat (see tf_control); the not-wired face renders no table and so no control. */}}
 {{if .NotWired}}
 <div class="card p-6 text-center text-sm text-slate-500">The managed key pool is not wired — it needs the sqlite metrics store (memory mode keeps no keys). Enroll keys here once the daemon persists its metrics.</div>
 {{else}}
-{{if .StoreErr}}<div class="card p-3 mb-3 text-sm text-red-600 dark:text-red-400">store read failed: {{.StoreErr}}</div>{{end}}
+{{if .StoreErr}}<div class="card p-3 mb-3 text-sm text-red-600 dark:text-red-400 dd-k-storeerr">store read failed: {{.StoreErr}}</div>{{end}}
 {{if .Locked}}<div class="card p-3 mb-3 text-sm text-amber-700 dark:text-amber-400">Key store locked — the daemon booted without the dash password, so keys cannot be read, saved, or served to workers. Enter the password below to unlock until the next restart, or restart without <span class="mono">--no-auth</span>.</div>
 {{else if .NoPassword}}<div class="card p-3 mb-3 text-sm">No dash password is set — the keys rest under the local master keyfile only. Set one below to seal the store: it gates this screen and, once set, workers spend keys only while the daemon runs unlocked.</div>{{end}}
 <div class="card p-4 mb-4">
@@ -1164,7 +2173,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
  <div class="mt-2 text-right text-xs text-slate-500">stopped: {{$.Overview.Stopped}}</div>
 </div>
 {{if .Stops}}
-<div class="card p-3 mb-3 text-sm">
+<div class="card p-3 mb-3 text-sm dd-k-stops">
  <div class="lbl mb-1">Stopped FIFO — unserved, stop order</div>
  {{range .Stops}}
  <div class="mono text-xs py-0.5"><span class="text-slate-500">{{.Wire}}</span> · {{.Worker}} · priority {{.Priority}} · <span class="text-amber-700 dark:text-amber-400">{{.Reason}}</span> · stopped {{.At}}</div>
@@ -1174,9 +2183,9 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
 <div class="card overflow-x-auto mb-4">
  <table class="w-full text-sm text-left min-w-[1360px]">
   <thead class="text-left text-xs text-slate-500 border-b border-slate-200 dark:border-slate-800">
-    <tr><th scope="col" class="p-3">Alias</th><th scope="col">Wire</th><th scope="col">URL</th><th scope="col">Models</th><th scope="col">Key</th><th scope="col">Tier</th><th scope="col">Max workers</th><th scope="col">Max runs</th><th scope="col">Quota</th><th scope="col">Pool</th><th scope="col">Status</th><th scope="col">Consumers</th><th scope="col">Queue</th><th scope="col">Usage</th></tr>
+    <tr><th scope="col" class="p-3">Alias</th><th scope="col">Wire</th><th scope="col">URL</th><th scope="col">Models</th><th scope="col">Key</th><th scope="col">Tier</th><th scope="col">Max workers</th><th scope="col">Max runs</th><th scope="col">Quota</th><th scope="col">Pool</th><th scope="col">Status</th><th scope="col">Consumers</th><th scope="col">Queue</th><th scope="col">Usage</th><th scope="col" class="p-3">{{template "tf_control" "keys"}}</th></tr>
   </thead>
-  <tbody>
+  <tbody class="dd-k-rows">
   {{range .Rows}}
    <tr class="border-b last:border-0 border-slate-100 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40 align-top">
     <td class="p-3 mono font-medium"><a class="text-emerald-700 dark:text-emerald-400 hover:underline" href="/keys?edit={{.Alias}}">{{.Alias}}</a></td>
@@ -1187,22 +2196,22 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
     <td class="pt-3">{{.Tier}}</td>
     <td class="mono text-xs pt-3">{{.CapWorkers}}</td>
     <td class="mono text-xs pt-3">{{.CapRuns}}</td>
-    <td class="text-xs pt-3">
+    <td class="text-xs pt-3 dd-k-quota">
      {{if .QuotaWindowType}}<span class="badge b-idle mono">{{.QuotaWindowType}}</span> {{end}}{{.QuotaUsedPercent}}{{if ne .QuotaReset "—"}} · {{.QuotaReset}}{{end}}{{if ne .QuotaNext "—"}} · {{.QuotaNext}}{{end}}
     </td>
-    <td class="pt-3">{{if .Enabled}}<span class="badge b-run">enabled</span>{{else}}<span class="badge b-idle">disabled</span>{{end}}</td>
-    <td class="pt-3">
+    <td class="pt-3 dd-k-pool">{{if .Enabled}}<span class="badge b-run">enabled</span>{{else}}<span class="badge b-idle">disabled</span>{{end}}</td>
+    <td class="pt-3 dd-k-status">
      <span class="badge {{.Badge}}">{{.Status}}</span>
      {{if .Note}}<div class="text-xs text-slate-500 mt-0.5">{{.Note}}</div>{{end}}
     </td>
-    <td class="text-xs pt-3">
+    <td class="text-xs pt-3 dd-k-consumers">
      {{if .Workers}}{{range $i, $w := .Workers}}{{if $i}}, {{end}}<span class="mono">{{$w}}</span>{{end}}{{else}}<span class="text-slate-500">no workers assigned</span>{{end}}
      <div class="text-slate-500">{{if .Seats}}seats: {{range $i, $st := .Seats}}{{if $i}}, {{end}}<span class="mono">{{$st}}</span>{{end}}{{else}}no seats bound{{end}}</div>
     </td>
-    <td class="text-xs pt-3">
+    <td class="text-xs pt-3 dd-k-holds">
      {{if $.Degraded}}—{{else if gt .HoldCount 0}}<span class="text-amber-700 dark:text-amber-400">{{.HoldCount}} held</span><div class="text-slate-500">{{range $i, $c := .Holding}}{{if $i}}, {{end}}<span class="mono">{{$c}}</span>{{end}}</div>{{else}}<span class="text-slate-500">no holds</span>{{end}}
     </td>
-    <td class="mono text-xs pt-3">{{.Calls}} calls · <span title="tokens in / out">{{tok .In}}/{{tok .Out}}</span> · {{.Cost}}</td>
+    <td class="mono text-xs pt-3 dd-k-usage">{{.Calls}} calls · <span title="tokens in / out">{{tok .In}}/{{tok .Out}}</span> · {{.Cost}}</td>
     <td class="p-3"><details class="key-actions relative inline-block text-left">
      <summary class="btn !px-2 !py-1 text-xs inline-flex items-center gap-1 cursor-pointer select-none">Actions <span class="text-slate-400">▾</span></summary>
      <div class="absolute right-0 top-full mt-1 w-44 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg z-10 py-1">
@@ -1229,18 +2238,18 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
   <thead class="text-left text-xs text-slate-500 border-b border-slate-200 dark:border-slate-800">
    <tr><th scope="col" class="p-3">Seat</th><th scope="col">Secret</th><th scope="col">Bound key</th><th scope="col">Priority</th><th scope="col">Enabled</th><th scope="col">Calls</th><th scope="col">In</th><th scope="col">Out</th><th scope="col">Cost USD</th><th scope="col">Actions</th></tr>
   </thead>
-  <tbody>
+  <tbody class="dd-k-seats">
   {{range .Seats}}
    <tr class="border-b last:border-0 border-slate-100 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40">
     <td class="p-3 mono font-medium"><a class="text-emerald-700 dark:text-emerald-400 hover:underline" href="/keys?seat={{.Name}}">{{.Name}}</a></td>
     <td class="text-xs">{{if .HasSecret}}<span class="badge b-idle" title="a secret is saved — it is never rendered">set</span>{{else}}<span class="text-slate-500">none (open, loopback)</span>{{end}}</td>
     <td class="mono text-xs">{{if .BoundAlias}}<a class="text-emerald-700 dark:text-emerald-400 hover:underline" href="/keys?edit={{.BoundAlias}}">{{.BoundAlias}}</a> <span class="badge b-idle">{{.BoundState}}</span>{{else}}-{{end}}</td>
     <td>{{.Priority}}</td>
-    <td>{{if .Enabled}}<span class="badge b-run">enabled</span>{{else}}<span class="badge b-idle">disabled</span>{{end}}</td>
-    <td class="mono text-xs">{{.Calls}}</td>
-    <td class="mono text-xs">{{tok .In}}</td>
-    <td class="mono text-xs">{{tok .Out}}</td>
-    <td class="mono text-xs">{{.Cost}}</td>
+    <td class="dd-k-s-en">{{if .Enabled}}<span class="badge b-run">enabled</span>{{else}}<span class="badge b-idle">disabled</span>{{end}}</td>
+    <td class="mono text-xs"><span class="dd-k-s-calls">{{.Calls}}</span></td>
+    <td class="mono text-xs"><span class="dd-k-s-in">{{tok .In}}</span></td>
+    <td class="mono text-xs"><span class="dd-k-s-out">{{tok .Out}}</span></td>
+    <td class="mono text-xs"><span class="dd-k-s-cost">{{.Cost}}</span></td>
     <td class="p-3 whitespace-nowrap"><button type="button" class="btn !px-2 !py-1 text-xs text-red-600 dark:text-red-400" hx-post="/seats/{{pathseg .Name}}/delete" hx-confirm="{{.DeleteConfirm}}" hx-target="#keys-flash" hx-swap="innerHTML">Delete</button></td>
    </tr>
   {{else}}
@@ -1249,7 +2258,7 @@ document.querySelectorAll('input[name=mode]').forEach(function(r){
   </tbody>
  </table>
 </div>
-{{if $.Degraded}}<p class="text-xs text-slate-500">Relay runtime state unavailable — the tables render from the store alone; holds, probes, and the stopped FIFO answer —.</p>{{end}}
+{{if $.Degraded}}<p class="text-xs text-slate-500 dd-k-degradednote">Relay runtime state unavailable — the tables render from the store alone; holds, probes, and the stopped FIFO answer —.</p>{{end}}
 {{end}}
 {{end}}
 

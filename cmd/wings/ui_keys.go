@@ -181,7 +181,7 @@ func (u keyUsageFold) renderCost() string {
 // the Keys tab's body. Store failures degrade loudly (the error note); a
 // missing pool degrades per cell; empty consumer and queue cells render
 // explicit empty states.
-func (s *uiServer) keysView() uiKeysView {
+func (s *uiServer) keysView(tf string) uiKeysView {
 	if s.mstore == nil {
 		return uiKeysView{NotWired: true}
 	}
@@ -202,7 +202,17 @@ func (s *uiServer) keysView() uiKeysView {
 		}
 		return v
 	}
-	now := time.Now()
+	// The view's clock derives from the data (the newest stamp among the
+	// ledger's entries, the keys' own UpdatedAt, the pool's stops — the
+	// same rule the Models/Metrics faces fold by), so the relative cells
+	// the payload carries — a stop's age, a refill countdown — fold
+	// identically across polls; a live clock drifts them across a second
+	// boundary and breaks payload determinism. An empty ledger alone no
+	// longer leaves the wall clock (the keys' and stops' own stamps still
+	// pin it); only a fold with no stamp at all does, and nothing that
+	// fold renders reads a clock there — every cell answers dash,
+	// "deleted", or a static count.
+	entries := s.ledgerEntries()
 	v := uiKeysView{Degraded: s.pool == nil, NoPassword: !s.mstore.HasPassword()}
 	keys, err := s.mstore.Keys()
 	if err != nil {
@@ -235,22 +245,43 @@ func (s *uiServer) keysView() uiKeysView {
 	// Runtime overlay: the pool's own face. Degraded, the maps stay empty
 	// and every runtime cell answers the dash.
 	holding := map[string][]string{}
+	var stops []metricsrelay.PoolStop
 	if s.pool != nil {
 		for _, ks := range s.pool.Snapshot() {
 			holding[ks.Alias] = ks.Holding
 		}
-		for _, st := range s.pool.Stops() {
-			v.Stops = append(v.Stops, uiStopRow{
-				Wire:     st.Wire,
-				Worker:   st.Worker,
-				Reason:   st.Reason,
-				Priority: st.Priority,
-				At:       relTime(st.At, now),
-			})
-		}
+		stops = s.pool.Stops()
 	}
-	entries := s.ledgerEntries()
+	var stamps []time.Time
+	for _, e := range entries {
+		stamps = append(stamps, e.At)
+	}
+	for i := range keys {
+		stamps = append(stamps, keys[i].UpdatedAt)
+	}
+	for _, st := range stops {
+		stamps = append(stamps, st.At)
+	}
+	now, _ := viewClock(stamps...)
+	if now.IsZero() {
+		now = time.Now()
+	}
+	for _, st := range stops {
+		v.Stops = append(v.Stops, uiStopRow{
+			Wire:     st.Wire,
+			Worker:   st.Worker,
+			Reason:   st.Reason,
+			Priority: st.Priority,
+			At:       relTime(st.At, now),
+		})
+	}
 	prices := s.currentPrices()
+	// The window bounds fold by the wall anchor (tfWallAnchor), not the
+	// view clock — the status cells' humanized waits keep the data-derived
+	// clock.
+	if since, ok := timeframeSince(tf, tfWallAnchor()); ok && !since.IsZero() {
+		entries = entriesInWindow(entries, since)
+	}
 	usage := foldKeyUsage(entries, prices)
 	seatUsage := foldSeatUsage(entries, prices)
 	for i := range keys {
@@ -526,6 +557,21 @@ func quotaNextCell(k *metricsrelay.ManagedKey, now time.Time) string {
 		return "—"
 	}
 	return "anchor " + b.Local().Format("Mon 15:04") + " · " + humanizeIn(b.Sub(now))
+}
+
+// viewClock derives a fold's render clock from the data it folds: the
+// newest stamp among the candidates, so two fetches with identical inputs
+// fold identical relative cells ("dried 3m ago — refill in 2m") across
+// polls; a live clock drifts them across a second boundary and breaks
+// payload determinism. ok=false when no candidate carries a stamp — the
+// calling fold has nothing clock-bearing to render.
+func viewClock(stamps ...time.Time) (now time.Time, ok bool) {
+	for _, t := range stamps {
+		if t.After(now) {
+			now = t
+		}
+	}
+	return now, !now.IsZero()
 }
 
 // capCell renders an effective cap: the override shown plain, the tier
@@ -958,13 +1004,33 @@ func (s *uiServer) pageKeys(w http.ResponseWriter, req *http.Request) {
 // fragKeys is the Keys tab's polled region: the tables and the FIFO strip
 // alone.
 func (s *uiServer) fragKeys(w http.ResponseWriter, req *http.Request) {
-	s.renderFrag(w, req, "frag_keys", s.keysView())
+	if acceptsJSON(req) {
+		s.fragKeysJSON(w, req)
+		return
+	}
+	s.renderFrag(w, req, "frag_keys", s.keysView(jsonTimeframe(req)))
+}
+
+// keysViewJSON is the JSON face of keysView for the polled body endpoint.
+func (s *uiServer) keysViewJSON(tf string) keysBodyJSON {
+	v := s.keysView(tf)
+	return keysBodyJSON{
+		Overview:   keysOverviewToJSON(v.Overview),
+		Stops:      keysStopsToJSON(v.Stops),
+		Rows:       keysRowsToJSON(v.Rows),
+		Seats:      keysSeatsToJSON(v.Seats),
+		Degraded:   v.Degraded,
+		StoreErr:   v.StoreErr,
+		Locked:     v.Locked,
+		NoPassword: v.NoPassword,
+		NotWired:   v.NotWired,
+	}
 }
 
 func (s *uiServer) keysPageData(req *http.Request) keysPageData {
 	d := keysPageData{
 		Chrome:       uiChromeFor("keys", "wings — keys"),
-		View:         s.keysView(),
+		View:         s.keysView(jsonTimeframe(req)),
 		KeyForm:      s.keyFormFor(req.URL.Query().Get("edit")),
 		SeatForm:     s.seatFormFor(req.URL.Query().Get("seat")),
 		Decision:     s.decisionRow(),
@@ -2064,7 +2130,7 @@ func (s *uiServer) saveSeat(w http.ResponseWriter, req *http.Request) {
 			// configuration rather than resetting to create mode.
 			s.render(w, http.StatusOK, "page_keys", keysPageData{
 				Chrome:   uiChromeFor("keys", "wings — keys"),
-				View:     s.keysView(),
+				View:     s.keysView(jsonTimeframe(req)),
 				SeatForm: s.seatFormFor(seatName),
 				KeyForm:  s.keyFormFor(editAlias),
 				Decision: s.decisionRow(),
@@ -2073,7 +2139,7 @@ func (s *uiServer) saveSeat(w http.ResponseWriter, req *http.Request) {
 		} else {
 			s.render(w, http.StatusOK, "page_keys", keysPageData{
 				Chrome:   uiChromeFor("keys", "wings — keys"),
-				View:     s.keysView(),
+				View:     s.keysView(jsonTimeframe(req)),
 				SeatForm: form,
 				KeyForm:  s.keyFormFor(editAlias),
 				Decision: s.decisionRow(),
@@ -2254,6 +2320,14 @@ type uiManagedFold struct {
 // rows, per-bound-key distribution, and per-model breakdown fold beside
 // them — parallel surfaces, never merged into the worker bands (D10/D20).
 func (s *uiServer) managedFold() *uiManagedFold {
+	return s.managedFoldTF("")
+}
+
+// managedFoldTF is the timeframe-aware fold: the operator's window
+// filters the ledger entries the block's figures fold from ("" = the
+// whole ledger). The rows themselves (one per enrolled key or seat) are
+// the store's, not the window's — only the traffic figures shrink.
+func (s *uiServer) managedFoldTF(tf string) *uiManagedFold {
 	if s.mstore == nil || s.mstore.Locked() {
 		return nil
 	}
@@ -2270,7 +2344,28 @@ func (s *uiServer) managedFold() *uiManagedFold {
 	if len(keys) == 0 && len(seats) == 0 {
 		return nil
 	}
+	entries := s.ledgerEntries()
+	// The fold's clock derives from the data (the newest stamp among the
+	// ledger's entries and the keys' own UpdatedAt — viewClock, the same
+	// rule the Keys tab's fold runs), so the status cells' humanized waits
+	// fold identically across polls; a live clock drifts them across a
+	// second boundary. The timeframe window's since-bound answers to the
+	// wall clock instead (tfWallAnchor — the same split the Models and
+	// Metrics folds run). No stamp at all leaves
+	// the wall clock: the fold then renders no clock-bearing cell (a
+	// keyless roster's BoundState reads "deleted", the usage figures fold
+	// from an empty ledger).
 	now := time.Now()
+	var stamps []time.Time
+	for _, e := range entries {
+		stamps = append(stamps, e.At)
+	}
+	for i := range keys {
+		stamps = append(stamps, keys[i].UpdatedAt)
+	}
+	if d, ok := viewClock(stamps...); ok {
+		now = d
+	}
 	prices := s.currentPrices()
 	f := &uiManagedFold{}
 	aliasSet := map[string]bool{}
@@ -2298,7 +2393,10 @@ func (s *uiServer) managedFold() *uiManagedFold {
 	keyFold := map[string]*keyUsageFold{}
 	seatKeyFold := map[uiSeatKeyRow]int64{}
 	seatModelFold := map[uiSeatModelRow]*keyUsageFold{}
-	for _, e := range s.ledgerEntries() {
+	if since, ok := timeframeSince(tf, tfWallAnchor()); ok && !since.IsZero() {
+		entries = entriesInWindow(entries, since)
+	}
+	for _, e := range entries {
 		if aliasSet[e.Alias] {
 			ku := keyFold[e.Alias]
 			if ku == nil {

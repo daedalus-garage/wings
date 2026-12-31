@@ -174,7 +174,7 @@ func keyUpsertForm(alias, wire, rawURL, key, models, tier, maxWorkers, maxRuns, 
 func TestKeysViewFaces(t *testing.T) {
 	t.Run("memory mode is the not-wired face", func(t *testing.T) {
 		s := newUIServer(config.Config{}, nil, nil, nil)
-		v := s.keysView()
+		v := s.keysView("")
 		if !v.NotWired || v.Rows != nil || v.Seats != nil || v.Stops != nil || v.StoreErr != "" {
 			t.Errorf("keysView(memory mode) = %+v, want the not-wired face alone", v)
 		}
@@ -191,7 +191,7 @@ func TestKeysViewFaces(t *testing.T) {
 		if err := store.Close(); err != nil {
 			t.Fatalf("close store: %v", err)
 		}
-		v := s.keysView()
+		v := s.keysView("")
 		if v.StoreErr == "" || v.Rows != nil {
 			t.Errorf("keysView(closed store) = %+v, want the error face and no invented rows", v)
 		}
@@ -210,7 +210,7 @@ func TestKeysViewFaces(t *testing.T) {
 		}
 		s := newUIServer(config.Config{}, nil, nil, nil)
 		s.mstore = store // no pool: the degraded wiring
-		v := s.keysView()
+		v := s.keysView("")
 		if !v.Degraded || len(v.Rows) != 1 {
 			t.Fatalf("keysView(degraded) = %+v, want the degraded face over the store's row", v)
 		}
@@ -239,7 +239,7 @@ func TestKeysViewFaces(t *testing.T) {
 		}
 		s := newUIServer(config.Config{}, nil, nil, nil)
 		s.mstore = store
-		v := s.keysView()
+		v := s.keysView("")
 		if len(v.Rows) != 2 {
 			t.Fatalf("keysView rows = %d, want the two enrolled", len(v.Rows))
 		}
@@ -1860,7 +1860,7 @@ func TestPoolOverviewStrip(t *testing.T) {
 		})
 		// anthropic: nothing enrolled — both cells slate, zero counts.
 
-		v := h.s.keysView()
+		v := h.s.keysView("")
 		if len(v.Overview.Sections) != 2 {
 			t.Fatalf("Overview.Sections = %d, want openai then anthropic", len(v.Overview.Sections))
 		}
@@ -1913,7 +1913,7 @@ func TestPoolOverviewStrip(t *testing.T) {
 			exp := time.Now().Add(-time.Hour)
 			k.ExpiresAt = &exp
 		})
-		v := h.s.keysView()
+		v := h.s.keysView("")
 		dev := v.Overview.Sections[0].Dev
 		if dev.Eligible != 0 || dev.Dry != 1 || dev.Expired != 1 {
 			t.Errorf("dev = %+v, want 0 eligible · 1 dry · 1 expired", dev)
@@ -1934,7 +1934,7 @@ func TestPoolOverviewStrip(t *testing.T) {
 			k.Wire = metricsrelay.WireOpenAI
 			k.Models = []string{"m-dev"}
 		})
-		v := h.s.keysView()
+		v := h.s.keysView("")
 		rev := v.Overview.Sections[0].Reviewer
 		if rev.Eligible != 1 || rev.Model != "m-dev" || !rev.Fallback || rev.Badge != "b-run" {
 			t.Errorf("reviewer = %+v, want 1 eligible, the dev class's model, the → dev fallback, b-run", rev)
@@ -2006,7 +2006,7 @@ func TestPoolOverviewStrip(t *testing.T) {
 
 	t.Run("the not-wired face omits the strip", func(t *testing.T) {
 		bare := bareKeysHarness(t)
-		if got := bare.s.keysView(); !got.NotWired || len(got.Overview.Sections) != 0 {
+		if got := bare.s.keysView(""); !got.NotWired || len(got.Overview.Sections) != 0 {
 			t.Errorf("keysView(memory mode) = %+v, want NotWired and no sections", got)
 		}
 		page := bare.get(t, "/keys")
@@ -2025,7 +2025,7 @@ func TestPoolOverviewStrip(t *testing.T) {
 			k.Models = []string{"m-open"}
 		})
 		h.s.pool = nil // relay runtime down: the store renders alone
-		v := h.s.keysView()
+		v := h.s.keysView("")
 		if !v.Degraded || len(v.Overview.Sections) != 2 {
 			t.Errorf("keysView(degraded) = %+v, want degraded with both wire sections", v)
 		}
@@ -2043,7 +2043,7 @@ func TestPoolOverviewStrip(t *testing.T) {
 		// Locked() is the boot face, reached only by reopening a sealed db
 		// without the password — newAuthKeysHarness(t, "") does exactly that.
 		h := newAuthKeysHarness(t, "")
-		v := h.s.keysView()
+		v := h.s.keysView("")
 		if !v.Locked || len(v.Overview.Sections) != 2 {
 			t.Errorf("keysView(locked) = %+v, want Locked with both wire sections", v)
 		}
