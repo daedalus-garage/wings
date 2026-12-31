@@ -84,7 +84,7 @@ func seedLegacyPlaintextRow(t *testing.T, h *keysHarness, alias, plaintext strin
 func TestKeysAuthFacesRender(t *testing.T) {
 	t.Run("the locked boot is the unlock face and hides the rows", func(t *testing.T) {
 		h := newAuthKeysHarness(t, "")
-		v := h.s.keysView()
+		v := h.s.keysView("")
 		if !v.Locked || v.NoPassword || v.Rows != nil || v.NotWired {
 			t.Fatalf("keysView(locked) = %+v, want the locked face alone", v)
 		}

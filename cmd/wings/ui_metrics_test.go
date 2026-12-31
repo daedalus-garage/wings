@@ -1067,7 +1067,7 @@ func TestUIModelsBodyFragmentKeepsTheFormOut(t *testing.T) {
 	})
 
 	page := h.get(t, "/models")
-	if !strings.Contains(page, `hx-get="/models/body"`) {
+	if !strings.Contains(page, `data-dd-get="/models/body"`) {
 		t.Errorf("the models page lost its polled region wrapper:\n%s", page)
 	}
 	if !strings.Contains(page, `name="in[mA]"`) {
@@ -1550,7 +1550,7 @@ func TestUIRunDetailRoundsPriceFromTheLedger(t *testing.T) {
 		if n := strings.Count(out, `<td class="mcell mono" data-th="Cost USD">—</td>`); n < 2 {
 			t.Errorf("the unpriced rounds table rendered %d dash cost cells, want both rounds':\n%s", n, out)
 		}
-		if !strings.Contains(out, `<td class="mcell mono">—</td>`) {
+		if !strings.Contains(out, `<td class="mcell mono dd-run-totalcost">—</td>`) {
 			t.Errorf("the unpriced rounds total is not the dash:\n%s", out)
 		}
 		for _, banned := range []string{"0.2500", "0.7500", "1.0000"} {
@@ -1583,7 +1583,7 @@ func TestUIRunDetailRoundsPriceFromTheLedger(t *testing.T) {
 		// — $3 + $2 + the $0.30 call on the history-less round 9 — never
 		// the CLI's 0.25 + 0.75. The total spans the usage table's seven
 		// figure columns (the serving-entry Key column included, D18).
-		if !strings.Contains(out, `colspan="7">Total cost</td><td class="mcell mono">$5.3000</td>`) {
+		if !strings.Contains(out, `colspan="7">Total cost</td><td class="mcell mono dd-run-totalcost">$5.3000</td>`) {
 			t.Errorf("the rounds total is not the ledger's priced window:\n%s", out)
 		}
 		for _, banned := range []string{"0.2500", "0.7500", "1.0000"} {

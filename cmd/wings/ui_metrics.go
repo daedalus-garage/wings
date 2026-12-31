@@ -50,6 +50,104 @@ CREATE TABLE IF NOT EXISTS model_prices (
     cached REAL NOT NULL
 )`
 
+// modelCostOverridesSchema is the per-run, per-model cost override table,
+// beside model_prices in the shared metrics database. An override row pins
+// a hand-edited cost for one model in one run, winning over the derived
+// ledger figure. The derived figure stays visible as reference. Restoring
+// deletes the row, returning the page to the derived figure. One table,
+// one connection, same WAL/busy contract as the price store.
+const modelCostOverridesSchema = `
+CREATE TABLE IF NOT EXISTS model_cost_overrides (
+    workflow_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    override_cost TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (workflow_id, model)
+)`
+
+// costOverrideStore is the per-run override table's connection to the
+// shared metrics database. Nil means memory mode: overrides live only in
+// the server's in-memory map and are lost on restart (the accepted
+// memory-mode face, matching the price store's nil-store behavior).
+type costOverrideStore struct {
+	db *sql.DB
+}
+
+func openCostOverrideStore(path string) (*costOverrideStore, error) {
+	db, err := sql.Open("sqlite", metricsrelay.StoreDSN(path))
+	if err != nil {
+		return nil, fmt.Errorf("open model cost overrides sqlite: %w", err)
+	}
+	if _, err := db.Exec(modelCostOverridesSchema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("init model cost overrides schema: %w", err)
+	}
+	return &costOverrideStore{db: db}, nil
+}
+
+func (o *costOverrideStore) Close() error { return o.db.Close() }
+
+// costOverride is one hand-edited per-run, per-model cost override.
+type costOverride struct {
+	WorkflowID string
+	Model      string
+	Override   string // the hand-edited cost as rendered (e.g. "$7.5000")
+	UpdatedAt  string
+}
+
+// load reads all overrides for one run.
+func (o *costOverrideStore) loadForRun(workflowID string) (map[string]costOverride, error) {
+	if o == nil {
+		return nil, nil
+	}
+	rows, err := o.db.Query(`SELECT model, override_cost, updated_at FROM model_cost_overrides WHERE workflow_id = ?`, workflowID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]costOverride{}
+	for rows.Next() {
+		var c costOverride
+		c.WorkflowID = workflowID
+		if err := rows.Scan(&c.Model, &c.Override, &c.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out[c.Model] = c
+	}
+	return out, rows.Err()
+}
+
+// set writes (upserts) one override row for a run and model.
+func (o *costOverrideStore) set(workflowID, model, overrideCost string) error {
+	if o == nil {
+		return nil
+	}
+	_, err := o.db.Exec(`INSERT INTO model_cost_overrides (workflow_id, model, override_cost, updated_at) VALUES (?, ?, ?, ?)
+		ON CONFLICT(workflow_id, model) DO UPDATE SET override_cost = excluded.override_cost, updated_at = excluded.updated_at`,
+		workflowID, model, overrideCost, time.Now().UTC().Format(time.RFC3339))
+	return err
+}
+
+// delete removes the override row for a run and model (the per-row
+// restore action).
+func (o *costOverrideStore) delete(workflowID, model string) error {
+	if o == nil {
+		return nil
+	}
+	_, err := o.db.Exec(`DELETE FROM model_cost_overrides WHERE workflow_id = ? AND model = ?`, workflowID, model)
+	return err
+}
+
+// deleteForRun removes every override row for a run — item 4's one
+// clear action that restores derivation for the run's whole face.
+func (o *costOverrideStore) deleteForRun(workflowID string) error {
+	if o == nil {
+		return nil
+	}
+	_, err := o.db.Exec(`DELETE FROM model_cost_overrides WHERE workflow_id = ?`, workflowID)
+	return err
+}
+
 // priceStore is the model price table's own connection to the shared
 // metrics database — the models screen's saved rates. Opened through
 // metricsrelay.StoreDSN, the one helper every connection to the file
@@ -654,6 +752,18 @@ type relayWorkerTotals struct {
 // own observations count — otel entries carry no request-level signal
 // (D1: no status, no duration) and would read as errors and zeros here.
 func foldRelayTotals(entries []metricsrelay.Entry, now time.Time) relayTotals {
+	return foldRelayTotalsTF(entries, now, "")
+}
+
+func foldRelayTotalsTF(entries []metricsrelay.Entry, now time.Time, tf string) relayTotals {
+	// The window bounds fold by the wall anchor (tfWallAnchor); the
+	// counters' trailing-hour figure and the label cells keep the passed
+	// render clock.
+	since, ok := timeframeSince(tf, tfWallAnchor())
+	if !ok {
+		since = time.Time{}
+	}
+	entries = entriesInWindow(entries, since)
 	st := relayTotals{Window: "no relayed calls yet"}
 	relay := make([]metricsrelay.Entry, 0, len(entries))
 	for _, e := range entries {
@@ -689,7 +799,7 @@ func foldRelayTotals(entries []metricsrelay.Entry, now time.Time) relayTotals {
 		})
 	}
 	if len(entries) > 0 {
-		st.Window = dur(now.Sub(oldest).Round(time.Second)) + " window"
+		st.Window = windowLabel(tf, entries, now)
 	}
 	return st
 }
@@ -749,7 +859,7 @@ func formatRate(v float64) string {
 // eyes mount, eyes.go), fed from the same ledger.
 func (s *uiServer) pageModels(w http.ResponseWriter, req *http.Request) {
 	now := time.Now()
-	v := buildModelsView(now, s.ledgerEntries(), s.currentPrices())
+	v := buildModelsViewTF(now, s.ledgerEntries(), s.currentPrices(), jsonTimeframe(req))
 	s.render(w, http.StatusOK, "page_models", struct {
 		Chrome uiChrome
 		V      uiModelsView
@@ -762,7 +872,11 @@ func (s *uiServer) pageModels(w http.ResponseWriter, req *http.Request) {
 // surfaces): a poll may never swap editable inputs out from under the
 // operator — the runs feed's filter-selects rule.
 func (s *uiServer) fragModels(w http.ResponseWriter, req *http.Request) {
-	v := buildModelsView(time.Now(), s.ledgerEntries(), s.currentPrices())
+	if acceptsJSON(req) {
+		s.fragModelsJSON(w, req)
+		return
+	}
+	v := buildModelsViewTF(time.Now(), s.ledgerEntries(), s.currentPrices(), jsonTimeframe(req))
 	s.renderFrag(w, req, "frag_models", v)
 }
 
@@ -795,6 +909,136 @@ func (s *uiServer) saveModels(w http.ResponseWriter, req *http.Request) {
 	}
 	s.eyesSyncLayout()
 	http.Redirect(w, req, "/models", http.StatusSeeOther)
+}
+
+// loadRunOverrides returns the per-model cost overrides for a run: the
+// sqlite override table when wired, the server's in-memory map in memory
+// mode (nil-store servers read it here, guarded by mu — copied under the
+// lock, so the caller folds a private snapshot while a concurrent
+// set/delete mutates the map under the same lock).
+func (s *uiServer) loadRunOverrides(workflowID string) (map[string]costOverride, error) {
+	if s.overrideStore != nil {
+		return s.overrideStore.loadForRun(workflowID)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]costOverride, len(s.overrides[workflowID]))
+	for model, ov := range s.overrides[workflowID] {
+		out[model] = ov
+	}
+	return out, nil
+}
+
+// setRunOverride upserts one per-run, per-model cost override: the sqlite
+// table when wired, the in-memory map in memory mode (never a silent no-op).
+func (s *uiServer) setRunOverride(workflowID, model, override string) error {
+	if s.overrideStore != nil {
+		return s.overrideStore.set(workflowID, model, override)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.overrides == nil {
+		s.overrides = map[string]map[string]costOverride{}
+	}
+	if s.overrides[workflowID] == nil {
+		s.overrides[workflowID] = map[string]costOverride{}
+	}
+	s.overrides[workflowID][model] = costOverride{
+		WorkflowID: workflowID, Model: model, Override: override,
+		UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+	}
+	return nil
+}
+
+// deleteRunOverride removes one per-run, per-model cost override (the
+// per-row restore action): the sqlite table when wired, the in-memory
+// map in memory mode.
+func (s *uiServer) deleteRunOverride(workflowID, model string) error {
+	if s.overrideStore != nil {
+		return s.overrideStore.delete(workflowID, model)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.overrides[workflowID], model)
+	if len(s.overrides[workflowID]) == 0 {
+		delete(s.overrides, workflowID)
+	}
+	return nil
+}
+
+// deleteRunOverrides removes every per-run, per-model cost override for
+// a run — the run-level restore action (item 4: one clear action
+// deletes the override rows for the run and the whole face returns to
+// derivation): the sqlite table when wired, the in-memory map in
+// memory mode.
+func (s *uiServer) deleteRunOverrides(workflowID string) error {
+	if s.overrideStore != nil {
+		return s.overrideStore.deleteForRun(workflowID)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.overrides, workflowID)
+	return nil
+}
+
+// saveRunOverride upserts a hand-edited per-run, per-model cost override.
+// The override wins over the derived ledger figure for the run's cost line;
+// the derived figure stays visible as reference. Posted fields: model and
+// override (the rendered cost string, e.g. "$7.5000"). An empty override
+// is treated as a restore (deletes the row). A non-numeric, negative, or
+// non-finite override is refused with a visible 400 — storing a string
+// the fold would silently ignore would leave the face rendering the
+// derived figure under an input that claims otherwise. The value is
+// normalized before the store (outer space trimmed, one leading $ kept):
+// the fold parses the stored string verbatim, so what the validation
+// tolerates must not leak into the row.
+func (s *uiServer) saveRunOverride(w http.ResponseWriter, req *http.Request) {
+	if err := req.ParseForm(); err != nil {
+		http.Error(w, "read form: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	workflowID := req.PathValue("id")
+	model := req.FormValue("model")
+	override := req.FormValue("override")
+	if workflowID == "" || model == "" {
+		http.Error(w, "missing run or model", http.StatusBadRequest)
+		return
+	}
+	if override == "" {
+		if err := s.deleteRunOverride(workflowID, model); err != nil {
+			http.Error(w, "delete override: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+	} else {
+		// Normalize before the store, not just before the check: the
+		// fold parses the stored string verbatim and never trims, so a
+		// padded post (" $7.5 ") would pass validation and then render
+		// Overridden while the cell falls back to the derived figure.
+		// Stored with the $ the cost cells render.
+		ov := "$" + strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(override), "$"))
+		if v, err := strconv.ParseFloat(ov[1:], 64); err != nil || v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+			http.Error(w, "bad override "+override+" — a cost is a non-negative number, optionally led by $", http.StatusBadRequest)
+			return
+		}
+		if err := s.setRunOverride(workflowID, model, ov); err != nil {
+			http.Error(w, "save override: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// restoreRunOverrides deletes every stored override row for the run —
+// the run-level restore action (item 4's "one clear action restores
+// derivation"), answering 204 like the per-row save above. The
+// overridden face returns to derivation on the reload the card's fetch
+// handler performs.
+func (s *uiServer) restoreRunOverrides(w http.ResponseWriter, req *http.Request) {
+	if err := s.deleteRunOverrides(req.PathValue("id")); err != nil {
+		http.Error(w, "restore overrides: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // parseModelPrices decodes the submitted form into an upsert set. Field
@@ -945,11 +1189,118 @@ func ledgerWindow(entries []metricsrelay.Entry, now time.Time) string {
 	return dur(now.Sub(entries[0].At).Round(time.Second)) + " window"
 }
 
+// timeframeSince converts the operator's window selection into a since-bound.
+// "" (default) returns the zero time with ok=true, meaning no filter (the
+// whole ledger). Rolling windows end at the passed clock; custom:<date> is a
+// since-bound at the start of that day in the passed clock's own frame — a
+// calendar date carries no zone of its own, and binding it to UTC instead
+// made "since today" unexpressible on a UTC+ host for the day's early hours
+// (UTC midnight of today sits in that zone's future then). A future or
+// malformed custom date yields ok=false so the caller renders the default
+// face or a clear diagnostic, never a crash. Request-time callers pass
+// tfWallAnchor, so the bounds answer to the operator's wall clock; the pure
+// form stays clock-agnostic for folds and tests that carry their own.
+func timeframeSince(tf string, now time.Time) (since time.Time, ok bool) {
+	switch tf {
+	case "":
+		return time.Time{}, true
+	case "24h":
+		return now.Add(-24 * time.Hour), true
+	case "1w":
+		return now.Add(-7 * 24 * time.Hour), true
+	case "1mo":
+		return now.Add(-30 * 24 * time.Hour), true
+	case "1y":
+		return now.Add(-365 * 24 * time.Hour), true
+	}
+	if strings.HasPrefix(tf, "custom:") {
+		date := strings.TrimPrefix(tf, "custom:")
+		t, err := time.Parse("2006-01-02", date)
+		if err != nil {
+			return time.Time{}, false
+		}
+		// Both the bound and the future refusal read the calendar date in
+		// the passed clock's frame, so "today" is today all day: midnight
+		// of the chosen local day is never in that day's future.
+		t = time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, now.Location())
+		today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+		if t.After(today) {
+			return time.Time{}, false // future date: refuse, render default
+		}
+		return t, true
+	}
+	return time.Time{}, false
+}
+
+// tfWallAnchor pins the timeframe window arithmetic to the wall clock,
+// truncated to a fixed grain. The window bounds answer to the operator's
+// clock — a rolling window ends at now, and a custom since-date is future
+// only past the wall clock — never to the newest ledger entry's stamp: a
+// stale ledger would widen every rolling window ("24h ending now" ending
+// at the last entry) and refuse legitimate past dates the client's own
+// pre-check (a wall-clock comparison) lets through. The grain keeps two
+// fetches inside one bucket byte-identical; the label cells — window
+// label, last-seen, trailing-hour rate — keep their data-derived render
+// clock, so payload determinism holds.
+func tfWallAnchor() time.Time {
+	return time.Now().Truncate(time.Minute)
+}
+
+// entriesInWindow keeps only entries whose stamp is at/on/after the
+// since-bound; a zero since returns the slice unchanged (the default,
+// whole-ledger face).
+func entriesInWindow(entries []metricsrelay.Entry, since time.Time) []metricsrelay.Entry {
+	if since.IsZero() {
+		return entries
+	}
+	kept := make([]metricsrelay.Entry, 0, len(entries))
+	for _, e := range entries {
+		if !e.At.Before(since) {
+			kept = append(kept, e)
+		}
+	}
+	return kept
+}
+
+// windowLabel renders the timeframe label the screen shows: the derived
+// oldest-to-now span for the default face, the chosen window otherwise.
+func windowLabel(tf string, entries []metricsrelay.Entry, now time.Time) string {
+	if tf == "" {
+		return ledgerWindow(entries, now)
+	}
+	// Validity reads the same clock the window bounds fold by (the wall
+	// anchor), so a label never contradicts the filter beneath it; the
+	// default label keeps the passed render clock.
+	if _, ok := timeframeSince(tf, tfWallAnchor()); !ok {
+		tf = "" // invalid selection: fall back to the default face
+	}
+	switch tf {
+	case "24h":
+		return "24h window"
+	case "1w":
+		return "1 week window"
+	case "1mo":
+		return "1 month window"
+	case "1y":
+		return "1 year window"
+	}
+	if strings.HasPrefix(tf, "custom:") {
+		return "custom window (since " + strings.TrimPrefix(tf, "custom:") + ")"
+	}
+	return ledgerWindow(entries, now)
+}
+
 // usageTable is the shared usage-table template's data: the key column's
-// head and the fold rows beneath it.
+// head and the fold rows beneath it. TF stamps the tab whose timeframe
+// control rides the table's header row as its right-most element (Q3's
+// ruled seat — the JSON updaters rebuild only tbodies, so the header row
+// never swaps; a structural refresh re-syncs the seat, tf_control): the
+// tab's primary data table carries the stamp, every other consumer renders
+// none. The stamp is render-only — usageTableToJSON carries no tab field.
 type usageTable struct {
 	Head string
 	Rows []metricsUsageRow
+	TF   string
 }
 
 // uiModelsView is the Models tab's data: the folds and tiles. The charts
@@ -963,15 +1314,43 @@ type uiModelsView struct {
 	WorkerTable usageTable
 }
 
-// buildModelsView folds one ledger window into those surfaces.
+// buildModelsView folds one ledger window into those surfaces, filtered by
+// the operator's timeframe selection ("" = the whole ledger). The price
+// form's rows are the exception — they always fold the whole ledger, so a
+// stored timeframe never changes the form's shape (Q1).
 func buildModelsView(now time.Time, entries []metricsrelay.Entry, prices map[string]modelPrice) uiModelsView {
-	v := uiModelsView{Window: ledgerWindow(entries, now)}
-	models := foldUsage(entries, now, prices, usageModelKey)
-	workers := foldUsage(entries, now, prices, usageWorkerKey)
-	v.ModelTable = usageTable{Head: "Model", Rows: models}
+	return buildModelsViewTF(now, entries, prices, "")
+}
+
+func buildModelsViewTF(now time.Time, entries []metricsrelay.Entry, prices map[string]modelPrice, tf string) uiModelsView {
+	// The window bounds fold by the wall anchor — rolling windows end at
+	// the operator's now and custom dates read future against it, never
+	// against the newest entry's stamp; the label and relative cells keep
+	// the passed render clock (tfWallAnchor's split).
+	since, ok := timeframeSince(tf, tfWallAnchor())
+	if !ok {
+		since = time.Time{}
+	}
+	// The price form never takes the window (Q1): it lays out over every
+	// ledger-known model — the ledger is the only source of names — so a
+	// model whose calls all fall outside the timeframe keeps its editable
+	// row. The form folds the whole ledger; only the read-only surfaces
+	// below recompute from the window's entries.
+	windowed := entriesInWindow(entries, since)
+	v := uiModelsView{Window: windowLabel(tf, windowed, now)}
+	models := foldUsage(windowed, now, prices, usageModelKey)
+	workers := foldUsage(windowed, now, prices, usageWorkerKey)
+	// the by-model table is the tab's primary data table — its header row
+	// carries the Models tab's timeframe seat; the by-worker table renders
+	// the same window's figures under the one control
+	v.ModelTable = usageTable{Head: "Model", Rows: models, TF: "models"}
 	v.WorkerTable = usageTable{Head: "Worker", Rows: workers}
-	v.FormRows = buildFormRows(models, prices)
-	v.Tiles = buildTiles(entries, workers)
+	formModels := models
+	if !since.IsZero() {
+		formModels = foldUsage(entries, now, prices, usageModelKey)
+	}
+	v.FormRows = buildFormRows(formModels, prices)
+	v.Tiles = buildTiles(windowed, workers)
 	return v
 }
 
@@ -1006,7 +1385,18 @@ type uiPriceWhatIf struct {
 // same entryCost the tables price with. Nothing here writes — the preview
 // is stateless, storage still happens only at the form's save.
 func buildPricePreview(now time.Time, entries []metricsrelay.Entry, prices map[string]modelPrice, name string) uiPricePreview {
-	v := uiPricePreview{Window: ledgerWindow(entries, now)}
+	return buildPricePreviewTF(now, entries, prices, name, "")
+}
+
+func buildPricePreviewTF(now time.Time, entries []metricsrelay.Entry, prices map[string]modelPrice, name string, tf string) uiPricePreview {
+	// Same split as buildModelsViewTF: the bounds fold by the wall
+	// anchor, the window label by the passed render clock.
+	since, ok := timeframeSince(tf, tfWallAnchor())
+	if !ok {
+		since = time.Time{}
+	}
+	entries = entriesInWindow(entries, since)
+	v := uiPricePreview{Window: windowLabel(tf, entries, now)}
 	rates, named := prices[name] // zero rates, false when the name is empty or unknown
 	var cur, whatIf float64
 	priced := false
@@ -1053,56 +1443,127 @@ func buildPricePreview(now time.Time, entries []metricsrelay.Entry, prices map[s
 // render, not renderFrag: the modal is fetched on demand, never polled,
 // and a 204 would leave a reopened modal unserved.
 func (s *uiServer) previewModels(w http.ResponseWriter, req *http.Request) {
-	v := buildPricePreview(time.Now(), s.ledgerEntries(), s.currentPrices(), strings.TrimSpace(req.URL.Query().Get("model")))
+	v := buildPricePreviewTF(time.Now(), s.ledgerEntries(), s.currentPrices(), strings.TrimSpace(req.URL.Query().Get("model")), jsonTimeframe(req))
 	s.render(w, http.StatusOK, "frag_preview", v)
 }
 
 // uiRunModelCost is one model's row in the run-detail cost section.
 type uiRunModelCost struct {
-	Model string
-	Calls int64
-	Cost  string
+	Model   string
+	Calls   int64
+	Cost    string // displayed cost: the override wins, else the derived figure; "" when the model is unpriced and un-overridden
+	Derived string // derived-from-prices figure; the visible reference when an override exists
+	// Overridden reports a stored override for the run and model — the
+	// restore action renders only on these rows, priced or not.
+	Overridden bool
 
-	cost float64 // raw, for the sort; Cost carries the rendered figure
+	cost   float64 // raw, for the sort; Cost carries the rendered figure
+	priced bool    // the model carries saved rates
 }
 
-// runLedgerCost folds the run's own ledger entries into the detail
-// page's cost section: per-model rows plus the total, priced models only
-// — the dash when no prices are saved or the run has no priced keyed
-// calls. Matched by Task, the attribution key's scrubbed workflow id.
-func (s *uiServer) runLedgerCost(workflowID string) ([]uiRunModelCost, string) {
+// runCostFold folds the run's own ledger entries into per-model cost
+// rows — every model the run touched gets a row, priced or not. Priced
+// models carry the derived figure; unpriced ones carry none (never a
+// fabricated zero). A stored override wins over derivation and lifts an
+// unpriced model's row out of the dash (item 4: the same edit adds a
+// model's per-run cost when it has no prices); the derived figure stays
+// visible as the reference on the rows it exists for. Matched by Task,
+// the attribution key's scrubbed workflow id. The override read's error
+// returns loud — the callers render it, never a derived-figure face a
+// dead store would dress up as the stored one.
+func (s *uiServer) runCostFold(workflowID string) ([]uiRunModelCost, error) {
 	prices := s.currentPrices()
-	if len(prices) == 0 {
-		return nil, "—"
+	// A failed override read is loud, not a silent fallback to derived
+	// figures: an operator looking at a run whose stored overrides the
+	// store cannot serve must not read derivation as the stored face
+	// (the dash's loud store-failure posture — the save path answers
+	// 500, this read answers the error face through detail()).
+	overrides, err := s.loadRunOverrides(workflowID)
+	if err != nil {
+		return nil, fmt.Errorf("load cost overrides for %s: %w", workflowID, err)
 	}
 	task := ledgerTaskID(workflowID)
 	byModel := map[string]*uiRunModelCost{}
-	var sum float64
+	var order []string
 	for _, e := range s.ledgerEntries() {
 		if e.Task != task {
 			continue
-		}
-		p, ok := prices[e.Model]
-		if !ok {
-			continue // unpriced models contribute nothing
 		}
 		r := byModel[e.Model]
 		if r == nil {
 			r = &uiRunModelCost{Model: e.Model}
 			byModel[e.Model] = r
+			order = append(order, e.Model)
 		}
 		r.Calls++
-		c := entryCost(e, p)
-		r.cost += c
-		sum += c
+		if p, ok := prices[e.Model]; ok {
+			r.priced = true
+			r.cost += entryCost(e, p)
+		}
 	}
-	if len(byModel) == 0 {
+	rows := make([]uiRunModelCost, 0, len(order))
+	for _, m := range order {
+		r := byModel[m]
+		if r.priced {
+			r.Cost = fmtUSD(r.cost)
+		}
+		// An override for this run and model pins the cost cell; the
+		// derived figure stays as the reference line beneath it, and the
+		// override wins wherever the run's figures are read, including
+		// the total. An override that parses to no number is never
+		// applied: the row, the sort, and the total all keep the derived
+		// figure — a cost line that reads one number and sums another
+		// would be a fabricated total. (The save rejects such a string;
+		// a row stored by an older build keeps the derived face.)
+		if ov, ok := overrides[r.Model]; ok && ov.Override != "" {
+			r.Overridden = true
+			if v, err := strconv.ParseFloat(strings.TrimPrefix(ov.Override, "$"), 64); err == nil {
+				if r.priced {
+					r.Derived = r.Cost // derived reference stays visible
+				}
+				r.Cost = ov.Override // the override wins over derivation
+				r.cost = v           // effective cost feeds the total and the sort
+			}
+		}
+		rows = append(rows, *r)
+	}
+	return rows, nil
+}
+
+// runLedgerCost folds the run's own ledger entries into the detail
+// page's cost section: per-model rows plus the total. Priced models
+// price through their saved rates; a model with no saved prices
+// contributes nothing until a stored override hand-sets its per-run
+// cost — priced models only is the dash face, never a fabricated zero.
+// The dash when the run has no priced keyed calls and no stored
+// overrides. A failed override read answers the dash here too: this
+// helper feeds no rendered face of its own (the rendered paths fold
+// through detail(), where the same error is loud).
+func (s *uiServer) runLedgerCost(workflowID string) ([]uiRunModelCost, string) {
+	fold, err := s.runCostFold(workflowID)
+	if err != nil {
 		return nil, "—"
 	}
-	rows := make([]uiRunModelCost, 0, len(byModel))
-	for _, r := range byModel {
-		r.Cost = fmtUSD(r.cost)
-		rows = append(rows, *r)
+	return ledgerCostView(fold)
+}
+
+// ledgerCostView derives the detail page's cost section from an already
+// folded row set: the priced and overridden rows sorted by effective
+// cost, plus their total. Separate from the fold so a render that needs
+// the section and the override card folds the run's ledger once —
+// detail() shares one fold across both faces.
+func ledgerCostView(fold []uiRunModelCost) ([]uiRunModelCost, string) {
+	var rows []uiRunModelCost
+	var sum float64
+	for _, r := range fold {
+		if !r.priced && !r.Overridden {
+			continue // unpriced and un-overridden models contribute nothing
+		}
+		sum += r.cost
+		rows = append(rows, r)
+	}
+	if len(rows) == 0 {
+		return nil, "—"
 	}
 	sort.SliceStable(rows, func(i, j int) bool { return rows[i].cost > rows[j].cost })
 	return rows, fmtUSD(sum)

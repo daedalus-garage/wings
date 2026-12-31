@@ -26,6 +26,7 @@ import (
 	"bytes"
 	"context"
 	"embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
@@ -107,6 +108,19 @@ type uiServer struct {
 	pool     *metricsrelay.Pool
 	mstore   *metricsrelay.Store
 	registry *metricsrelay.Registry
+	// overrideStore is the per-run, per-model cost override table's
+	// connection to the shared metrics database (nil in memory mode,
+	// where overrides live only in the in-memory map below and are lost
+	// on restart). Overrides win over the derived ledger figure for a
+	// run's cost line; the derived figure stays visible as reference.
+	overrideStore *costOverrideStore
+	// overrides is the memory-mode override map: workflow id → model →
+	// override. Guarded by mu. Nil-store servers read/write it here;
+	// sqlite-store servers never touch it — every read and write routes
+	// through the override table (loadRunOverrides/setRunOverride/
+	// deleteRunOverride delegate to the store), so this map stays empty
+	// there and is not a cache of the table's rows.
+	overrides map[string]map[string]costOverride
 
 	mu     sync.Mutex
 	cl     client.Client
@@ -282,6 +296,12 @@ func (s *uiServer) routes() http.Handler {
 	mux.HandleFunc("GET /models/body", s.fragModels)
 	mux.HandleFunc("GET /models/preview", s.previewModels)
 	mux.HandleFunc("POST /models", s.saveModels)
+	// Per-run, per-model cost overrides: the edit/restore UI lives on the
+	// run detail page (outside the JSON-updated body region). A save
+	// upserts; an empty override restores the row; the run-level restore
+	// below deletes every row for the run (item 4's one clear action).
+	mux.HandleFunc("POST /runs/{id}/{run}/override", s.saveRunOverride)
+	mux.HandleFunc("POST /runs/{id}/{run}/restore", s.restoreRunOverrides)
 	// /metrics and its polled body are the daemon's own aggregates view;
 	// the trailing-slash face renders the same page. Everything else under
 	// /metrics is the eyes mount's — its HTML references its
@@ -349,6 +369,744 @@ func (s *uiServer) renderFrag(w http.ResponseWriter, req *http.Request, name str
 	_, _ = w.Write(fresh)
 }
 
+// acceptsJSON reports whether the request asks for a JSON response rather
+// than an HTML fragment. The client foot-script's fetch loop sets
+// Accept: application/json; the initial page load and htmx polls do not.
+func acceptsJSON(req *http.Request) bool {
+	return strings.Contains(req.Header.Get("Accept"), "application/json")
+}
+
+// writeJSON marshals v and writes it with a JSON content type.
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// jsonTimeframe extracts the timeframe selection from the request, defaulting
+// to the whole ledger ("").
+func jsonTimeframe(req *http.Request) string {
+	return req.URL.Query().Get("timeframe")
+}
+
+// --- JSON response types for the seven polled regions ----------------------
+
+// uiWorkerJSON is one worker card's display data, ready for the client to
+// slot into the workers roster.
+type uiWorkerJSON struct {
+	Name         string       `json:"name"`
+	Running      bool         `json:"running"`
+	PID          int          `json:"pid"`
+	Queue        string       `json:"queue"`
+	SlotsBusy    int          `json:"slotsBusy"`
+	SlotsFull    int          `json:"slotsFull"`
+	Waiting      int          `json:"waiting"`
+	StatusAge    string       `json:"statusAge"`
+	ProbeMain    string       `json:"probeMain"`
+	ProbeMainOK  bool         `json:"probeMainOK"`
+	ProbeFB      string       `json:"probeFB"`
+	ProbeFBOK    bool         `json:"probeFBOK"`
+	ProbeFBArmed bool         `json:"probeFBArmed"`
+	ProbeNA      string       `json:"probeNA"`
+	Depth        int          `json:"depth"`
+	Work         []uiWorkJSON `json:"work"`
+	HasConf      bool         `json:"hasConf"`
+}
+
+type uiWorkJSON struct {
+	Repo  string `json:"repo"`
+	Issue string `json:"issue"`
+	Stage string `json:"stage"`
+	Agent string `json:"agent"`
+	Round int    `json:"round"`
+}
+
+// uiRunRowJSON is one runs-feed row's display data.
+type uiRunRowJSON struct {
+	WorkflowID string `json:"workflowID"`
+	RunID      string `json:"runID"`
+	Status     string `json:"status"`
+	Badge      string `json:"badge"`
+	Issue      string `json:"issue"`
+	Repo       string `json:"repo"`
+	Queue      string `json:"queue"`
+	Started    string `json:"started"`
+	LastAt     string `json:"lastAt"`
+	LastCoT    string `json:"lastCoT"`
+}
+
+// uiWorkersRowsJSON is the /workers/rows JSON response.
+type uiWorkersRowsJSON struct {
+	Workers []uiWorkerJSON `json:"workers"`
+}
+
+// uiRunsRowsJSON is the /runs/rows JSON response.
+type uiRunsRowsJSON struct {
+	Rows    []uiRunRowJSON `json:"rows"`
+	WalkErr string         `json:"walkErr"`
+	Filters struct {
+		Queues []string `json:"queues"`
+		Queue  string   `json:"queue"`
+		Status string   `json:"status"`
+	} `json:"filters"`
+}
+
+// --- JSON handlers for the seven polled regions ---------------------------
+
+func (s *uiServer) fragWorkersJSON(w http.ResponseWriter, req *http.Request) {
+	snap := s.snapshot()
+	out := uiWorkersRowsJSON{Workers: make([]uiWorkerJSON, 0, len(snap.Workers))}
+	for _, c := range snap.Workers {
+		wj := uiWorkerJSON{
+			Name:      c.Name,
+			Running:   c.Running,
+			PID:       c.PID,
+			Queue:     c.Queue,
+			SlotsBusy: c.SlotsBusy,
+			SlotsFull: c.SlotsFull,
+			Waiting:   c.Waiting,
+			StatusAge: c.StatusAge,
+			ProbeMain: c.ProbeMain, ProbeMainOK: c.ProbeMainOK,
+			ProbeFB: c.ProbeFB, ProbeFBOK: c.ProbeFBOK, ProbeFBArmed: c.ProbeFBArmed,
+			ProbeNA: c.ProbeNA, Depth: c.Depth, HasConf: c.HasConf,
+		}
+		for _, wr := range c.Work {
+			wj.Work = append(wj.Work, uiWorkJSON{
+				Repo: wr.Repo, Issue: wr.Issue, Stage: wr.Stage, Agent: wr.Agent, Round: wr.Round,
+			})
+		}
+		out.Workers = append(out.Workers, wj)
+	}
+	writeJSON(w, out)
+}
+
+func (s *uiServer) fragRunsJSON(w http.ResponseWriter, req *http.Request) {
+	snap := s.snapshot()
+	f := uiFilters{
+		Queues:   snap.Queues,
+		Queue:    req.URL.Query().Get("queue"),
+		Status:   req.URL.Query().Get("status"),
+		Statuses: runStatuses,
+	}
+	rows := snap.Rows
+	if f.Queue != "" {
+		var kept []uiRunRow
+		for _, r := range rows {
+			if r.Queue == f.Queue {
+				kept = append(kept, r)
+			}
+		}
+		rows = kept
+	}
+	if f.Status != "" {
+		var kept []uiRunRow
+		for _, r := range rows {
+			if r.Status == f.Status {
+				kept = append(kept, r)
+			}
+		}
+		rows = kept
+	}
+	out := uiRunsRowsJSON{
+		Rows:    make([]uiRunRowJSON, 0, len(rows)),
+		WalkErr: snap.WalkErr,
+	}
+	out.Filters.Queues = snap.Queues
+	out.Filters.Queue = f.Queue
+	out.Filters.Status = f.Status
+	for _, r := range rows {
+		out.Rows = append(out.Rows, uiRunRowJSON{
+			WorkflowID: r.WorkflowID, RunID: r.RunID, Status: r.Status, Badge: r.Badge,
+			Issue: r.Issue, Repo: r.Repo, Queue: r.Queue, Started: r.Started,
+			LastAt: r.LastAt, LastCoT: r.LastCoT,
+		})
+	}
+	writeJSON(w, out)
+}
+
+func (s *uiServer) fragRunJSON(w http.ResponseWriter, req *http.Request) {
+	workflowID := req.PathValue("id")
+	runID := req.PathValue("run")
+	d, err := s.detail(workflowID, runID)
+	if err != nil {
+		http.Error(w, "run detail: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, runBodyJSONFromDetail(d))
+}
+
+type runBodyJSON struct {
+	WorkflowID       string               `json:"workflowID"`
+	RunID            string               `json:"runID"`
+	Status           string               `json:"status"`
+	Badge            string               `json:"badge"`
+	Issue            string               `json:"issue"`
+	Repo             string               `json:"repo"`
+	Flow             string               `json:"flow"`
+	Branch           string               `json:"branch"`
+	Queue            string               `json:"queue"`
+	Started          string               `json:"started"`
+	LastAt           string               `json:"lastAt"`
+	Duration         string               `json:"duration"`
+	AvgRound         string               `json:"avgRound"`
+	TotalCost        string               `json:"totalCost"`
+	LedgerTotal      string               `json:"ledgerTotal"`
+	LedgerCost       []uiRunModelCostJSON `json:"ledgerCost"`
+	TemporalURL      string               `json:"temporalURL"`
+	Nodes            []uiNodeJSON         `json:"nodes"`
+	Usage            []uiUsageJSON        `json:"usage"`
+	TotalIn          int64                `json:"totalIn"`
+	TotalOut         int64                `json:"totalOut"`
+	TotalCached      int64                `json:"totalCached"`
+	GradeCard        *uiGradeCardJSON     `json:"gradeCard"`
+	LogTail          string               `json:"logTail"`
+	TestFound        bool                 `json:"testFound"`
+	TestPassed       bool                 `json:"testPassed"`
+	TestCommand      string               `json:"testCommand"`
+	TestExcerpt      string               `json:"testExcerpt"`
+	ReviewFound      bool                 `json:"reviewFound"`
+	ReviewVd         string               `json:"reviewVd"`
+	ReviewBadge      string               `json:"reviewBadge"`
+	ReviewBody       string               `json:"reviewBody"`
+	FilesCreated     int                  `json:"filesCreated"`
+	FilesChanged     int                  `json:"filesChanged"`
+	FilesFound       bool                 `json:"filesFound"`
+	ChangesRequested int                  `json:"changesRequested"`
+	ParkCause        string               `json:"parkCause"`
+	FailCause        string               `json:"failCause"`
+	StopCause        string               `json:"stopCause"`
+	DependsOn        string               `json:"dependsOn"`
+}
+
+type uiRunModelCostJSON struct {
+	Model   string `json:"model"`
+	Calls   int64  `json:"calls"`
+	Cost    string `json:"cost"`
+	Derived string `json:"derived"`
+}
+
+type uiNodeJSON struct {
+	Kind     string `json:"kind"`
+	Role     string `json:"role"`
+	Agent    string `json:"agent"`
+	Outcome  string `json:"outcome"`
+	Badge    string `json:"badge"`
+	Duration string `json:"duration"`
+}
+
+type uiUsageJSON struct {
+	Round    int    `json:"round"`
+	Role     string `json:"role"`
+	Agent    string `json:"agent"`
+	Alias    string `json:"alias"`
+	In       int64  `json:"in"`
+	Out      int64  `json:"out"`
+	Cached   int64  `json:"cached"`
+	Duration string `json:"duration"`
+	Cost     string `json:"cost"`
+	NA       bool   `json:"na"`
+}
+
+type uiGradeCardJSON struct {
+	Sum            string            `json:"sum"`
+	JudgeOne       string            `json:"judgeOne"`
+	JudgeTwo       string            `json:"judgeTwo"`
+	JudgeOneReport string            `json:"judgeOneReport"`
+	JudgeTwoReport string            `json:"judgeTwoReport"`
+	GradeRunID     string            `json:"gradeRunID"`
+	GradeRunRunID  string            `json:"gradeRunRunID"`
+	Roster         []uiRosterRowJSON `json:"roster"`
+}
+
+type uiRosterRowJSON struct {
+	Label  string `json:"label"`
+	Models string `json:"models"`
+}
+
+func runBodyJSONFromDetail(d uiRunDetail) runBodyJSON {
+	return runBodyJSON{
+		WorkflowID: d.WorkflowID, RunID: d.RunID, Status: d.Status, Badge: d.Badge,
+		Issue: d.Issue, Repo: d.Repo, Flow: d.Flow, Branch: d.Branch, Queue: d.Queue,
+		Started: d.Started, LastAt: d.LastAt, Duration: d.Duration, AvgRound: d.AvgRound,
+		TotalCost: d.TotalCost, LedgerTotal: d.LedgerTotal,
+		LedgerCost:  runModelCostsToJSON(d.LedgerCost),
+		TemporalURL: d.TemporalURL,
+		Nodes:       nodesToJSON(d.Nodes),
+		Usage:       usageToJSON(d.Usage),
+		TotalIn:     d.TotalIn, TotalOut: d.TotalOut, TotalCached: d.TotalCached,
+		GradeCard: gradeCardToJSON(d.GradeCard),
+		LogTail:   d.LogTail,
+		TestFound: d.TestFound, TestPassed: d.TestPassed, TestCommand: d.TestCommand, TestExcerpt: d.TestExcerpt,
+		ReviewFound: d.ReviewFound, ReviewVd: d.ReviewVd, ReviewBadge: d.ReviewBadge, ReviewBody: d.ReviewBody,
+		FilesCreated: d.FilesCreated, FilesChanged: d.FilesChanged, FilesFound: d.FilesFound,
+		ChangesRequested: d.ChangesRequested,
+		ParkCause:        d.ParkCause, FailCause: d.FailCause, StopCause: d.StopCause, DependsOn: d.DependsOn,
+	}
+}
+
+func runModelCostsToJSON(rows []uiRunModelCost) []uiRunModelCostJSON {
+	out := make([]uiRunModelCostJSON, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, uiRunModelCostJSON{Model: r.Model, Calls: r.Calls, Cost: r.Cost, Derived: r.Derived})
+	}
+	return out
+}
+
+func nodesToJSON(nodes []uiNode) []uiNodeJSON {
+	out := make([]uiNodeJSON, 0, len(nodes))
+	for _, n := range nodes {
+		out = append(out, uiNodeJSON{
+			Kind: n.Kind, Role: n.Role, Agent: n.Agent, Outcome: n.Outcome, Badge: n.Badge, Duration: n.Duration,
+		})
+	}
+	return out
+}
+
+func usageToJSON(usage []uiUsage) []uiUsageJSON {
+	out := make([]uiUsageJSON, 0, len(usage))
+	for _, u := range usage {
+		out = append(out, uiUsageJSON{
+			Round: u.Round, Role: u.Role, Agent: u.Agent, Alias: u.Alias,
+			In: u.In, Out: u.Out, Cached: u.Cached, Duration: u.Duration, Cost: u.Cost, NA: u.NA,
+		})
+	}
+	return out
+}
+
+func gradeCardToJSON(g *uiGradeCard) *uiGradeCardJSON {
+	if g == nil {
+		return nil
+	}
+	return &uiGradeCardJSON{
+		Sum: g.Sum, JudgeOne: g.JudgeOne, JudgeTwo: g.JudgeTwo,
+		JudgeOneReport: g.JudgeOneReport, JudgeTwoReport: g.JudgeTwoReport,
+		GradeRunID: g.GradeRunID, GradeRunRunID: g.GradeRunRunID,
+		Roster: rosterToJSON(g.Roster),
+	}
+}
+
+func rosterToJSON(roster []uiRosterRow) []uiRosterRowJSON {
+	out := make([]uiRosterRowJSON, 0, len(roster))
+	for _, r := range roster {
+		out = append(out, uiRosterRowJSON{Label: r.Label, Models: r.Models})
+	}
+	return out
+}
+
+func (s *uiServer) fragCotJSON(w http.ResponseWriter, req *http.Request) {
+	workflowID := req.PathValue("id")
+	runID := req.PathValue("run")
+	// The HTML face's id guard (fragCot) applies here too: the CoT walk
+	// builds query filters from this id, and an unguarded ' or \ breaks
+	// them. The JSON face answers the same diagnostic in its one text
+	// field — the client slots it into the box — never a walk over a
+	// malformed filter.
+	if strings.ContainsAny(workflowID, "'\\") {
+		writeJSON(w, map[string]string{"body": "workflow id carries characters the CoT walk cannot query"})
+		return
+	}
+	cot := fragCotBody(s, workflowID, runID)
+	writeJSON(w, map[string]string{"body": cot})
+}
+
+func fragCotBody(s *uiServer, workflowID, runID string) string {
+	// The HTML face's posture: a failed dial leaves the client nil and
+	// the history fallback leg skips — the capture and transcript legs
+	// still serve the face. Answering "" here instead would blank the
+	// open box on a transient dial failure while the HTML face renders
+	// the fallback material.
+	var c client.Client
+	if cc, err := s.temporal(); err == nil {
+		c = cc
+	}
+	src := fmt.Sprintf("http://127.0.0.1:%d", s.cfg.Metrics.RelayPort)
+	return liveCotSectionWith(c, workflowID, runID, src)
+}
+
+// --- Models/Metrics/Keys JSON (data folded in ui_metrics.go / ui_keys.go) ---
+
+func (s *uiServer) fragModelsJSON(w http.ResponseWriter, req *http.Request) {
+	tf := jsonTimeframe(req)
+	entries := s.ledgerEntries()
+	// The label cells fold by the data clock (the newest entry's stamp) —
+	// a live clock drifts them across a second boundary and breaks payload
+	// determinism. The timeframe window bounds answer to the wall clock
+	// instead (tfWallAnchor): "24h" ends at the operator's now, and a
+	// custom since-date reads future against it, never against the newest
+	// entry's stamp.
+	now := time.Now()
+	if len(entries) > 0 {
+		now = entries[len(entries)-1].At
+	}
+	v := buildModelsViewTF(now, entries, s.currentPrices(), tf)
+	writeJSON(w, modelsBodyJSON{
+		Window:      v.Window,
+		ModelTable:  usageTableToJSON(v.ModelTable),
+		WorkerTable: usageTableToJSON(v.WorkerTable),
+		Tiles:       tilesToJSON(v.Tiles),
+	})
+}
+
+type modelsBodyJSON struct {
+	Window      string             `json:"window"`
+	ModelTable  usageTableJSON     `json:"modelTable"`
+	WorkerTable usageTableJSON     `json:"workerTable"`
+	Tiles       uiDerivedTilesJSON `json:"tiles"`
+}
+
+type usageTableJSON struct {
+	Head string                `json:"head"`
+	Rows []metricsUsageRowJSON `json:"rows"`
+}
+
+type metricsUsageRowJSON struct {
+	Key        string `json:"key"`
+	Src        string `json:"src"`
+	Consumer   string `json:"consumer"`
+	Calls      int64  `json:"calls"`
+	In         int64  `json:"in"`
+	Out        int64  `json:"out"`
+	CacheRead  int64  `json:"cacheRead"`
+	CacheWrite int64  `json:"cacheWrite"`
+	Runs       int    `json:"runs"`
+	Dev        int64  `json:"dev"`
+	Test       int64  `json:"test"`
+	Review     int64  `json:"review"`
+	HitPct     string `json:"hitPct"`
+	OK2xx      int64  `json:"ok2xx"`
+	R429       int64  `json:"r429"`
+	R4xx       int64  `json:"r4xx"`
+	R5xx       int64  `json:"r5xx"`
+	P50        string `json:"p50"`
+	P95        string `json:"p95"`
+	RPM        string `json:"rpm"`
+	Last       string `json:"last"`
+	Priced     bool   `json:"priced"`
+	Cost       string `json:"cost"`
+}
+
+type uiDerivedTilesJSON struct {
+	TokensPerRun    string `json:"tokensPerRun"`
+	TokensPerWorker string `json:"tokensPerWorker"`
+	DevLoop         string `json:"devLoop"`
+	TestLoop        string `json:"testLoop"`
+	Drift           string `json:"drift"`
+	RoundSpan       string `json:"roundSpan"`
+}
+
+func usageTableToJSON(t usageTable) usageTableJSON {
+	out := usageTableJSON{Head: t.Head, Rows: make([]metricsUsageRowJSON, 0, len(t.Rows))}
+	for _, r := range t.Rows {
+		out.Rows = append(out.Rows, metricsUsageRowToJSON(r))
+	}
+	return out
+}
+
+func metricsUsageRowToJSON(r metricsUsageRow) metricsUsageRowJSON {
+	return metricsUsageRowJSON{
+		Key: r.Key, Src: r.Src, Consumer: r.Consumer,
+		Calls: r.Calls, In: r.In, Out: r.Out,
+		CacheRead: r.CacheRead, CacheWrite: r.CacheWrite,
+		Runs: r.Runs, Dev: r.Dev, Test: r.Test, Review: r.Review,
+		HitPct: r.HitPct, OK2xx: r.OK2xx, R429: r.R429, R4xx: r.R4xx, R5xx: r.R5xx,
+		P50: r.P50, P95: r.P95, RPM: r.RPM, Last: r.Last,
+		Priced: r.Priced, Cost: fmtUSD(r.Cost),
+	}
+}
+
+func tilesToJSON(t uiDerivedTiles) uiDerivedTilesJSON {
+	return uiDerivedTilesJSON{
+		TokensPerRun: t.TokensPerRun, TokensPerWorker: t.TokensPerWorker,
+		DevLoop: t.DevLoop, TestLoop: t.TestLoop, Drift: t.Drift, RoundSpan: t.RoundSpan,
+	}
+}
+
+func (s *uiServer) fragMetricsJSON(w http.ResponseWriter, req *http.Request) {
+	tf := jsonTimeframe(req)
+	v := s.metricsViewTF(tf)
+	writeJSON(w, metricsBodyJSON{
+		Relay:    relayTotalsToJSON(v.Relay),
+		Sessions: sessionsToJSON(v.Sessions),
+		WalkErr:  v.WalkErr,
+		Managed:  managedToJSON(v.Managed),
+	})
+}
+
+type metricsBodyJSON struct {
+	Relay    relayTotalsJSON     `json:"relay"`
+	Sessions []queueSessionsJSON `json:"sessions"`
+	WalkErr  string              `json:"walkErr"`
+	Managed  *managedJSON        `json:"managed"`
+}
+
+type relayTotalsJSON struct {
+	Calls  int64                   `json:"calls"`
+	Hour   int64                   `json:"hour"`
+	Errors int64                   `json:"errors"`
+	In     int64                   `json:"in"`
+	Out    int64                   `json:"out"`
+	Window string                  `json:"window"`
+	Worker []relayWorkerTotalsJSON `json:"worker"`
+}
+
+type relayWorkerTotalsJSON struct {
+	Worker   string `json:"worker"`
+	Consumer string `json:"consumer"`
+	Calls    int64  `json:"calls"`
+	In       int64  `json:"in"`
+	Out      int64  `json:"out"`
+	Errors   int64  `json:"errors"`
+	Last     string `json:"last"`
+}
+
+type queueSessionsJSON struct {
+	Queue   string `json:"queue"`
+	Running int    `json:"running"`
+	Waiting int    `json:"waiting"`
+	Total   int    `json:"total"`
+}
+
+func relayTotalsToJSON(r relayTotals) relayTotalsJSON {
+	out := relayTotalsJSON{
+		Calls: r.Calls, Hour: r.Hour, Errors: r.Errors,
+		In: r.In, Out: r.Out, Window: r.Window,
+		Worker: make([]relayWorkerTotalsJSON, 0, len(r.Worker)),
+	}
+	for _, wr := range r.Worker {
+		out.Worker = append(out.Worker, relayWorkerTotalsJSON{
+			Worker: wr.Worker, Consumer: wr.Consumer, Calls: wr.Calls,
+			In: wr.In, Out: wr.Out, Errors: wr.Errors, Last: wr.Last,
+		})
+	}
+	return out
+}
+
+func sessionsToJSON(sessions []uiQueueSessions) []queueSessionsJSON {
+	out := make([]queueSessionsJSON, 0, len(sessions))
+	for _, qs := range sessions {
+		out = append(out, queueSessionsJSON{
+			Queue: qs.Queue, Running: qs.Running, Waiting: qs.Waiting, Total: qs.Total,
+		})
+	}
+	return out
+}
+
+type managedJSON struct {
+	Keys       []managedKeyJSON       `json:"keys"`
+	Seats      []managedSeatJSON      `json:"seats"`
+	SeatKeys   []managedSeatKeyJSON   `json:"seatKeys"`
+	SeatModels []managedSeatModelJSON `json:"seatModels"`
+}
+
+type managedKeyJSON struct {
+	Alias   string   `json:"alias"`
+	Status  string   `json:"status"`
+	Badge   string   `json:"badge"`
+	Calls   int64    `json:"calls"`
+	In      int64    `json:"in"`
+	Out     int64    `json:"out"`
+	Cost    string   `json:"cost"`
+	Workers []string `json:"workers"`
+}
+
+type managedSeatJSON struct {
+	Name  string `json:"name"`
+	Calls int64  `json:"calls"`
+	In    int64  `json:"in"`
+	Out   int64  `json:"out"`
+	Cost  string `json:"cost"`
+}
+
+// managedSeatKeyJSON / managedSeatModelJSON are the Seats section's two
+// breakdown folds — the per-bound-key distribution and the per-model
+// rows the initial render lays out beside the seat fold.
+type managedSeatKeyJSON struct {
+	Seat  string `json:"seat"`
+	Alias string `json:"alias"`
+	Calls int64  `json:"calls"`
+}
+
+type managedSeatModelJSON struct {
+	Seat  string `json:"seat"`
+	Model string `json:"model"`
+	Calls int64  `json:"calls"`
+	In    int64  `json:"in"`
+	Out   int64  `json:"out"`
+}
+
+func managedToJSON(m *uiManagedFold) *managedJSON {
+	if m == nil || (len(m.Keys) == 0 && len(m.Seats) == 0 && len(m.SeatKeys) == 0 && len(m.SeatModels) == 0) {
+		return nil
+	}
+	out := &managedJSON{}
+	for _, k := range m.Keys {
+		out.Keys = append(out.Keys, managedKeyJSON{
+			Alias: k.Alias, Status: k.Status, Badge: k.Badge,
+			Calls: k.Calls, In: k.In, Out: k.Out, Cost: k.Cost,
+			Workers: k.Workers,
+		})
+	}
+	for _, s := range m.Seats {
+		out.Seats = append(out.Seats, managedSeatJSON{
+			Name: s.Seat, Calls: s.Calls, In: s.In, Out: s.Out, Cost: s.Cost,
+		})
+	}
+	for _, sk := range m.SeatKeys {
+		out.SeatKeys = append(out.SeatKeys, managedSeatKeyJSON{
+			Seat: sk.Seat, Alias: sk.Alias, Calls: sk.Calls,
+		})
+	}
+	for _, sm := range m.SeatModels {
+		out.SeatModels = append(out.SeatModels, managedSeatModelJSON{
+			Seat: sm.Seat, Model: sm.Model, Calls: sm.Calls, In: sm.In, Out: sm.Out,
+		})
+	}
+	return out
+}
+
+func (s *uiServer) fragKeysJSON(w http.ResponseWriter, req *http.Request) {
+	tf := jsonTimeframe(req)
+	writeJSON(w, s.keysViewJSON(tf))
+}
+
+type keysBodyJSON struct {
+	Overview   keysOverviewJSON `json:"overview"`
+	Stops      []keysStopJSON   `json:"stops"`
+	Rows       []keysRowJSON    `json:"rows"`
+	Seats      []keysSeatJSON   `json:"seats"`
+	Degraded   bool             `json:"degraded"`
+	StoreErr   string           `json:"storeErr"`
+	Locked     bool             `json:"locked"`
+	NoPassword bool             `json:"noPassword"`
+	NotWired   bool             `json:"notWired"`
+}
+
+type keysOverviewJSON struct {
+	Sections []keysSectionJSON `json:"sections"`
+	Stopped  int               `json:"stopped"`
+}
+
+type keysSectionJSON struct {
+	Wire     string        `json:"wire"`
+	Dev      keysClassJSON `json:"dev"`
+	Reviewer keysClassJSON `json:"reviewer"`
+}
+
+type keysClassJSON struct {
+	Class      string `json:"class"`
+	Model      string `json:"model"`
+	Badge      string `json:"badge"`
+	Fallback   bool   `json:"fallback"`
+	Eligible   int    `json:"eligible"`
+	Dry        int    `json:"dry"`
+	Expired    int    `json:"expired"`
+	Waiting    int    `json:"waiting"`
+	WaitingTip string `json:"waitingTip"`
+}
+
+type keysStopJSON struct {
+	Wire     string `json:"wire"`
+	Worker   string `json:"worker"`
+	Priority int    `json:"priority"`
+	Reason   string `json:"reason"`
+	At       string `json:"at"`
+}
+
+type keysRowJSON struct {
+	Alias            string   `json:"alias"`
+	Wire             string   `json:"wire"`
+	Class            string   `json:"class"`
+	Host             string   `json:"host"`
+	Models           string   `json:"models"`
+	KeyMasked        string   `json:"keyMasked"`
+	Tier             int      `json:"tier"`
+	CapWorkers       string   `json:"capWorkers"`
+	CapRuns          string   `json:"capRuns"`
+	QuotaWindowType  string   `json:"quotaWindowType"`
+	QuotaUsedPercent string   `json:"quotaUsedPercent"`
+	QuotaReset       string   `json:"quotaReset"`
+	QuotaNext        string   `json:"quotaNext"`
+	Enabled          bool     `json:"enabled"`
+	Status           string   `json:"status"`
+	Note             string   `json:"note"`
+	Badge            string   `json:"badge"`
+	Workers          []string `json:"workers"`
+	Seats            []string `json:"seats"`
+	HoldCount        int      `json:"holdCount"`
+	Holding          []string `json:"holding"`
+	Calls            int64    `json:"calls"`
+	In               int64    `json:"in"`
+	Out              int64    `json:"out"`
+	Cost             string   `json:"cost"`
+}
+
+type keysSeatJSON struct {
+	Name       string `json:"name"`
+	HasSecret  bool   `json:"hasSecret"`
+	BoundAlias string `json:"boundAlias"`
+	BoundState string `json:"boundState"`
+	Priority   int    `json:"priority"`
+	Enabled    bool   `json:"enabled"`
+	Calls      int64  `json:"calls"`
+	In         int64  `json:"in"`
+	Out        int64  `json:"out"`
+	Cost       string `json:"cost"`
+}
+
+func keysOverviewToJSON(o uiPoolOverview) keysOverviewJSON {
+	out := keysOverviewJSON{Stopped: o.Stopped}
+	for _, sec := range o.Sections {
+		out.Sections = append(out.Sections, keysSectionJSON{
+			Wire: sec.Wire,
+			Dev: keysClassJSON{Class: sec.Dev.Class, Model: sec.Dev.Model, Badge: sec.Dev.Badge,
+				Fallback: sec.Dev.Fallback, Eligible: sec.Dev.Eligible, Dry: sec.Dev.Dry,
+				Expired: sec.Dev.Expired, Waiting: sec.Dev.Waiting, WaitingTip: sec.Dev.WaitingTip},
+			Reviewer: keysClassJSON{Class: sec.Reviewer.Class, Model: sec.Reviewer.Model, Badge: sec.Reviewer.Badge,
+				Fallback: sec.Reviewer.Fallback, Eligible: sec.Reviewer.Eligible, Dry: sec.Reviewer.Dry,
+				Expired: sec.Reviewer.Expired, Waiting: sec.Reviewer.Waiting, WaitingTip: sec.Reviewer.WaitingTip},
+		})
+	}
+	return out
+}
+
+func keysStopsToJSON(stops []uiStopRow) []keysStopJSON {
+	out := make([]keysStopJSON, 0, len(stops))
+	for _, st := range stops {
+		out = append(out, keysStopJSON{
+			Wire: st.Wire, Worker: st.Worker, Priority: st.Priority, Reason: st.Reason, At: st.At,
+		})
+	}
+	return out
+}
+
+func keysRowsToJSON(rows []uiKeyRow) []keysRowJSON {
+	out := make([]keysRowJSON, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, keysRowJSON{
+			Alias: r.Alias, Wire: r.Wire, Class: r.Class, Host: r.Host, Models: r.Models,
+			KeyMasked: r.KeyMasked, Tier: r.Tier, CapWorkers: r.CapWorkers, CapRuns: r.CapRuns,
+			QuotaWindowType: r.QuotaWindowType, QuotaUsedPercent: r.QuotaUsedPercent,
+			QuotaReset: r.QuotaReset, QuotaNext: r.QuotaNext, Enabled: r.Enabled,
+			Status: r.Status, Note: r.Note, Badge: r.Badge, Workers: r.Workers, Seats: r.Seats,
+			HoldCount: r.HoldCount, Holding: r.Holding,
+			Calls: r.Calls, In: r.In, Out: r.Out, Cost: r.Cost,
+		})
+	}
+	return out
+}
+
+func keysSeatsToJSON(seats []uiSeatRow) []keysSeatJSON {
+	out := make([]keysSeatJSON, 0, len(seats))
+	for _, s := range seats {
+		out = append(out, keysSeatJSON{
+			Name: s.Name, HasSecret: s.HasSecret, BoundAlias: s.BoundAlias,
+			BoundState: s.BoundState, Priority: s.Priority, Enabled: s.Enabled,
+			Calls: s.Calls, In: s.In, Out: s.Out, Cost: s.Cost,
+		})
+	}
+	return out
+}
+
 // uiChrome is the shell data every page carries: the active nav tab, the
 // document title, the serving build's version tag (the operator can tell
 // which binary a page came from), and the stale-binary banner text —
@@ -393,13 +1151,33 @@ func badgeClass(status string) string {
 }
 
 // clockOrDate renders a timestamp for the tables: today's rows show the
-// wall clock, older ones the date.
+// wall clock, older ones the date. The recent face's reference is the
+// render moment itself, so call sites whose payload must fold
+// byte-identical across polls render through clockOrDateRef with a data
+// stamp instead.
 func clockOrDate(t time.Time) string {
 	if t.IsZero() {
 		return "-"
 	}
 	t = t.Local()
 	if time.Since(t) < 24*time.Hour {
+		return t.Format("15:04:05")
+	}
+	return t.Format("2006-01-02 15:04")
+}
+
+// clockOrDateRef is clockOrDate with the recent face's reference made
+// explicit: within a day of ref renders the time-of-day face, older the
+// date. A zero ref — no data stamp to be recent against, or a face that
+// must read absolute regardless — always renders the date, so a payload
+// never flips format as a wall-clock instant passes. clockOrDate's faces
+// are these faces with ref = time.Now().
+func clockOrDateRef(t, ref time.Time) string {
+	if t.IsZero() {
+		return "-"
+	}
+	t = t.Local()
+	if !ref.IsZero() && ref.Sub(t) < 24*time.Hour {
 		return t.Format("15:04:05")
 	}
 	return t.Format("2006-01-02 15:04")
@@ -422,6 +1200,23 @@ func relTime(t time.Time, now time.Time) string {
 	default:
 		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
 	}
+}
+
+// statusAgeCell renders a worker status file's age against the
+// snapshot's data-derived clock (the feed's newest stamp) rather than the
+// wall clock, keeping the collected format — payload determinism holds
+// for identical inputs even across a second boundary. Zero renders the
+// empty face (no cell); a stamp ahead of the clock clamps to zero rather
+// than render a negative age.
+func statusAgeCell(at, now time.Time) string {
+	if at.IsZero() {
+		return ""
+	}
+	d := now.Sub(at)
+	if d < 0 {
+		d = 0
+	}
+	return d.Round(time.Second).String() + " ago"
 }
 
 // uiSnapshot is one pass over the host's queues: the runs feed every view
@@ -458,6 +1253,13 @@ type uiRunRow struct {
 	LastCoT string
 
 	startedAt time.Time
+	// stampedAt (the row's last-activity stamp: close time, ledger fold,
+	// or attribute) and cotAt (the attribute alone) feed the relative
+	// cells; snapshot renders them off the feed's own newest stamp so two
+	// passes over identical data render identical strings. Templates and
+	// JSON never see the raw stamps.
+	stampedAt time.Time
+	cotAt     time.Time
 }
 
 // uiWork is one in-flight round on a worker's queue.
@@ -582,6 +1384,12 @@ func (s *uiServer) hostQueues(rows []workerRow) []string {
 // Workers and Runs renderers need. Failures degrade per piece: a failed
 // queue walk notes WalkErr and keeps the rest; a worker with no probe
 // target shows n/a; a run without a decodable input renders empty labels.
+// snapshot is one pass over the host's queues and workers. The relative
+// cells render off the feed's own newest stamp (close times, ledger folds,
+// activity attributes) rather than a live clock, so two passes over
+// identical data render identical payloads — the same rule the Models
+// face's JSON folds by; a feed with no stamps at all renders no relative
+// cell, so its clock never reaches a payload.
 func (s *uiServer) snapshot() uiSnapshot {
 	snap := uiSnapshot{Generated: time.Now()}
 	rows := collectWorkerRows()
@@ -589,6 +1397,7 @@ func (s *uiServer) snapshot() uiSnapshot {
 	snap.Queues = queues
 
 	byQueue := map[string][]uiRunRow{}
+	var newest time.Time // the feed's own newest activity stamp
 	if c, err := s.temporal(); err != nil {
 		snap.WalkErr = err.Error()
 	} else {
@@ -618,7 +1427,6 @@ func (s *uiServer) snapshot() uiSnapshot {
 					Issue:      in.IssueID,
 					Repo:       in.RepoPath,
 					Queue:      q,
-					Started:    clockOrDate(info.GetStartTime().AsTime()),
 				}
 				row.startedAt = info.GetStartTime().AsTime()
 				// A closed row's Activity is its close time. A running row's
@@ -630,22 +1438,56 @@ func (s *uiServer) snapshot() uiSnapshot {
 				// transcript the attribute follows. The newer of the two
 				// wins, and the cell never regresses across a poll. With
 				// neither (no relay, no upsert yet) the zero time renders
-				// the dash — never a fabricated stamp.
+				// the dash — never a fabricated stamp. The stamps render
+				// after the walk, off the feed's own newest (determinism).
 				if closed := info.GetCloseTime(); closed.IsValid() {
-					row.LastAt = relTime(closed.AsTime(), snap.Generated)
+					row.stampedAt = closed.AsTime()
 				} else {
 					at := newestLedgerAt(ledger, row.WorkflowID)
 					if vis.LastAt.After(at) {
 						at = vis.LastAt
 					}
-					row.LastAt = relTime(at, snap.Generated)
+					row.stampedAt = at
+				}
+				row.cotAt = vis.LastAt
+				if row.stampedAt.After(newest) {
+					newest = row.stampedAt
+				}
+				if row.cotAt.After(newest) {
+					newest = row.cotAt
 				}
 				row.Badge = badgeClass(row.Status)
-				row.LastCoT = relTime(vis.LastAt, snap.Generated)
 				snap.Rows = append(snap.Rows, row)
 				byQueue[q] = append(byQueue[q], row)
 			}
 		}
+	}
+	// The workers' status-file stamps join the feed's newest-activity
+	// fold: the status age cell derives from the same data-derived clock
+	// the relative feed cells render off, so two passes over identical
+	// data fold identical payloads (the Models face's rule). A fresh
+	// status file is itself data — its stamp is the newest thing a
+	// heartbeat-only host holds.
+	for _, r := range rows {
+		if r.statusAt.After(newest) {
+			newest = r.statusAt
+		}
+	}
+	if !newest.IsZero() {
+		snap.Generated = newest
+	}
+	// The runs rows' faces render here, off the feed's own stamps: the
+	// relative cells off the generated clock (relTime), Started off the
+	// same newest stamp (clockOrDateRef) — a wall-anchored recent face
+	// flips to the date the moment a stamp ages past its day, moving
+	// bytes in a payload two identical-input fetches must render
+	// identically. startedAt folds into no clock, so a ref behind a
+	// row's start reads the negative age as recent — the freshest thing
+	// the feed holds, the face the wall anchor gave it.
+	for i := range snap.Rows {
+		snap.Rows[i].Started = clockOrDateRef(snap.Rows[i].startedAt, newest)
+		snap.Rows[i].LastAt = relTime(snap.Rows[i].stampedAt, snap.Generated)
+		snap.Rows[i].LastCoT = relTime(snap.Rows[i].cotAt, snap.Generated)
 	}
 	sort.SliceStable(snap.Rows, func(i, j int) bool {
 		return snap.Rows[i].startedAt.After(snap.Rows[j].startedAt)
@@ -669,8 +1511,15 @@ func (s *uiServer) snapshot() uiSnapshot {
 			SlotsBusy: r.SlotsBusy,
 			SlotsFull: r.SlotsTotal,
 			Waiting:   r.RoundsWaiting,
-			StatusAge: r.StatusAge,
 			HasConf:   recordedConfigPath(r.Name) != "",
+		}
+		// The fresh-file age renders off the snapshot's data-derived
+		// clock (statusAgeCell); "stale" and the no-file faces keep the
+		// collect pass's static words.
+		if !r.statusAt.IsZero() {
+			card.StatusAge = statusAgeCell(r.statusAt, snap.Generated)
+		} else {
+			card.StatusAge = r.StatusAge
 		}
 		if card.Queue == "" {
 			if conf := recordedConfigPath(r.Name); conf != "" {
@@ -754,6 +1603,10 @@ func (s *uiServer) pageWorkers(w http.ResponseWriter, req *http.Request) {
 
 // fragWorkers is the workers view's polled region: the cards alone.
 func (s *uiServer) fragWorkers(w http.ResponseWriter, req *http.Request) {
+	if acceptsJSON(req) {
+		s.fragWorkersJSON(w, req)
+		return
+	}
 	snap := s.snapshot()
 	s.renderFrag(w, req, "frag_workers", snap)
 }
@@ -780,6 +1633,10 @@ func (s *uiServer) pageRuns(w http.ResponseWriter, req *http.Request) {
 // fragRuns is the runs view's polled region: the table body alone, so the
 // filter selects are never swapped out from under the operator's cursor.
 func (s *uiServer) fragRuns(w http.ResponseWriter, req *http.Request) {
+	if acceptsJSON(req) {
+		s.fragRunsJSON(w, req)
+		return
+	}
 	s.runsView(w, req, "frag_runs")
 }
 
@@ -936,19 +1793,29 @@ type uiRunDetail struct {
 	Usage       []uiUsage
 	TotalCost   string
 	// LedgerCost is the run's relay-ledger cost section (ui_metrics.go):
-	// per-model rows over the run's own ledger entries, priced models
-	// only. LedgerTotal is the rendered sum, or the dash when no prices
-	// are saved or the run has no priced keyed calls.
+	// per-model rows over the run's own ledger entries — priced models,
+	// plus any row a stored override lifts out of the dash. LedgerTotal
+	// is the rendered sum, or the dash when no prices are saved, the run
+	// has no priced keyed calls, and nothing is overridden.
 	LedgerCost  []uiRunModelCost
 	LedgerTotal string
-	TestFound   bool
-	TestPassed  bool
-	TestCommand string
-	TestExcerpt string
-	ReviewFound bool
-	ReviewVd    string
-	ReviewBadge string
-	ReviewBody  string
+	// OverrideRows is the override card's layout: every model the run's
+	// ledger knows, priced or not — item 4's edit adds a model's per-run
+	// cost even when the Models screen carries no rate for it, so the
+	// card cannot gate on the derived section's rows. Priced rows carry
+	// the effective figure (the override wins, the derived reference
+	// beneath); unpriced rows carry an empty input until the operator
+	// sets one. The card lives outside the polled region, so these rows
+	// ride the page render only.
+	OverrideRows []uiRunModelCost
+	TestFound    bool
+	TestPassed   bool
+	TestCommand  string
+	TestExcerpt  string
+	ReviewFound  bool
+	ReviewVd     string
+	ReviewBadge  string
+	ReviewBody   string
 	// LogTail is the run's captured task log, bounded to its tail, with
 	// the CLI's freshness line appended (taskLogTail) — the same material
 	// `wings log` prints, kept out of the page's first paint inside a
@@ -961,6 +1828,19 @@ type uiRunDetail struct {
 	// the roster line is ledger-derived and deterministic for a closed
 	// run the same way every other ledger fold on this page is.
 	GradeCard *uiGradeCard
+}
+
+// OverrideAny reports whether any of the override card's rows carries a
+// stored override — the run-level Restore button (item 4's one clear
+// action that deletes the run's override rows) renders only then.
+// Derived at render, like everything else on the card.
+func (d uiRunDetail) OverrideAny() bool {
+	for _, r := range d.OverrideRows {
+		if r.Overridden {
+			return true
+		}
+	}
+	return false
 }
 
 // uiGradeCard is the grade stamp's rendered face (the UI design ruling):
@@ -1121,7 +2001,14 @@ func (s *uiServer) detail(workflowID, runID string) (uiRunDetail, error) {
 	}
 	d.DependsOn = vis.DependsOn
 	start := info.GetStartTime().AsTime()
-	d.Started = clockOrDate(start)
+	// Both faces render absolute unconditionally (clockOrDateRef with no
+	// reference stamp) — the uiRunDetail contract ("Absolute times only",
+	// byte-identical across polls). No in-run stamp anchors the recent
+	// face without dropping the date: anchoring on the run's own
+	// endpoints folds a short old run (last.Sub(start) under a day) to
+	// time-of-day on both cells, its date unreadable; the wall anchor is
+	// what flipped the face mid-poll. The date face is the contract's.
+	d.Started = clockOrDateRef(start, time.Time{})
 	// The run-duration endpoints: the close time for a closed run, else
 	// the walk's last event time (the same face Last activity renders).
 	// Derived at render — an unchanged history renders an unchanged span,
@@ -1132,7 +2019,7 @@ func (s *uiServer) detail(workflowID, runID string) (uiRunDetail, error) {
 	} else {
 		last = vis.LastAt
 	}
-	d.LastAt = clockOrDate(last)
+	d.LastAt = clockOrDateRef(last, time.Time{})
 	if !last.IsZero() {
 		d.Duration = dur(last.Sub(start))
 	}
@@ -1325,9 +2212,22 @@ func (s *uiServer) detail(workflowID, runID string) (uiRunDetail, error) {
 	}
 	// The rounds table's total prices from the same ledger fold the
 	// section below renders — the dash until prices exist, never the
-	// CLI-reported sum (dash-hardening Q3).
-	d.LedgerCost, d.LedgerTotal = s.runLedgerCost(workflowID)
+	// CLI-reported sum (dash-hardening Q3). One fold feeds both faces:
+	// the derived cost section and the override card read the same
+	// per-model rows, so this 5s-polled page folds the run's ledger
+	// once per render, not once per face. The fold's override-read error
+	// is this page's error face — a dead override store must not read
+	// as a derived-figure face.
+	fold, err := s.runCostFold(workflowID)
+	if err != nil {
+		return d, err
+	}
+	d.LedgerCost, d.LedgerTotal = ledgerCostView(fold)
 	d.TotalCost = d.LedgerTotal
+	// The override card's layout: every model the run's ledger knows,
+	// priced or not — the hand-edit reaches a model with no saved prices
+	// too, so the card renders beyond the derived cost section's rows.
+	d.OverrideRows = fold
 	d.LogTail = taskLogTail(workflowID)
 	// The grade card, last: the stamp walk reaches into the derived grade
 	// run's histories, so it stays off the main loop's error path — a
@@ -1600,6 +2500,10 @@ func (s *uiServer) pageRun(w http.ResponseWriter, req *http.Request) {
 
 // fragRun is the detail page's polled body.
 func (s *uiServer) fragRun(w http.ResponseWriter, req *http.Request) {
+	if acceptsJSON(req) {
+		s.fragRunJSON(w, req)
+		return
+	}
 	s.runBody(w, req, "frag_run")
 }
 
@@ -1609,12 +2513,13 @@ func (s *uiServer) fragRun(w http.ResponseWriter, req *http.Request) {
 // run's round ordinal, the role and agent off the round state and its
 // ownership claim, the run prefix, the claim's start stamp) and Tail the
 // matching last-update line; both empty when the log holds no round of
-// this run — a frame would stamp nothing, and the box stays bare. Poll
-// arms the box's own refresh on the wrapper: the face is cheap now (two
-// HTTP GETs plus at most one file read — no history walk in the common
-// path), so an open box re-fetches every 5s and the arm is self-replacing;
-// the client holds the fetches while the box is closed (the foot script's
-// beforeRequest veto).
+// this run — a frame would stamp nothing, and the box stays bare. The
+// open box's refresh rides the run detail region's cot tab (the foot
+// script's JSON poll, held while the details is closed): its payload is
+// the single body text field the ruling pins, so a live poll slots into
+// the pre and the Head/Tail frame lines stay as the server rendered them
+// — a reload or a structural refresh of the run region re-renders them.
+// ID and Run name the addressed execution on the fragment's arm.
 type uiCot struct {
 	Err  string
 	Head string
@@ -1622,7 +2527,6 @@ type uiCot struct {
 	Body string
 	ID   string
 	Run  string
-	Poll bool
 }
 
 // fragCot serves the detail page's CoT box with the addressed execution's
@@ -1636,6 +2540,10 @@ type uiCot struct {
 // start (the log's newest round-start stamp standing in for a claim that
 // is lost or predates the field).
 func (s *uiServer) fragCot(w http.ResponseWriter, req *http.Request) {
+	if acceptsJSON(req) {
+		s.fragCotJSON(w, req)
+		return
+	}
 	id := req.PathValue("id")
 	run := req.PathValue("run")
 	if strings.ContainsAny(id, "'\\") {
@@ -1651,7 +2559,6 @@ func (s *uiServer) fragCot(w http.ResponseWriter, req *http.Request) {
 		ID:   id,
 		Run:  run,
 		Body: liveCotSectionWith(c, id, run, src),
-		Poll: true,
 	}
 	if path, err := activities.TaskLogPath(id); err == nil {
 		if data, rerr := os.ReadFile(path); rerr == nil {
@@ -1743,9 +2650,17 @@ type uiMetricsView struct {
 }
 
 // metricsView walks the host once and folds that walk into the view.
-func (s *uiServer) metricsView() uiMetricsView {
+func (s *uiServer) metricsView(tf string) uiMetricsView {
 	snap := s.snapshot()
+	entries := s.ledgerEntries()
+	// Derive the render clock from the data (the newest entry's stamp) —
+	// the same rule the Models face's JSON folds by — so two fetches with
+	// identical inputs fold identical window labels and last-hour counts;
+	// a live clock folds per-request and drifts across a second boundary.
 	now := snap.Generated
+	if len(entries) > 0 {
+		now = entries[len(entries)-1].At
+	}
 	sessions := make([]uiQueueSessions, 0, len(snap.Queues))
 	for _, q := range snap.Queues {
 		qs := uiQueueSessions{Queue: q}
@@ -1764,11 +2679,17 @@ func (s *uiServer) metricsView() uiMetricsView {
 		sessions = append(sessions, qs)
 	}
 	return uiMetricsView{
-		Relay:    foldRelayTotals(s.ledgerEntries(), now),
+		Relay:    foldRelayTotalsTF(entries, now, tf),
 		Sessions: sessions,
 		WalkErr:  snap.WalkErr,
-		Managed:  s.managedFold(),
+		Managed:  s.managedFoldTF(tf),
 	}
+}
+
+// metricsViewTF is the timeframe-aware face of metricsView, used by the
+// JSON endpoint. "" means the whole ledger window.
+func (s *uiServer) metricsViewTF(tf string) uiMetricsView {
+	return s.metricsView(tf)
 }
 
 // pageMetrics renders the metrics view: the daemon's own aggregates —
@@ -1781,7 +2702,7 @@ func (s *uiServer) pageMetrics(w http.ResponseWriter, req *http.Request) {
 	s.render(w, http.StatusOK, "page_metrics", struct {
 		Chrome uiChrome
 		M      uiMetricsView
-	}{uiChromeFor("metrics", "wings — metrics"), s.metricsView()})
+	}{uiChromeFor("metrics", "wings — metrics"), s.metricsView(jsonTimeframe(req))})
 }
 
 // fragMetrics is the metrics view's polled region: everything below the
@@ -1789,7 +2710,11 @@ func (s *uiServer) pageMetrics(w http.ResponseWriter, req *http.Request) {
 // models/metrics screens' tick keeps the visible counters current (the
 // Models tab's fragment lives beside its page in ui_metrics.go).
 func (s *uiServer) fragMetrics(w http.ResponseWriter, req *http.Request) {
-	s.renderFrag(w, req, "frag_metrics", s.metricsView())
+	if acceptsJSON(req) {
+		s.fragMetricsJSON(w, req)
+		return
+	}
+	s.renderFrag(w, req, "frag_metrics", s.metricsView(jsonTimeframe(req)))
 }
 
 // uiWorkerOption is one New-Task worker choice.
