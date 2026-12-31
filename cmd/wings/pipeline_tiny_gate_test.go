@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/daedalus-garage/wings/internal/config"
-	"github.com/daedalus-garage/wings/internal/shrink"
 )
 
 // hugeInput is a task input whose biased-high estimate dwarfs its strict
@@ -18,20 +17,25 @@ const hugeInputLen = 40000
 
 func hugeInput() string { return strings.Repeat("a", hugeInputLen) }
 
-// TestTinyInputGateShipsShrunkText pins the gate's pass path: an
-// under-cap input comes back as the shrunken text — never the original —
-// since the shrunken text is what the workflow embeds.
-func TestTinyInputGateShipsShrunkText(t *testing.T) {
+// TestTinyInputGateShipsRawText pins the gate's pass path since the
+// no-cropping ruling: an under-cap input comes back byte-identical — the
+// raw prompt is what the workflow embeds, with no rewriting pass in the
+// gate's way (the gate meters, it never minifies).
+func TestTinyInputGateShipsRawText(t *testing.T) {
 	in := "In order to fix the parser, utilize the harness. Do not skip the suite."
 	got, err := tinyInputGate(in, config.Config{})
 	if err != nil {
 		t.Fatalf("tinyInputGate: %v", err)
 	}
-	if got != shrink.Task(in) {
-		t.Errorf("tinyInputGate = %q, want the shrunk text %q", got, shrink.Task(in))
+	if got != in {
+		t.Errorf("tinyInputGate = %q, want the raw prompt %q unchanged", got, in)
 	}
-	if got == in {
-		t.Error("tinyInputGate returned the original input, want the shrunk text the workflow embeds")
+
+	// A structurally awkward prompt rides equally untouched: only the
+	// caps refuse, nothing normalizes.
+	noisy := "  IN ORDER to fix the parser!!\n\nutilize the harness.\tDo not skip the suite.\n"
+	if got, err := tinyInputGate(noisy, config.Config{}); err != nil || got != noisy {
+		t.Errorf("tinyInputGate = %q (%v), want the raw prompt byte-identical", got, err)
 	}
 }
 

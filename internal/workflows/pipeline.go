@@ -134,8 +134,8 @@ type PipelineInput struct {
 	// frozen at start like every other input field. The worktree creation
 	// writes it into the git-excluded scratch file (<worktree>/.dh/task.md)
 	// every jailed round can re-read when its own prompt no longer carries
-	// the task (the shrink and context-window gates trim Prompt from later
-	// rounds; the file is the submit-time snapshot and never changes
+	// the task (later rounds run on smaller staged windows; the file is
+	// the submit-time snapshot and never changes
 	// mid-run). Empty — a run without the flag, the dashboard's form, or a
 	// run whose input predates the field — writes nothing.
 	LabyrinthTaskText string

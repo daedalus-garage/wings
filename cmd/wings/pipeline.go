@@ -204,51 +204,47 @@ func resolveFolderGrants(flagFolders []string, taskFile string) ([]string, error
 	return out, nil
 }
 
-// tinyInputGate applies the tiny flow's input diet to a run's task input
-// before anything is submitted: the shrink pass first (internal/shrink —
-// structural collapse, prose minification, extractive trimming, gated by
-// the caveman invariants), then the token ceiling measured on the shrunk
-// text that would actually ship in the prompt. Both the run and continue
-// paths route through it — on a continue the prompt is the task input the
-// workflow re-plans from. The count is the max of the strict o200k_base
-// count and the biased-high chars/4 estimate — the estimator class pi's
-// own prompt sizing uses — so the gate cannot under-count against the
-// arithmetic that governs the wire budget. Over the cap the run never
-// starts — no Temporal workflow, no worktree, no worker round — and the
-// error asks the operator to split the task.
+// tinyInputGate gates a run's task input for the tiny flow before anything
+// is submitted: the token ceiling is measured on the raw prompt — the text
+// that actually ships (tiny rounds take the raw task input, per the
+// 2026-12-31 no-cropping ruling; the old shrink diet is gone). Both the
+// run and continue paths route through it — on a continue the prompt is
+// the task input the workflow re-plans from. The count is the max of the
+// strict o200k_base count and the biased-high chars/4 estimate — the
+// estimator class pi's own prompt sizing uses — so the gate cannot
+// under-count against the arithmetic that governs the wire budget. Over
+// the cap the run never starts — no Temporal workflow, no worktree, no
+// worker round — and the error asks the operator to split the task. The
+// gate refuses, never crops.
 //
-// The biased-high estimate also runs first, on the raw input, as an
-// instant refusal: the strict counter's BPE merge is quadratic in a
-// single unbroken word, so letting it near an oversized blob (a base64
-// wall, a minified one-liner) would hang the submit for minutes on the
-// exact input class the gate exists to reject. The trade: an input whose
-// raw estimate is already over the cap is refused before the shrink can
-// rescue it — the shrink's headroom applies within the estimate cap — and
-// an estimate at/below the cap bounds the strict counter's input to
-// ~4×cap characters, sub-second worst case.
+// The biased-high estimate runs first as an instant refusal: the strict
+// counter's BPE merge is quadratic in a single unbroken word, so letting
+// it near an oversized blob (a base64 wall, a minified one-liner) would
+// hang the submit for minutes on the exact input class the gate exists to
+// reject. An estimate at/below the cap bounds the strict counter's input
+// to ~4×cap characters, sub-second worst case.
 func tinyInputGate(prompt string, cfg config.Config) (string, error) {
 	limit := cfg.Tiny.MaxInputTokensOrDefault()
 	if est := shrink.Estimate(prompt); est > limit {
 		return "", tinyOverCapErr(est, limit)
 	}
-	shrunk := shrink.Task(prompt)
-	n, err := shrink.Count(shrunk)
+	n, err := shrink.Count(prompt)
 	if err != nil {
 		return "", fmt.Errorf("count tiny input: %w", err)
 	}
-	if est := shrink.Estimate(shrunk); est > n {
+	if est := shrink.Estimate(prompt); est > n {
 		n = est
 	}
 	if n <= limit {
-		return shrunk, nil
+		return prompt, nil
 	}
 	return "", tinyOverCapErr(n, limit)
 }
 
 // tinyOverCapErr is the gate's one refusal diagnostic. n is the gate count
 // that lost to limit — the raw input's biased-high estimate when the early
-// arm refused, max(strict o200k count, estimate) of the shrunk text when
-// the post-shrink arm did.
+// arm refused, max(strict o200k count, estimate) of the raw input when the
+// counting arm did.
 func tinyOverCapErr(n, limit int) error {
 	return fmt.Errorf(
 		"tiny input too large: %d tokens against the %d-token tiny cap — split the work into a smaller task or pass smaller context (-f a smaller file), or raise tiny.max_input_tokens in the config",

@@ -153,11 +153,6 @@ type RoundAttribution struct {
 	SessionID  string    `json:"session_id,omitempty"`
 }
 
-// roundClaimCap bounds the claims one record keeps; past it the oldest
-// claim (by start) is dropped. Every face matches the round in flight or
-// the loop's own round, so stale claims serve nothing.
-const roundClaimCap = 16
-
 // readSessionState loads the worktree's session record, arbitrating the
 // file-name collision the path slug can produce (recordSession's rule: the
 // stored path arbitrates, and a collision restarts the record). Records
@@ -475,15 +470,8 @@ func claimRound(ctx context.Context, worktree, agent string, role SessionRole, s
 			Started:    time.Now(),
 			SessionID:  sessionID,
 		})
-		if len(run.Rounds) > roundClaimCap {
-			oldest := 0
-			for i, r := range run.Rounds {
-				if r.Started.Before(run.Rounds[oldest].Started) {
-					oldest = i
-				}
-			}
-			run.Rounds = append(run.Rounds[:oldest], run.Rounds[oldest+1:]...)
-		}
+		// Every claim is kept — no eviction, per the 2026-12-31
+		// no-cropping ruling: agent/role attribution records ride whole.
 		st.Runs[runID] = run
 		return st
 	})

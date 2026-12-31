@@ -229,14 +229,7 @@ func runSelfTest(ctx context.Context, worktreePath, wiredCmd string) (SelfTestRe
 		}
 	}
 	res.Passed = err == nil || isWaitDelay(err)
-	// The over-budget marker names the record a jailed round can read —
-	// the worktree dump when it landed, the task log only as the failed-
-	// dump fallback (RunTestSuiteActivity's fullLogPath selection).
-	fullLogPath := res.LogPath
-	if res.DumpPath != "" {
-		fullLogPath = res.DumpPath
-	}
-	res.Output = boundedOutput(fullLogPath, out.String())
+	res.Output = out.String()
 	return res, nil
 }
 

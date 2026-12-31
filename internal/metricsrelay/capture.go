@@ -20,24 +20,12 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
 )
-
-// contentCap bounds each captured side of one round's record — the
-// per-entry byte bound the content-bearing entries forced (the ledger's
-// entry-count ring alone cannot bound content). Sized to the largest
-// plausible single round: a full-window conversation plus its answer stays
-// two orders of magnitude under it.
-const contentCap = 1 << 20
-
-// captureCap bounds how many rounds the capture tracks; past it the oldest
-// round's record is evicted — plain eviction, the ring's own rule.
-const captureCap = 2048
 
 // captureKey is one jailed round's attribution: the parts the synthetic
 // attribution key encodes, split by the relay's parse. Run is the
@@ -49,8 +37,8 @@ type captureKey struct{ task, role, round, run string }
 // body of the round's latest filed provider call (the empty-response guard
 // may leave an earlier, text-bearing one standing); Response is the
 // assistant text extracted from that call's stream — the material `-cot`
-// renders. A capture that hit its byte cap says so inline (the truncation
-// marker), never silently.
+// renders. Records ride whole: no truncation, per the 2026-12-31
+// no-cropping ruling.
 type CapturedRound struct {
 	At       time.Time `json:"at"`
 	Prompt   string    `json:"prompt,omitempty"`
@@ -71,7 +59,8 @@ type Captures struct {
 }
 
 // Put records one round's capture. An existing record for the round is
-// replaced, not appended; rounds past captureCap evict oldest-first. One
+// replaced, not appended; every captured round is kept — no eviction, per
+// the 2026-12-31 no-cropping ruling. One
 // guard bends last-write-wins: an empty Response never replaces a stored
 // text-bearing one, and a wired store takes the write-through — memory
 // and the relay_captures table move together under the same lock, with
@@ -109,10 +98,6 @@ func (c *Captures) Put(task, role, round, run string, cr CapturedRound) {
 		}
 		c.m[k] = cr
 		c.order = append(c.order, k)
-		if len(c.order) > captureCap {
-			delete(c.m, c.order[0])
-			c.order = c.order[1:]
-		}
 	} else {
 		c.m[k] = cr
 	}
@@ -287,56 +272,39 @@ func (r *Relay) serveCapture(w http.ResponseWriter, req *http.Request) {
 	json.NewEncoder(w).Encode(cr)
 }
 
-// cappedBuffer is an io.Writer that keeps its first cap bytes and discards
-// the rest, remembering that it did — the tee must never fail a forward
-// over capture bookkeeping, and a truncated capture must say so. The
-// mutex guards the buffer across goroutines: the in-flight overlay's
-// response buffer is written by the forward's tee while the capture
-// endpoints extract from it on their poll goroutines (the request side
-// rides the same guard — it is read at record time only, but the type
-// cannot know its writers).
-type cappedBuffer struct {
-	mu       sync.Mutex
-	buf      bytes.Buffer
-	cap      int
-	overflow bool
+// captureBuffer is an unbounded io.Writer accumulating everything written
+// to it — no cap, per the 2026-12-31 no-cropping ruling; a captured round
+// rides whole. The tee must never fail a forward over capture
+// bookkeeping, so Write always claims success. The mutex guards the
+// buffer across goroutines: the in-flight overlay's response buffer is
+// written by the forward's tee while the capture endpoints extract from
+// it on their poll goroutines (the request side rides the same guard —
+// it is read at record time only, but the type cannot know its writers).
+type captureBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
 }
 
-func newCappedBuffer(cap int) *cappedBuffer { return &cappedBuffer{cap: cap} }
+func newCaptureBuffer() *captureBuffer { return &captureBuffer{} }
 
-func (c *cappedBuffer) Write(p []byte) (int, error) {
+func (c *captureBuffer) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if room := c.cap - c.buf.Len(); room > 0 {
-		if len(p) > room {
-			c.buf.Write(p[:room])
-			c.overflow = true
-		} else {
-			c.buf.Write(p)
-		}
-	} else if len(p) > 0 {
-		c.overflow = true
-	}
-	return len(p), nil // always claim the full write: the tee never errors
+	return c.buf.Write(p)
 }
 
-// String renders the captured bytes, appending one truncation marker when
-// the cap bit — the reader can tell a bounded capture from a whole one.
-func (c *cappedBuffer) String() string {
+// String renders the captured bytes whole.
+func (c *captureBuffer) String() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	s := c.buf.String()
-	if c.overflow {
-		s += fmt.Sprintf("\n[wings: capture truncated at %d bytes]", c.cap)
-	}
-	return s
+	return c.buf.String()
 }
 
-// snapshot returns a copy of the captured bytes — no truncation marker,
-// the raw prefix the usage and extraction walks parse. The copy is what
+// snapshot returns a copy of the captured bytes — the raw body the usage
+// and extraction walks parse. The copy is what
 // makes a concurrent read safe: the underlying slice moves under a
 // writing tee.
-func (c *cappedBuffer) snapshot() []byte {
+func (c *captureBuffer) snapshot() []byte {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	out := make([]byte, c.buf.Len())

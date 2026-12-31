@@ -1,3 +1,9 @@
+// Package shrink counts and estimates o200k_base tokens — the meter the
+// tiny flow's input gate and the preflight prompt sizing read. Pure
+// measurement, no rewriting: tiny rounds take the raw task input whole
+// (the old input diet was removed by the 2026-12-31 no-cropping ruling),
+// and these counts only decide refusals and staged budgets — never a
+// transformation of content.
 package shrink
 
 import (
@@ -17,9 +23,8 @@ import (
 // https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken —
 // embedded so the strict counter never downloads at runtime. The file is
 // counted with the same ranks the tiny flow's target models are sized
-// against; it is a lossless meter only: nothing here removes content, the
-// shrink pass below does, and this count is how its "strictly smaller"
-// invariant is verified.
+// against; it is a lossless meter only: nothing here removes content, and
+// these counts are how the gates that read them refuse oversized input.
 //
 //go:embed o200k_base.tiktoken
 var o200kBaseRanks string
@@ -74,8 +79,8 @@ func encoder() (*tiktoken.Tiktoken, error) {
 }
 
 // Count returns the strict o200k_base token count of s — a real
-// mergeable-rank count, not an estimate, so "strictly smaller" in the
-// shrink gate means strictly fewer real tokens. Special-token strings
+// mergeable-rank count, not an estimate, so a gate reading it refuses on
+// exact arithmetic. Special-token strings
 // riding in the text are counted as ordinary content, never interpreted.
 func Count(s string) (int, error) {
 	e, err := encoder()

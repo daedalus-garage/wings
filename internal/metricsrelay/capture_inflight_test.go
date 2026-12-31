@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -444,14 +445,14 @@ func TestManagedProxyInflightCaptureOverlay(t *testing.T) {
 	}
 }
 
-// TestCappedBufferSnapshot pins the snapshot face the overlay reads: the
-// raw captured prefix with no truncation marker (String carries the
-// marker), a copy detached from the buffer — the buffer can keep growing
+// TestCaptureBufferSnapshot pins the snapshot face the overlay reads: the
+// raw captured bytes with no truncation marker (String renders the same
+// content), a copy detached from the buffer — the buffer can keep growing
 // under a concurrent tee without moving the returned slice — and an empty
 // buffer snapshots empty.
-func TestCappedBufferSnapshot(t *testing.T) {
-	c := newCappedBuffer(8)
-	c2 := newCappedBuffer(8)
+func TestCaptureBufferSnapshot(t *testing.T) {
+	c := newCaptureBuffer()
+	c2 := newCaptureBuffer()
 	c2.Write([]byte("short"))
 	if got := c.snapshot(); len(got) != 0 {
 		t.Errorf("an empty buffer snapshotted %q, want empty", got)
@@ -462,15 +463,15 @@ func TestCappedBufferSnapshot(t *testing.T) {
 		t.Errorf("snapshot = %q, want the captured bytes", got)
 	}
 	if got := c.String(); got != "short" {
-		t.Errorf("String = %q, want the same bytes unmarked under the cap", got)
+		t.Errorf("String = %q, want the same bytes the snapshot carried", got)
 	}
 
-	c.Write([]byte(" and overflow past the cap"))
-	if got := string(c.snapshot()); got != "short an" {
-		t.Errorf("snapshot = %q, want the 8-byte prefix", got)
+	c.Write([]byte(" and more — everything is kept, nothing is cut"))
+	if got := string(c.snapshot()); got != "short and more — everything is kept, nothing is cut" {
+		t.Errorf("snapshot = %q, want the whole accumulation (no cap discards)", got)
 	}
-	if got := c.String(); got == "short an" || len(got) <= 8 {
-		t.Errorf("String = %q, want the truncation marker past the cap", got)
+	if strings.Contains(c.String(), "[wings: capture truncated") {
+		t.Error("String carries a truncation marker; captures are unbounded and unmarked")
 	}
 
 	// The snapshot is a copy: scribbling on it leaves the buffer alone.
@@ -478,18 +479,18 @@ func TestCappedBufferSnapshot(t *testing.T) {
 	for i := range snap {
 		snap[i] = 'x'
 	}
-	if got := string(c.snapshot()); got != "short an" {
+	if got := string(c.snapshot()); got != "short and more — everything is kept, nothing is cut" {
 		t.Errorf("snapshot after scribbling = %q, want the buffer's own bytes unchanged", got)
 	}
 
 	// The buffer can keep growing under the tee's feet — reallocating its
 	// backing array — without moving an earlier snapshot's bytes.
 	earlier := c2.snapshot()
-	c2.Write([]byte(" an"))
+	c2.Write([]byte(" and grown"))
 	if got := string(earlier); got != "short" {
 		t.Errorf("the earlier snapshot moved under later writes: %q, want %q", got, "short")
 	}
-	if got := string(c2.snapshot()); got != "short an" {
-		t.Errorf("snapshot after growth = %q, want the grown prefix", got)
+	if got := string(c2.snapshot()); got != "short and grown" {
+		t.Errorf("snapshot after growth = %q, want the grown bytes whole", got)
 	}
 }

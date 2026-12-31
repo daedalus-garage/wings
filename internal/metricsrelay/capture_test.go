@@ -8,18 +8,19 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
 
-// TestCapturesRing pins the capture store's discipline: a record files
-// under its task/role/round/run key, a repeat Put replaces rather than
-// appends without refreshing the eviction order (last write wins,
-// oldest-insert evicts), the cap evicts oldest-first, and a key with no
-// per-round attribution — an empty task or round — files nothing. One run
-// value throughout: the run segment's key-splitting is
-// TestCapturesRunSplitsTheKey's.
-func TestCapturesRing(t *testing.T) {
+// TestCapturesKeepEveryRound pins the capture store's discipline since the
+// no-cropping ruling: a record files under its task/role/round/run key,
+// a repeat Put replaces rather than appends (last write wins), no insert
+// ever evicts another record — past any historical cap every round filed
+// stays answerable — and a key with no per-round attribution — an empty
+// task or round — files nothing. One run value throughout: the run
+// segment's key-splitting is TestCapturesRunSplitsTheKey's.
+func TestCapturesKeepEveryRound(t *testing.T) {
 	run := "run-ring"
 	var c Captures
 	if _, ok := c.Get("t1", "dev", "1", run); ok {
@@ -35,31 +36,27 @@ func TestCapturesRing(t *testing.T) {
 		t.Errorf("a different role answered for t1's record")
 	}
 
-	// Replacement: the same key's second write wins, and it must not
-	// refresh the eviction order — t0 is replaced below while the ring
-	// holds t1 and t0, so the insert that crosses the cap evicts t1 and
-	// the next one evicts t0 in its original position, never the record
-	// written most recently.
+	// Replacement: the same key's second write wins — and it replaces the
+	// record in place, never appending a second entry for one round.
 	c.Put("t0", "dev", "0", run, CapturedRound{Prompt: "old"})
 	c.Put("t0", "dev", "0", run, CapturedRound{Prompt: "new"})
-	for i := 1; i <= captureCap-2; i++ {
-		c.Put("t", "dev", strconv.Itoa(i), run, CapturedRound{})
-	}
-	c.Put("t", "dev", strconv.Itoa(captureCap-1), run, CapturedRound{})
-	if _, ok := c.Get("t1", "dev", "1", run); ok {
-		t.Fatalf("the oldest record survived the insert that crossed the cap")
-	}
 	if got, ok := c.Get("t0", "dev", "0", run); !ok || got.Prompt != "new" {
-		t.Fatalf("replaced record = (%+v, %v), want the last write still resident", got, ok)
+		t.Fatalf("replaced record = (%+v, %v), want the last write resident", got, ok)
 	}
-	// The next insert evicts t0's slot — its original position, proving
-	// the replacement did not buy it a fresh lease.
-	c.Put("t", "dev", strconv.Itoa(captureCap), run, CapturedRound{})
-	if _, ok := c.Get("t0", "dev", "0", run); ok {
-		t.Errorf("the replaced record survived past the cap; want oldest-insert eviction")
+
+	// No eviction: filling past the historical cap (2048) leaves every
+	// record standing — the very first round included.
+	const overflow = 2060
+	for i := 1; i <= overflow; i++ {
+		c.Put("t", "dev", strconv.Itoa(i), run, CapturedRound{Prompt: "round " + strconv.Itoa(i)})
 	}
-	if _, ok := c.Get("t", "dev", "1", run); !ok {
-		t.Errorf("the second-oldest record was evicted early")
+	for _, key := range []string{"1", "2", "1024", strconv.Itoa(overflow - 1), strconv.Itoa(overflow)} {
+		if got, ok := c.Get("t", "dev", key, run); !ok || got.Prompt != "round "+key {
+			t.Errorf("round %s did not survive: (%+v, %v) — records are kept, never evicted", key, got, ok)
+		}
+	}
+	if got, ok := c.Get("t1", "dev", "1", run); !ok || got.Prompt != "p1" {
+		t.Errorf("the store's very first record = (%+v, %v), want it standing past the fill", got, ok)
 	}
 
 	for _, key := range [][3]string{{"", "dev", "1"}, {"t1", "dev", ""}} {
@@ -354,13 +351,12 @@ func TestServeCaptureEndpoint(t *testing.T) {
 	}
 }
 
-// TestCappedBuffer pins the tee's sink: it keeps its first cap bytes,
-// discards the rest, always claims the full write (the tee must never fail
-// a forward over capture bookkeeping), and says so inline — exactly one
-// truncation marker, appended by String only when the cap bit set.
-func TestCappedBuffer(t *testing.T) {
-	t.Run("within the cap the bytes land whole", func(t *testing.T) {
-		c := newCappedBuffer(8)
+// TestCaptureBuffer pins the tee's sink since the no-cropping ruling: it
+// accumulates everything written to it — no cap, no truncation marker — and
+// always reports the bytes verbatim, so a captured round rides whole.
+func TestCaptureBuffer(t *testing.T) {
+	t.Run("writes land whole", func(t *testing.T) {
+		c := newCaptureBuffer()
 		if n, err := c.Write([]byte("hello")); n != 5 || err != nil {
 			t.Fatalf("Write = (%d, %v), want (5, nil)", n, err)
 		}
@@ -369,33 +365,28 @@ func TestCappedBuffer(t *testing.T) {
 		}
 	})
 
-	t.Run("overflow truncates and marks once", func(t *testing.T) {
-		c := newCappedBuffer(8)
+	t.Run("writes accumulate with nothing discarded", func(t *testing.T) {
+		c := newCaptureBuffer()
 		if n, _ := c.Write([]byte("1234567890")); n != 10 {
 			t.Fatalf("Write = %d, want the full length claimed", n)
 		}
 		c.Write([]byte("more"))
-		want := "12345678" + "\n[wings: capture truncated at 8 bytes]"
-		if got := c.String(); got != want {
-			t.Errorf("String = %q, want the first 8 bytes with one marker", got)
+		c.Write([]byte(" and still more — nothing is cut, no marker is appended"))
+		want := "1234567890" + "more" + " and still more — nothing is cut, no marker is appended"
+		got := c.String()
+		if got != want {
+			t.Errorf("String = %d bytes, want the full %d-byte accumulation verbatim", len(got), len(want))
+		}
+		if strings.Contains(got, "[wings: capture truncated") {
+			t.Error("String carries a truncation marker; captures are unbounded and unmarked")
 		}
 	})
 
-	t.Run("a write entirely past the cap only marks", func(t *testing.T) {
-		c := newCappedBuffer(4)
-		c.Write([]byte("abcd"))
-		c.Write([]byte("efghij"))
-		want := "abcd" + "\n[wings: capture truncated at 4 bytes]"
-		if got := c.String(); got != want {
-			t.Errorf("String = %q, want the untouched head with one marker", got)
-		}
-	})
-
-	t.Run("an empty write never sets the bit", func(t *testing.T) {
-		c := newCappedBuffer(4)
+	t.Run("an empty write leaves the buffer empty", func(t *testing.T) {
+		c := newCaptureBuffer()
 		c.Write(nil)
 		if got := c.String(); got != "" {
-			t.Errorf("String = %q, want empty with no marker", got)
+			t.Errorf("String = %q, want empty", got)
 		}
 	})
 }
@@ -542,6 +533,39 @@ func TestProxyCaptureTeesKeyedRounds(t *testing.T) {
 		}
 		if ledger.Len() != 1 {
 			t.Errorf("ledger holds %d entries, want the usage row beside the capture", ledger.Len())
+		}
+	})
+
+	t.Run("a prompt past the historical cap rides whole", func(t *testing.T) {
+		// The old contentCap bounded each captured side at 1 MiB with an
+		// inline truncation marker; since the no-cropping ruling the tee
+		// keeps everything, so a multi-megabyte prompt files byte-exact.
+		rec := &recorder{}
+		up := stubUpstream(rec, http.StatusOK, []byte(`{"choices":[{"message":{"content":"done"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
+		defer up.Close()
+
+		r, root := startRelay(t, &Ledger{}, NewRegistry(time.Minute))
+		registerRelay(t, root, "w", map[string]string{"openai": up.URL + "/v1"}, map[string]string{"openai": "sk-real"}, nil)
+
+		big := []byte(`{"model":"glm-4","messages":[{"role":"user","content":"` + strings.Repeat("a", 1<<20) + `"}` + `,{"role":"user","content":"end sentinel"}]}`)
+		h := http.Header{}
+		h.Set("Authorization", "Bearer task-wbig-role-dev-round-1-rk-"+testToken)
+		stagedURL := staged(root, "w", WireOpenAI, up.URL+"/v1")
+		if status, _ := postRelay(t, stagedURL+"/chat/completions", h, big); status != http.StatusOK {
+			t.Fatalf("status = %d, want the forward through", status)
+		}
+		cr, ok := r.captures.Get("wbig", "dev", "1", "")
+		if !ok {
+			t.Fatal("no capture filed for the keyed round")
+		}
+		if cr.Prompt != string(big) {
+			t.Errorf("capture prompt = %d bytes, want the whole %d-byte request verbatim", len(cr.Prompt), len(big))
+		}
+		if strings.Contains(cr.Prompt, "[wings: capture truncated") {
+			t.Error("the capture carries a truncation marker; captured prompts are unbounded")
+		}
+		if cr.Response != "done" {
+			t.Errorf("capture response = %q, want the assistant text off the reply", cr.Response)
 		}
 	})
 

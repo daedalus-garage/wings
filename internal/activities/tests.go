@@ -24,12 +24,9 @@ import (
 // TestResult reports the outcome of a native test run. A failing suite is
 // reported via Passed=false (not a system error) so the workflow can feed the
 // logs back to the agent. The complete output always reaches the run's task
-// log on the worker host before anything is bounded; Logs carries it complete
-// when it fits the transport, otherwise both ends plus a marker naming the
-// total size and the path of the complete record (the no-truncation contract
-// governs
-// wings's channels — Temporal caps its payloads regardless of what we
-// send, and an over-limit payload fails its own upload, TMPRL1103).
+// log on the worker host, and Logs carries it complete — no bounding, per
+// the 2026-12-31 no-cropping ruling (the no-truncation contract governs
+// wings's channels).
 // Command records the entrypoint that ran — declared, detected, or
 // AI-discovered — for visibility in history.
 type TestResult struct {
@@ -83,17 +80,18 @@ func RunNativeTestsActivity(ctx context.Context, worktreePath, agent string) (Te
 		return TestResult{}, fmt.Errorf("run tests (%s): %w", res.Command, err)
 	}
 	err = waitCommand(ctx, cmd)
-	// Task-log block before any bounding — same contract as
-	// RunTestSuiteActivity: the complete output reaches the record first.
-	logPath := appendTaskLog(ctx, fmt.Sprintf("native test run finished: %s", res.Command), out.String())
+	// Task-log block: the complete output reaches the record first, and
+	// rides whole from there — no bounding, per the 2026-12-31
+	// no-cropping ruling (same contract as RunTestSuiteActivity).
+	appendTaskLog(ctx, fmt.Sprintf("native test run finished: %s", res.Command), out.String())
 	if err != nil && !isWaitDelay(err) {
 		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
 			return TestResult{}, fmt.Errorf("run tests (%s): %w", res.Command, err)
 		}
-		res.Passed, res.Logs = false, boundedOutput(logPath, out.String())
+		res.Passed, res.Logs = false, out.String()
 		return res, nil
 	}
-	res.Passed, res.Logs = true, boundedOutput(logPath, out.String())
+	res.Passed, res.Logs = true, out.String()
 	return res, nil
 }
 
@@ -173,9 +171,9 @@ func shellQuote(s string) string {
 // `cd <worktree>` prefix, and it heartbeats throughout so a long suite
 // shows as alive rather than hung (and never trips anything but the
 // workflow's tests_timeout — the suite's runtime answers to that ceiling
-// alone). The combined output lands complete in the run's task log; what
-// returns in the result or error carries it bounded when it exceeds the
-// transport limit (see boundedOutput). Concurrent suites are bounded by
+// alone). The combined output lands complete in the run's task log and
+// rides whole in the result or error — no cropping, per the 2026-12-31
+// no-cropping ruling. Concurrent suites are bounded by
 // max_concurrent_tests; further suites queue on the semaphore, heartbeating
 // while they wait. A non-zero exit is a test failure (Passed=false) with
 // the output captured so far; any other error (e.g. the shell itself
@@ -243,8 +241,9 @@ func RunTestSuiteActivity(ctx context.Context, input TestRunInput) (TestResult, 
 	err = waitCommand(ctx, cmd)
 	logger.Info("Test suite finished", "Duration", time.Since(start).Round(time.Second))
 	// Task-log block: the full combined output — the full log is the
-	// point. The path feeds the transport-bound copies below.
-	logPath := appendTaskLog(ctx, fmt.Sprintf("test suite exited after %s: %s",
+	// point. The complete record rides Temporal whole; no bounding, per
+	// the 2026-12-31 no-cropping ruling.
+	appendTaskLog(ctx, fmt.Sprintf("test suite exited after %s: %s",
 		time.Since(start).Round(time.Second), command), out.String())
 	// Suite-output dump: the complete record also lands in the worktree,
 	// where the jailed tester, reviewer, and classifier can read it —
@@ -254,12 +253,11 @@ func RunTestSuiteActivity(ctx context.Context, input TestRunInput) (TestResult, 
 	// parking instead of routing. Best-effort as ever — a failed dump
 	// leaves DumpPath empty and the task log holding the complete record,
 	// and never changes the verdict.
-	fullLogPath := logPath
 	red := false
 	if err != nil && !isWaitDelay(err) {
 		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
 			return TestResult{}, fmt.Errorf("run tests (%s): %w: %s",
-				res.Command, err, boundedOutput(fullLogPath, out.String()))
+				res.Command, err, out.String())
 		}
 		red = true
 	}
@@ -270,7 +268,6 @@ func RunTestSuiteActivity(ctx context.Context, input TestRunInput) (TestResult, 
 	if dumpDir != "" {
 		if dumpPath := dumpSuiteOutput(ctx, input.WorktreePath, dumpDir, out.String()); dumpPath != "" {
 			res.DumpPath = dumpPath
-			fullLogPath = dumpPath
 		}
 		// Post-dump mirror (test_output.mirror), the same best-effort
 		// contract as the dump itself: a mirror failure leaves the task
@@ -285,11 +282,11 @@ func RunTestSuiteActivity(ctx context.Context, input TestRunInput) (TestResult, 
 		// A failing suite is a red round, not a system error — and the
 		// output captured before the failure is the point: the fix loop
 		// digests it.
-		res.Passed, res.Logs = false, boundedOutput(fullLogPath, out.String())
+		res.Passed, res.Logs = false, out.String()
 		res.Coverage = goTotalCoverage(ctx, profile)
 		return res, nil
 	}
-	res.Passed, res.Logs = true, boundedOutput(fullLogPath, out.String())
+	res.Passed, res.Logs = true, out.String()
 	res.Coverage = goTotalCoverage(ctx, profile)
 	return res, nil
 }
@@ -381,40 +378,6 @@ func excludeSuiteDirFromStatus(ctx context.Context, worktreePath, dir string) {
 		prefix = "\n"
 	}
 	f.WriteString(prefix + dir + "\n")
-}
-
-// testOutputTailLimit bounds suite output that travels through Temporal
-// payloads (activity results and errors — both are payloads under the same
-// server limits; an over-limit error fails its own upload with TMPRL1103,
-// 2026-09-27 nested-config incident). Sized well under any plausible server
-// blob-error limit (historically 2 MB).
-const testOutputTailLimit = 512 << 10 // 512 KiB
-
-// boundedOutput passes out through byte-identical when it fits the
-// transport limit; larger output keeps both ends — the first and last
-// testOutputTailLimit bytes with a marker line between them naming the
-// total size, the cut, and the path holding the complete record. A
-// tail-only keep lost the head, where a multi-package suite's failure
-// blocks live (packages complete before later packages' chatter, and the
-// summary trails last), starving every downstream round of the failure
-// inventory. Both ends still fit the budget: 2×testOutputTailLimit plus
-// the marker stays well under Temporal's payload cap. fullPath may be
-// empty (no full record exists); the marker then names the cut only. It
-// is the worktree dump path when a dump was written (readable by a
-// jailed agent), else the task-log path. The complete output always
-// reaches the task log before anything is bounded, so the no-truncation
-// contract holds — only what fits Temporal's payload cap changes.
-func boundedOutput(fullPath, out string) string {
-	if len(out) <= testOutputTailLimit {
-		return out
-	}
-	loc := ""
-	if fullPath != "" {
-		loc = "; full output: " + fullPath
-	}
-	marker := fmt.Sprintf("[wings: suite output exceeds the transport limit — %d bytes total; the middle is cut, the first and last %d bytes follow%s]\n",
-		len(out), testOutputTailLimit, loc)
-	return out[:testOutputTailLimit] + marker + out[len(out)-testOutputTailLimit:]
 }
 
 // goTotalCoverage reads the total statement coverage from a Go coverage

@@ -467,9 +467,10 @@ partway into a round. The grants ride every jailed round of the run —
 implementation, fix, rebuild, reviewer, and hands alike — on top of the
 per-round egress. A jailed round's death-face failure reason — the
 generic death wrap, its exhaustion twin, and the clean-exit api-error
-face — is only the ANSI-stripped final output line, capped at 300 bytes:
-no multi-line tail, no access-report banner, no escape bytes. The
-input-denied face keeps its own redacted multi-line diagnostic tail
+face — is only the ANSI-stripped final output line, whole whatever its
+length: no multi-line tail, no access-report banner, no escape bytes,
+and no cap (the 2026-12-31 no-cropping ruling removed the byte caps).
+The input-denied face keeps its own redacted whole-output diagnostic
 instead (credential values masked).
 
 **Package fetch through the relay.** `package_relay` stages

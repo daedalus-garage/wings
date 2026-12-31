@@ -333,8 +333,8 @@ func TestRunJailedReviewerActivityNoDeliverySalvage(t *testing.T) {
 	})
 }
 
-// rideEvent builds one turn-level hands frame (text, usage, tool_call — the
-// shapes the salvage truncation walks) for a scripted daemon ride.
+// rideEvent builds one turn-level hands frame (text, usage, tool_call —
+// the shapes the stranded-capture salvage walks) for a scripted daemon ride.
 func rideEvent(seq int, kind string, set func(*handsEvent)) serveEvent {
 	e := handsEvent{RoundID: "conv-2a8464029e36", Seq: seq, Kind: kind}
 	set(&e)
@@ -382,17 +382,15 @@ exit 0`)
 
 const degenerateTail = "lorem lorem lorem lorem lorem lorem lorem lorem lorem lorem "
 
-// TestRunJailedReviewerActivityNoDeliveryPreTail pins Item A end to end: a
-// no-delivery kill whose capture is coherent text followed by a usage frame
-// at the output ceiling and a degenerate clamp tail is truncated at the tail
-// onset before the verdict parse and the repair classify. The classify input
-// is exactly the pre-tail prose — the tail never reaches the endpoint — and
-// the round is judged from it.
-func TestRunJailedReviewerActivityNoDeliveryPreTail(t *testing.T) {
-	preTail := "the adder overflows on large inputs\nand the suite never covers the overflow path"
-
+// TestRunJailedReviewerActivityNoDeliveryCaptureRidesWhole pins Item A end
+// to end since the no-cropping ruling: a no-delivery kill whose capture is
+// coherent text followed by a usage frame at the output ceiling and a
+// degenerate clamp tail is salvaged whole — the last substantive text wins,
+// so the classify input and Comments are the stranded tail itself, never a
+// tail-onset truncation of it, and the round is judged from it.
+func TestRunJailedReviewerActivityNoDeliveryCaptureRidesWhole(t *testing.T) {
 	salvageReviewerRoundEvents(t,
-		rideText(1, preTail),
+		rideText(1, "the adder overflows on large inputs\nand the suite never covers the overflow path"),
 		rideUsage(2, 15114, handsDefaultMaxOutTokens),
 		rideText(3, degenerateTail),
 	)
@@ -404,7 +402,7 @@ func TestRunJailedReviewerActivityNoDeliveryPreTail(t *testing.T) {
 		t.Fatalf("RunJailedReviewerActivity: %v", err)
 	}
 	if res.Approved || res.NeedsMaintainer || res.Rebuild {
-		t.Errorf("verdict = %+v, want changes-requested from the truncated capture", res)
+		t.Errorf("verdict = %+v, want changes-requested from the whole capture", res)
 	}
 	if !res.NoVerdict {
 		t.Error("NoVerdict = false, want the flag kept — the salvage round counts against the verdictless strike budget")
@@ -412,14 +410,15 @@ func TestRunJailedReviewerActivityNoDeliveryPreTail(t *testing.T) {
 	if res.LikelyVerdict != "CHANGES_REQUESTED" || res.LikelyConfidence != 0.8 {
 		t.Errorf("annotation = %q %.2f, want the classify answer riding verbatim", res.LikelyVerdict, res.LikelyConfidence)
 	}
-	if res.Comments != preTail {
-		t.Errorf("Comments = %q, want the pre-tail prose only", res.Comments)
+	want := strings.TrimSpace(degenerateTail)
+	if res.Comments != want {
+		t.Errorf("Comments = %q, want the whole stranded capture (the clamp tail rides, nothing is cut)", res.Comments)
 	}
 	if got := cs.count(); got != 1 {
 		t.Errorf("decision endpoint dialed %d times, want 1", got)
 	}
-	if got := cs.last().state; got != preTail {
-		t.Errorf("classify input = %q, want the pre-tail prose with the clamped tail cut", got)
+	if got := cs.last().state; got != want {
+		t.Errorf("classify input = %q, want the whole stranded capture — the tail rides to the endpoint uncropped", got)
 	}
 	if res.SessionID != "" || (res.Usage != Usage{}) || res.Thinking != "" || res.DiffDigest != "" {
 		t.Errorf("synthetic fields = session %q usage %+v thinking %q digest %q, want all zero — no round ran to completion",
@@ -427,11 +426,13 @@ func TestRunJailedReviewerActivityNoDeliveryPreTail(t *testing.T) {
 	}
 }
 
-// TestRunJailedReviewerActivityNoDeliveryAllDegenerate pins the
-// all-degenerate capture: a clamp before any substantive text truncates to
-// nothing, so no salvage envelope is built, the fail-open park stands
-// unchanged, and no classify call is attempted.
-func TestRunJailedReviewerActivityNoDeliveryAllDegenerate(t *testing.T) {
+// TestRunJailedReviewerActivityNoDeliveryDegenerateTailSalvages pins that a
+// clamp opening before any substantive text no longer starves the salvage:
+// the degenerate clamp tail that follows is itself substantive text, so the
+// stranded capture is that tail whole — the salvage envelope is built, the
+// classify runs on it, and its verdict rides — instead of the bare kill the
+// old tail-onset truncation produced.
+func TestRunJailedReviewerActivityNoDeliveryDegenerateTailSalvages(t *testing.T) {
 	salvageReviewerRoundEvents(t,
 		rideUsage(1, 15114, handsDefaultMaxOutTokens),
 		rideText(2, degenerateTail),
@@ -439,27 +440,35 @@ func TestRunJailedReviewerActivityNoDeliveryAllDegenerate(t *testing.T) {
 	cs := newClassifyServer(t, "APPROVED", 0.99)
 	armVerdictRepair(t, cs, "")
 
-	_, err := RunJailedReviewerActivity(context.Background(), salvageReviewerInput(salvageReviewerWorktree(t)))
-	if !errors.Is(err, ErrAgentNoDelivery) {
-		t.Fatalf("error = %v, want ErrAgentNoDelivery preserved", err)
+	res, err := RunJailedReviewerActivity(context.Background(), salvageReviewerInput(salvageReviewerWorktree(t)))
+	if err != nil {
+		t.Fatalf("RunJailedReviewerActivity: %v — the stranded tail is a capture; the salvage must run", err)
 	}
-	if strings.Contains(err.Error(), noDeliveryCaptureBegin) {
-		t.Errorf("error %q carries a salvage envelope, want the bare kill", err.Error())
+	if !res.Approved {
+		t.Errorf("Approved = false with annotation %q %.2f, want the promotion (threshold met)", res.LikelyVerdict, res.LikelyConfidence)
 	}
-	if got := cs.count(); got != 0 {
-		t.Errorf("decision endpoint dialed %d times, want 0 — nothing to salvage", got)
+	if !res.NoVerdict {
+		t.Error("NoVerdict = false, want the flag kept — a repair-promoted round still counts against the strike budget")
+	}
+	if res.LikelyVerdict != "APPROVED" || res.LikelyConfidence != 0.99 {
+		t.Errorf("annotation = %q %.2f, want the classify answer riding verbatim", res.LikelyVerdict, res.LikelyConfidence)
+	}
+	if want := strings.TrimSpace(degenerateTail); res.Comments != want {
+		t.Errorf("Comments = %q, want the whole stranded tail", res.Comments)
+	}
+	if got := cs.count(); got != 1 {
+		t.Errorf("decision endpoint dialed %d times, want 1 — the degenerate tail is real capture", got)
 	}
 }
 
-// TestRunJailedReviewerActivityNoDeliveryMarkerAheadOfClamp pins that a
-// capture already ending in a bare marker keeps it ahead of the clamp:
-// parseReviewVerdict decides it with no endpoint call, and truncation never
-// widens the classified input.
-func TestRunJailedReviewerActivityNoDeliveryMarkerAheadOfClamp(t *testing.T) {
-	preTail := "the adder overflows on large inputs\n\nCHANGES_REQUESTED"
-
+// TestRunJailedReviewerActivityNoDeliveryMarkerAheadLosesToLastText pins the
+// last-text-wins rule: a bare CHANGES_REQUESTED marker riding before the
+// clamp no longer decides the round, because the capture is the last
+// substantive text — the degenerate tail — and that marker-less tail
+// classifies through the repair endpoint instead of parsing.
+func TestRunJailedReviewerActivityNoDeliveryMarkerAheadLosesToLastText(t *testing.T) {
 	salvageReviewerRoundEvents(t,
-		rideText(1, preTail),
+		rideText(1, "the adder overflows on large inputs\n\nCHANGES_REQUESTED"),
 		rideUsage(2, 15114, handsDefaultMaxOutTokens),
 		rideText(3, degenerateTail),
 	)
@@ -470,13 +479,16 @@ func TestRunJailedReviewerActivityNoDeliveryMarkerAheadOfClamp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunJailedReviewerActivity: %v", err)
 	}
-	if res.NoVerdict {
-		t.Error("NoVerdict = true, want the bare marker parsed")
+	if !res.Approved {
+		t.Errorf("Approved = false with annotation %q %.2f, want the promotion off the whole capture", res.LikelyVerdict, res.LikelyConfidence)
 	}
-	if res.Comments != "the adder overflows on large inputs" {
-		t.Errorf("Comments = %q, want everything above the marker line", res.Comments)
+	if !res.NoVerdict {
+		t.Error("NoVerdict = false, want the flag kept — the tail is marker-less, so the classify decided")
 	}
-	if got := cs.count(); got != 0 {
-		t.Errorf("decision endpoint dialed %d times, want 0 — a parsed capture needs no classify call", got)
+	if got := cs.count(); got != 1 {
+		t.Errorf("decision endpoint dialed %d times, want 1 — the marker ahead of the clamp is not the capture", got)
+	}
+	if want := strings.TrimSpace(degenerateTail); res.Comments != want {
+		t.Errorf("Comments = %q, want the whole stranded tail — last text wins whole", res.Comments)
 	}
 }

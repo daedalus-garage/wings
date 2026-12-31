@@ -464,16 +464,13 @@ func TestHandsTextEvents(t *testing.T) {
 	}
 }
 
-// TestHandsPreTailText pins the clamp-tail truncation the salvage classify
-// reads: walking the ride's events in order, the first usage frame at the
-// output ceiling with no tool_call frame between it and the next text turn
-// marks the tail onset, and the result is the last substantive text frame
-// before that onset — the full capture when there is no onset, empty when
-// the clamp opens before any text, and a capture ending in a bare marker
-// keeps that marker (parseReviewVerdict still decides it with no endpoint
-// call). The truncation never widens the classified input: it only cuts
-// the degenerate tail.
-func TestHandsPreTailText(t *testing.T) {
+// TestHandsStrandedTextRidesWhole pins the no-cropping ruling on the
+// stranded capture: the salvage reads the last substantive text frame as-is
+// — a degenerate clamp tail rides whole like any other frame, with no
+// tail onset cutting the capture, and a capture carrying nothing before the
+// clamp still hands the tail onward instead of answering empty. Last
+// substantive text wins, never a concatenation.
+func TestHandsStrandedTextRidesWhole(t *testing.T) {
 	const ceiling = handsDefaultMaxOutTokens // 16,384: the staged output ceiling
 
 	newText := func(seq int, s string) handsEvent {
@@ -487,11 +484,6 @@ func TestHandsPreTailText(t *testing.T) {
 		e.Payload.OutputTokens = out
 		return e
 	}
-	newToolCall := func(seq int) handsEvent {
-		e := handsEvent{RoundID: "r-1", Seq: seq, Kind: "tool_call"}
-		e.Payload.Call.Name = "bash"
-		return e
-	}
 	preTail := "the adder overflows on large inputs\nand the suite never covers the overflow path"
 	tail := strings.Repeat("degenerate clamp-tail prose ", 200)
 
@@ -501,43 +493,24 @@ func TestHandsPreTailText(t *testing.T) {
 		want   string
 	}{
 		{
-			name: "the first clamped no-tool-call turn cuts the tail",
+			name: "the degenerate clamp tail rides whole — no tail cut",
 			events: []handsEvent{
 				newText(1, preTail),
 				newUsage(2, 15114, ceiling),
 				newText(3, tail),
 			},
-			want: preTail,
-		},
-		{
-			name: "a tool call between the clamp and the next text leaves the whole capture",
-			events: []handsEvent{
-				newText(1, preTail),
-				newUsage(2, 15114, ceiling),
-				newToolCall(3),
-				newText(4, tail),
-			},
 			want: tail,
 		},
 		{
-			name: "a usage below the ceiling never truncates",
-			events: []handsEvent{
-				newText(1, preTail),
-				newUsage(2, 15114, ceiling-1),
-				newText(3, tail),
-			},
-			want: tail,
-		},
-		{
-			name: "all-degenerate: the clamp opens before any text",
+			name: "a clamp before any other text still hands the tail onward",
 			events: []handsEvent{
 				newUsage(1, 15114, ceiling),
 				newText(2, tail),
 			},
-			want: "",
+			want: tail,
 		},
 		{
-			name: "a clamp at the end of the stream truncates to the last text",
+			name: "a clamp at the end of the stream leaves the last text standing",
 			events: []handsEvent{
 				newText(1, preTail),
 				newUsage(2, 15114, ceiling),
@@ -545,27 +518,7 @@ func TestHandsPreTailText(t *testing.T) {
 			want: preTail,
 		},
 		{
-			name: "a capture ending in a bare marker keeps it ahead of the clamp",
-			events: []handsEvent{
-				newText(1, preTail+"\n\nCHANGES_REQUESTED"),
-				newUsage(2, 15114, ceiling),
-				newText(3, tail),
-			},
-			want: preTail + "\n\nCHANGES_REQUESTED",
-		},
-		{
-			name: "the first clamp wins among several",
-			events: []handsEvent{
-				newText(1, "first"),
-				newUsage(2, 100, ceiling),
-				newText(3, "middle"),
-				newUsage(4, 100, ceiling),
-				newText(5, tail),
-			},
-			want: "first",
-		},
-		{
-			name: "no clamped turn leaves the full capture unchanged",
+			name: "no clamped turn leaves the last text unchanged",
 			events: []handsEvent{
 				newText(1, "a"),
 				newUsage(2, 100, 100),
@@ -576,8 +529,8 @@ func TestHandsPreTailText(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := handsPreTailText(c.events, ceiling); got != c.want {
-				t.Errorf("handsPreTailText = %q, want %q", got, c.want)
+			if got := handsStrandedText(c.events); got != c.want {
+				t.Errorf("handsStrandedText = %q, want %q", got, c.want)
 			}
 		})
 	}
