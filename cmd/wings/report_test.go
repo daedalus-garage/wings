@@ -605,8 +605,13 @@ func TestCollectWorkerRows(t *testing.T) {
 	t.Run("fresh status from a live worker shows occupancy", func(t *testing.T) {
 		useDaemonDir(t)
 		writeLivePidFile(t, "alpha")
+		// The row keeps the status file's own stamp (statusAt) — the
+		// snapshot clock folds it, so the pin tracks it. Round(0) strips
+		// the monotonic reading the JSON round trip through the file
+		// drops, keeping the struct equality honest on the instant alone.
+		updated := time.Now().UTC().Round(0)
 		writeStatusFile(t, "alpha", workerStatus{
-			PID: os.Getpid(), Updated: time.Now().UTC(), TaskQueue: "wings",
+			PID: os.Getpid(), Updated: updated, TaskQueue: "wings",
 			SlotsBusy: 1, SlotsTotal: 2, RoundsWaiting: 3,
 		})
 
@@ -617,6 +622,7 @@ func TestCollectWorkerRows(t *testing.T) {
 		want := workerRow{
 			Name: "alpha", Running: true, PID: os.Getpid(), TaskQueue: "wings",
 			SlotsBusy: 1, SlotsTotal: 2, RoundsWaiting: 3, StatusAge: "0s ago",
+			statusAt: updated,
 		}
 		if rows[0] != want {
 			t.Errorf("row = %+v, want %+v", rows[0], want)

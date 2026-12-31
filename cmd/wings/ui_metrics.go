@@ -1489,6 +1489,15 @@ func (s *uiServer) runCostFold(workflowID string) ([]uiRunModelCost, error) {
 		if e.Task != task {
 			continue
 		}
+		// The failed-call bucket (usage block carried no model) stays out
+		// of the fold — the Models tab's unknown-model posture: it renders
+		// rate-less everywhere (modelUnknown), and the override save
+		// refuses an empty model with 400, so a row here would be a dead
+		// Set form and a nameless ledger line that can never cost
+		// anything.
+		if e.Model == "" {
+			continue
+		}
 		r := byModel[e.Model]
 		if r == nil {
 			r = &uiRunModelCost{Model: e.Model}

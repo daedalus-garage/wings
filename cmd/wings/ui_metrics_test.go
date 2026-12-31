@@ -941,8 +941,13 @@ func TestUIModelsTab(t *testing.T) {
 		if !strings.Contains(out, "no relayed calls yet") {
 			t.Errorf("the empty tab lost the window note:\n%s", out)
 		}
-		if n := strings.Count(out, "Nothing relayed yet."); n != 2 {
-			t.Errorf("the empty tables said so %d times, want both (by model and by worker)", n)
+		// The two tables' empty faces count on the rendered region: the
+		// page shell now also carries the client updater's own copy of the
+		// empty-row text (the JSON-era foot script builds the same face),
+		// so the whole page's count reads three with only two tables said.
+		frag := h.get(t, "/models/body")
+		if n := strings.Count(frag, "Nothing relayed yet."); n != 2 {
+			t.Errorf("the empty tables said so %d times, want both (by model and by worker):\n%s", n, frag)
 		}
 		if n := strings.Count(out, `>—</div>`); n != 6 {
 			t.Errorf("the tiles rendered %d dashes, want all six", n)
@@ -1118,11 +1123,18 @@ func TestUIRunDetailLedgerCost(t *testing.T) {
 		if !strings.Contains(out, "Ledger cost (priced models only)") {
 			t.Errorf("the detail page lost the ledger cost card:\n%s", out)
 		}
-		if !strings.Contains(out, `<div class="text-sm text-slate-500">—</div>`) {
+		// The dash face is the empty-range row: no priced model, no row —
+		// the table's else-branch renders the single-dash card row.
+		if !strings.Contains(out, `<tr class="mcard"><td colspan="3" class="p-4 text-center text-slate-500">—</td></tr>`) {
 			t.Errorf("the unpriced section lost the dash face:\n%s", out)
 		}
-		if strings.Contains(out, `colspan="2">Total</td>`) {
-			t.Errorf("the unpriced section rendered a total:\n%s", out)
+		// The total row always renders (the JSON updater slots it); with
+		// nothing priced it reads the dash, never a fabricated zero.
+		if strings.Contains(out, `dd-run-ledgertotal">$`) {
+			t.Errorf("the unpriced section fabricated a money total:\n%s", out)
+		}
+		if !strings.Contains(out, `dd-run-ledgertotal">—</td>`) {
+			t.Errorf("the unpriced section's total lost the dash:\n%s", out)
 		}
 	})
 
@@ -1139,7 +1151,7 @@ func TestUIRunDetailLedgerCost(t *testing.T) {
 		for _, want := range []string{
 			`<td class="mcell py-1 mono" data-th="Model">mA</td><td class="mcell" data-th="Calls">2</td><td class="mcell mono" data-th="Cost USD">$6.5000</td>`,
 			`<td class="mcell py-1 mono" data-th="Model">mC</td><td class="mcell" data-th="Calls">1</td><td class="mcell mono" data-th="Cost USD">$1.0000</td>`,
-			`colspan="2">Total</td><td class="mcell mono">$7.5000</td>`,
+			`colspan="2">Total</td><td class="mcell mono dd-run-ledgertotal">$7.5000</td>`,
 		} {
 			if !strings.Contains(out, want) {
 				t.Errorf("the priced section lacks %q:\n%s", want, out)
@@ -1168,7 +1180,7 @@ func TestUIRunDetailLedgerCost(t *testing.T) {
 		out := h.get(t, "/runs/listq-iss-role-a-round-3/run-listq-iss-role-a-round-3")
 		// The seed's two mA entries at an out rate of 0: $3.00 + $1.50.
 		if !strings.Contains(out, `<td class="mcell py-1 mono" data-th="Model">mA</td><td class="mcell" data-th="Calls">2</td><td class="mcell mono" data-th="Cost USD">$4.5000</td>`) ||
-			!strings.Contains(out, `colspan="2">Total</td><td class="mcell mono">$4.5000</td>`) {
+			!strings.Contains(out, `colspan="2">Total</td><td class="mcell mono dd-run-ledgertotal">$4.5000</td>`) {
 			t.Errorf("the anchored run id did not match its scrubbed Task:\n%s", out)
 		}
 	})
