@@ -500,7 +500,8 @@ provider:
   disable_thinking: false
   # The reviewer round's nested provider override (provider.reviewer):
   # url, key, model — plus the reviewer's own agent and auth posture.
-  # Reviewer rounds (dev-review, test-review, the final review, triage)
+  # Reviewer rounds (dev-review, test-review, the final review, triage,
+  # judge)
   # consult this first; each unset provider field falls back to this
   # section's serving value, so an unset group is byte-identical to
   # serving-only behavior. The terminal review gate (tiny.final_review)

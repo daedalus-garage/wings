@@ -925,6 +925,7 @@ var reviewRoles = map[string]bool{
 	"test-review":  true,
 	"final-review": true,
 	"triage":       true,
+	"judge":        true,
 }
 
 // classForRole maps a round's attribution role onto the key class it

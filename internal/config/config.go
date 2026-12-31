@@ -802,7 +802,8 @@ type ProviderReviewerConfig struct {
 	// (deprecated), "codex", or "hands" (ValidateAgent). Unset (the
 	// default) keeps every reviewer round on the serving agent — the
 	// historical behavior, byte-identical. Set, reviewer roles
-	// (dev-review, test-review, final-review, triage) launch this CLI
+	// (dev-review, test-review, final-review, triage, judge) launch this
+	// CLI
 	// while implementation, test, planner, and every other role keep the
 	// top-level one; the tiny.final_review: false gate bypasses it with
 	// the rest of the reviewer override. The staging, host-state mounts,

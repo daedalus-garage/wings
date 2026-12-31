@@ -794,7 +794,8 @@ func countEnv(env []string, name string) int {
 // its staging is byte-identical here; the chain's precedence is
 // TestReviewerEnvProviderReviewerChain's.
 // RoleTriage (the entry classification) stages from the same reviewer
-// chain — the same per-role wiring a reviewer round dials.
+// chain — the same per-role wiring a reviewer round dials. RoleJudge (the
+// reviewer-conflict arbitration seat) joins it for the same reason.
 func TestReviewerEnvOverridesReviewerRoundsOnly(t *testing.T) {
 	t.Setenv(config.ProviderReviewerURLEnv, "https://review.example")
 	t.Setenv(config.ProviderReviewerKeyEnv, "sk-review")
@@ -806,7 +807,7 @@ func TestReviewerEnvOverridesReviewerRoundsOnly(t *testing.T) {
 		}
 	}
 
-	for _, role := range []SessionRole{RoleDevReview, RoleTestReview, RoleFinalReview, RoleTriage} {
+	for _, role := range []SessionRole{RoleDevReview, RoleTestReview, RoleFinalReview, RoleTriage, RoleJudge} {
 		got := reviewerEnv(reviewerRoundBaseEnv(), role)
 		for name, want := range map[string]string{
 			"ANTHROPIC_BASE_URL": "https://review.example",
@@ -949,15 +950,16 @@ func TestReviewerEnvModelOverride(t *testing.T) {
 // TestReviewerEnvProviderReviewerChain pins the provider.reviewer override:
 // reviewer.url/key/model (ProviderReviewerURLEnv / KeyEnv / ModelEnv) rewire
 // both wire families for every review role (dev-review, test-review,
-// final-review, triage) alike — one level, no per-final-reviewer override —
-// while dev/test/role-less rounds pass through untouched. An unset reviewer
-// field falls back to the serving provider's value already on the round env,
-// so an all-unset group is byte-identical to serving-only behavior. The
-// terminal review (RoleFinalReview) is gated by tiny.final_review:
-// WINGS_TINY_FINAL_REVIEW=false routes it at the serving provider values
-// directly with no reviewer override; unset or true applies the override.
+// final-review, triage, judge) alike — one level, no per-final-reviewer
+// override — while dev/test/role-less rounds pass through untouched. An
+// unset reviewer field falls back to the serving provider's value already on
+// the round env, so an all-unset group is byte-identical to serving-only
+// behavior. The terminal review (RoleFinalReview) is gated by
+// tiny.final_review: WINGS_TINY_FINAL_REVIEW=false routes it at the serving
+// provider values directly with no reviewer override; unset or true applies
+// the override.
 func TestReviewerEnvProviderReviewerChain(t *testing.T) {
-	reviewerRoles := []SessionRole{RoleDevReview, RoleTestReview, RoleFinalReview, RoleTriage}
+	reviewerRoles := []SessionRole{RoleDevReview, RoleTestReview, RoleFinalReview, RoleTriage, RoleJudge}
 	plainRoles := []SessionRole{RoleDev, RoleTest, ""}
 
 	t.Run("reviewer vars rewire every review role on both wire families", func(t *testing.T) {
@@ -1057,7 +1059,7 @@ func TestReviewerEnvProviderReviewerChain(t *testing.T) {
 // the terminal review bypasses the whole reviewer chain, strip included —
 // and neither posture ever touches a non-reviewer round.
 func TestReviewerEnvAuthPostures(t *testing.T) {
-	reviewerRoles := []SessionRole{RoleDevReview, RoleTestReview, RoleFinalReview, RoleTriage}
+	reviewerRoles := []SessionRole{RoleDevReview, RoleTestReview, RoleFinalReview, RoleTriage, RoleJudge}
 	plainRoles := []SessionRole{RoleDev, RoleTest, ""}
 	// The serving provider's env plus every relay staging input: the
 	// unkeyed strip's own work is visible only against a base that carries
@@ -1287,7 +1289,7 @@ func TestPlannerEnvOverridesPlannerRoundsOnly(t *testing.T) {
 		t.Setenv(config.TinyPlannerURLEnv, "https://planner.example")
 		t.Setenv(config.TinyPlannerKeyEnv, "sk-planner")
 		t.Setenv(config.TinyPlannerModelEnv, "glm-planner")
-		for _, role := range []SessionRole{RoleDev, RoleTest, RoleDevReview, RoleTestReview, RoleFinalReview, RoleTriage, ""} {
+		for _, role := range []SessionRole{RoleDev, RoleTest, RoleDevReview, RoleTestReview, RoleFinalReview, RoleTriage, RoleJudge, ""} {
 			if got := plannerEnv(slices.Clone(relayBase), role); !slices.Equal(got, relayBase) {
 				t.Errorf("plannerEnv(%q) rewired a non-planner round: %v", role, got)
 			}
@@ -1374,7 +1376,7 @@ func TestDevEnvOverridesDevRoundsOnly(t *testing.T) {
 		t.Setenv(config.DevKeyEnv, "sk-dev")
 		t.Setenv(config.DevModelEnv, "qwen3-dev")
 		t.Setenv(config.DevContextTokensEnv, "131072")
-		for _, role := range []SessionRole{RoleTest, RoleDevReview, RoleTestReview, RoleFinalReview, ""} {
+		for _, role := range []SessionRole{RoleTest, RoleDevReview, RoleTestReview, RoleFinalReview, RoleTriage, RoleJudge, ""} {
 			if got := devEnv(slices.Clone(relayBase), role); !slices.Equal(got, relayBase) {
 				t.Errorf("devEnv(%q) rewired a non-dev round: %v", role, got)
 			}

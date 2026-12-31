@@ -42,6 +42,7 @@ func TestSessionStateRoleAccessors(t *testing.T) {
 		RoleTestReview:  "tr",
 		RoleFinalReview: "fr",
 		RoleTriage:      "tg",
+		RoleJudge:       "j",
 	}
 	var st runRecord
 	for role, id := range ids {
@@ -51,6 +52,32 @@ func TestSessionStateRoleAccessors(t *testing.T) {
 		if got := st.role(role); got != want {
 			t.Errorf("role(%s) = %q, want %q", role, got, want)
 		}
+	}
+}
+
+// TestRecordFromLegacyCarriesJudge pins the judge slot's place in the
+// legacy conversion: the reviewer-conflict arbitration seat's own record
+// slot survives the pre-fix single-RunID shape's conversion (and never
+// displaces its neighbors), so a retry across the upgrade resumes the
+// judge's conversation instead of opening a second arbitration.
+func TestRecordFromLegacyCarriesJudge(t *testing.T) {
+	legacy := legacySessionState{
+		Dev:    "d",
+		Triage: "tg",
+		Judge:  "judge-1",
+	}
+	rec := recordFromLegacy(legacy)
+	if rec.Judge != "judge-1" {
+		t.Errorf("recordFromLegacy().Judge = %q, want judge-1", rec.Judge)
+	}
+	if got := rec.role(RoleJudge); got != "judge-1" {
+		t.Errorf("role(RoleJudge) = %q, want judge-1", got)
+	}
+	if got := rec.role(RoleTriage); got != "tg" {
+		t.Errorf("role(RoleTriage) = %q, want tg (the judge slot must not displace its neighbors)", got)
+	}
+	if got := rec.role(RoleDev); got != "d" {
+		t.Errorf("role(RoleDev) = %q, want d", got)
 	}
 }
 
@@ -68,7 +95,7 @@ func TestRecordedSessionRoundTrip(t *testing.T) {
 	if id != "sess-t" || stale {
 		t.Fatalf("recordedSession = %q (stale=%v), want sess-t live", id, stale)
 	}
-	for _, role := range []SessionRole{RoleDev, RolePlanner, RoleDevReview, RoleTestReview, RoleFinalReview, RoleTriage} {
+	for _, role := range []SessionRole{RoleDev, RolePlanner, RoleDevReview, RoleTestReview, RoleFinalReview, RoleTriage, RoleJudge} {
 		if id, _ := recordedSession(ctx, wt, role); id != "" {
 			t.Errorf("role %s resumed %q; one role's session must not serve another", role, id)
 		}

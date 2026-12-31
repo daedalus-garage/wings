@@ -460,6 +460,17 @@ const maxPoolLiveBackoffs = 5
 // maintainer's eyes anyway.
 const maxTestPhaseRebuilds = 8
 
+// judgeAfterRebuilds is the rebuild count at which the green stage stops
+// spending rebuilds and calls the judge (maintainer ruling, 2026-12-31):
+// after this many REBUILD verdicts against trees the code reviewer keeps
+// approving, the two reviewer seats are in conflict over the same code —
+// the loop's problem is no longer the implementation but the disagreement
+// itself, and only a third seat can end it. The judge fires on the rebuild
+// that would be spent at this count, once per run (judgeArbitrate's
+// judgeRan latch); a conflict that survives the judge's ruling rides the
+// standing rebuild cap to the maintainer park.
+const judgeAfterRebuilds = 3
+
 // maxConsecutiveRedRounds caps how many consecutive red suite rounds a
 // tester-led phase may absorb before parking the run. The red path loops
 // tester ↔ suite with no reviewer in between — a red result never reaches
@@ -1404,14 +1415,55 @@ testPhase:
 				return "", run.park(fmt.Sprintf("test review halted the run — the task cannot be completed as stated: %s",
 					verdict.Comments))
 			}
-			if verdict.Rebuild {
+			// The judge gate (judgeAfterRebuilds): the rebuild that would
+			// be spent here is the one where the code reviewer and the
+			// test reviewer are fighting over the same green tree — call
+			// the short-lived judge once, and its ruling is binding. The
+			// skill-chain and entry-classification REBUILD routes share
+			// testRebuilds, so a conflict surfacing there converges to
+			// this site on the next green pass; this is the only judge
+			// dispatch.
+			judgeApproved := false
+			if verdict.Rebuild && !run.judgeRan && run.testRebuilds+1 >= judgeAfterRebuilds {
+				run.logger.Info("Reviewer conflict reached the judge threshold; dispatching arbitration",
+					"RebuildsSoFar", run.testRebuilds, "JudgeAt", judgeAfterRebuilds)
+				jv, jerr := run.judgeArbitrate(verdict.Comments, result.Logs)
+				if jerr != nil {
+					return "", fmt.Errorf("judge arbitration: %w", jerr)
+				}
+				if jv.NeedsMaintainer {
+					run.logger.Info("Judge arbitration halted the run for maintainer input")
+					return "", run.park(fmt.Sprintf("judge arbitration halted the run — the reviewer conflict cannot be resolved as stated: %s",
+						jv.Comments))
+				}
+				if jv.Approved {
+					// The judge ruled the finding a misclassification: the
+					// approved state stands, and the run proceeds exactly
+					// as a test-review approval would (skill chain, then
+					// finalize).
+					run.logger.Info("Judge arbitration approved the standing state")
+					judgeApproved = true
+				} else {
+					// The judge confirmed a genuine defect: one binding dev
+					// fix round on the judge's finding, then the phase
+					// re-runs under the standing caps. judgeRan is latched,
+					// so a recurring conflict rides the rebuild cap to the
+					// maintainer park — the judge never loops.
+					run.logger.Info("Judge arbitration confirmed the finding; routing one dev fix round")
+					if err := run.devFixRound(jv.Comments+verdictNote(jv), touchesJail); err != nil {
+						return "", err
+					}
+					continue
+				}
+			}
+			if verdict.Rebuild && !judgeApproved {
 				restart, rerr := rebuildRound(verdict.Comments)
 				if !restart {
 					return "", rerr
 				}
 				continue
 			}
-			if result.Passed && verdict.Approved {
+			if result.Passed && (verdict.Approved || judgeApproved) {
 				for i, entry := range run.input.ReviewSkillList {
 					label := skillLabel(i, entry)
 					for first := true; ; first = false {

@@ -219,9 +219,11 @@ func fallbackEnv() []string {
 // test-phase entry classification (RoleTriage) is in the set: it is a
 // read-only judgment seat that stages from the same reviewer chain (the
 // same per-role model wiring a reviewer round dials — a config choice per
-// deployment, never code).
+// deployment, never code). RoleJudge joins it for the same reason: the
+// reviewer-conflict arbitration seat is a read-only judgment that dials
+// the configured reviewer chain.
 func reviewRole(role SessionRole) bool {
-	return role == RoleDevReview || role == RoleTestReview || role == RoleFinalReview || role == RoleTriage
+	return role == RoleDevReview || role == RoleTestReview || role == RoleFinalReview || role == RoleTriage || role == RoleJudge
 }
 
 // applyRoleOverride writes one resolved role override onto the round env:
