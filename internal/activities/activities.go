@@ -958,7 +958,7 @@ func RunJailedReviewerActivity(ctx context.Context, input ReviewInput) (ReviewRe
 				Skipped:       selfTest.Skipped,
 				TestsPresent:  selfTest.TestsPresent,
 				SkippedReason: selfTest.SkippedReason,
-				Output:        boundedSelfTestOutput(selfTest.Output, selfTest.DumpPath, selfTest.LogPath),
+				Output:        selfTest.Output,
 			})
 		}
 		if input.ReproInScope {
@@ -1206,29 +1206,6 @@ func resolveSkillInstructions(worktreePath, entry string) (string, error) {
 		return "", errors.New("review skill entry is empty — every entry is a /name or hand-written prompt text")
 	}
 	return entry, nil
-}
-
-// boundedSelfTestOutput fits the self-run's bounded output inside the
-// reviewer prompt's payload budget: under the cap it rides whole; over it,
-// head and tail survive around a marker naming the cut and pointing at the
-// complete record — the worktree dump the round can read (DumpPath),
-// falling back to the durable host-side task log when the dump failed —
-// the same both-ends shape boundedOutput keeps for the suite's own
-// transport.
-func boundedSelfTestOutput(out, dumpPath, logPath string) string {
-	const budget = 128 << 10 // 128 KiB of prompt space for the suite output
-	if len(out) <= budget {
-		return out
-	}
-	loc := ""
-	if dumpPath != "" {
-		loc = "; the complete output: " + dumpPath
-	} else if logPath != "" {
-		loc = "; the complete output: " + logPath
-	}
-	marker := fmt.Sprintf("\n[wings: self-run output exceeds the prompt budget — %d bytes total; the middle is cut, the first and last %d bytes follow%s]\n",
-		len(out), budget, loc)
-	return out[:budget] + marker + out[len(out)-budget:]
 }
 
 // symlinkedComponent reports whether any path component below base — base

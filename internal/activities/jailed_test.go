@@ -221,7 +221,6 @@ func TestRunJailedAgentActivityAiderOpenAIModel(t *testing.T) {
 		t.Fatalf("read staged metadata: %v", err)
 	}
 	var parsed map[string]struct {
-		MaxInputTokens  int `json:"max_input_tokens"`
 		MaxOutputTokens int `json:"max_output_tokens"`
 	}
 	if err := json.Unmarshal(metadata, &parsed); err != nil {
@@ -231,8 +230,14 @@ func TestRunJailedAgentActivityAiderOpenAIModel(t *testing.T) {
 	if !ok {
 		t.Fatalf("staged metadata keys = %v, want an entry for openai/glm-selfhost", keysOf(parsed))
 	}
-	if entry.MaxInputTokens != 65536 || entry.MaxOutputTokens != 8192 {
-		t.Errorf("staged metadata budget = %d/%d, want 65536/8192", entry.MaxInputTokens, entry.MaxOutputTokens)
+	// No wings-side input budget: with no operator-declared window the
+	// staged metadata carries no max_input_tokens at all — aider feeds
+	// itself uncapped (the 65536 fallback is gone).
+	if strings.Contains(string(metadata), "max_input_tokens") {
+		t.Errorf("staged metadata stages a max_input_tokens budget with no operator window declared: %s", metadata)
+	}
+	if entry.MaxOutputTokens != 8192 {
+		t.Errorf("staged metadata output budget = %d, want 8192", entry.MaxOutputTokens)
 	}
 
 	settings, err := os.ReadFile(filepath.Join(wt, ".wings-aider", "model.settings.yml"))
@@ -245,21 +250,23 @@ func TestRunJailedAgentActivityAiderOpenAIModel(t *testing.T) {
 }
 
 // TestRunJailedAgentActivityAiderContextTokensOverride pins the
-// context-window channel for aider rounds: a config.ContextTokensEnv
-// export (anthropic.context_tokens) replaces the staged metadata's input
-// side per round, while the completion cap stays at the constant — the
-// window says nothing about output size. A non-positive value is not a
-// window and falls back to the constant. The fallback values with the env
-// unset are pinned by TestRunJailedAgentActivityAiderOpenAIModel;
-// TestMain scrubs the ambient var so both pins are host-independent.
+// context-window channel for aider rounds since the no-cropping ruling: a
+// config.ContextTokensEnv export (anthropic.context_tokens) stages the
+// operator-declared window into the metadata's input side, while the
+// completion cap stays at the constant — the window says nothing about
+// output size. With no declared window (unset or non-positive) no input
+// budget is staged at all: aider feeds itself uncapped. The unset case is
+// also pinned by TestRunJailedAgentActivityAiderOpenAIModel; TestMain
+// scrubs the ambient var so every case is host-independent.
 func TestRunJailedAgentActivityAiderContextTokensOverride(t *testing.T) {
 	for _, c := range []struct {
-		name     string
-		envValue string
-		wantIn   int
+		name         string
+		envValue     string
+		wantInStaged bool
+		wantIn       int
 	}{
-		{"positive value replaces the input side", "131072", 131072},
-		{"non-positive value falls back", "0", aiderMaxInputTokens},
+		{"positive value declares the window", "131072", true, 131072},
+		{"non-positive value stages no input budget", "0", false, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			fakeAiderInstall(t, "tree")
@@ -283,8 +290,8 @@ func TestRunJailedAgentActivityAiderContextTokensOverride(t *testing.T) {
 				t.Fatalf("read staged metadata: %v", err)
 			}
 			var parsed map[string]struct {
-				MaxInputTokens  int `json:"max_input_tokens"`
-				MaxOutputTokens int `json:"max_output_tokens"`
+				MaxInputTokens  *int `json:"max_input_tokens"`
+				MaxOutputTokens int  `json:"max_output_tokens"`
 			}
 			if err := json.Unmarshal(metadata, &parsed); err != nil {
 				t.Fatalf("staged metadata is not a JSON object keyed by model name: %v\n%s", err, metadata)
@@ -293,9 +300,15 @@ func TestRunJailedAgentActivityAiderContextTokensOverride(t *testing.T) {
 			if !ok {
 				t.Fatalf("staged metadata keys = %v, want an entry for openai/glm-selfhost", keysOf(parsed))
 			}
-			if entry.MaxInputTokens != c.wantIn || entry.MaxOutputTokens != aiderMaxOutputTokens {
-				t.Errorf("staged metadata budget = %d/%d, want %d/%d",
-					entry.MaxInputTokens, entry.MaxOutputTokens, c.wantIn, aiderMaxOutputTokens)
+			if c.wantInStaged {
+				if entry.MaxInputTokens == nil || *entry.MaxInputTokens != c.wantIn {
+					t.Errorf("staged metadata input budget = %v, want the declared window %d", entry.MaxInputTokens, c.wantIn)
+				}
+			} else if entry.MaxInputTokens != nil {
+				t.Errorf("staged metadata stages an input budget %d with no operator window declared — no wings-side bound rides the metadata", *entry.MaxInputTokens)
+			}
+			if entry.MaxOutputTokens != aiderMaxOutputTokens {
+				t.Errorf("staged metadata output budget = %d, want %d", entry.MaxOutputTokens, aiderMaxOutputTokens)
 			}
 		})
 	}
@@ -676,8 +689,8 @@ func TestRunJailedAgentActivityAiderOutputTokensOverride(t *testing.T) {
 				t.Fatalf("read staged metadata: %v", err)
 			}
 			var parsed map[string]struct {
-				MaxInputTokens  int `json:"max_input_tokens"`
-				MaxOutputTokens int `json:"max_output_tokens"`
+				MaxInputTokens  *int `json:"max_input_tokens"`
+				MaxOutputTokens int  `json:"max_output_tokens"`
 			}
 			if err := json.Unmarshal(metadata, &parsed); err != nil {
 				t.Fatalf("staged metadata is not a JSON object keyed by model name: %v\n%s", err, metadata)
@@ -686,9 +699,14 @@ func TestRunJailedAgentActivityAiderOutputTokensOverride(t *testing.T) {
 			if !ok {
 				t.Fatalf("staged metadata keys = %v, want an entry for openai/glm-selfhost", keysOf(parsed))
 			}
-			if entry.MaxInputTokens != aiderMaxInputTokens || entry.MaxOutputTokens != c.wantOut {
-				t.Errorf("staged metadata budget = %d/%d, want %d/%d",
-					entry.MaxInputTokens, entry.MaxOutputTokens, aiderMaxInputTokens, c.wantOut)
+			// No operator window is set in this test, so no input budget
+			// may ride the metadata — the output override is the only side
+			// the completion cap touches.
+			if entry.MaxInputTokens != nil {
+				t.Errorf("staged metadata stages an input budget %d with no operator window declared", *entry.MaxInputTokens)
+			}
+			if entry.MaxOutputTokens != c.wantOut {
+				t.Errorf("staged metadata output budget = %d, want %d", entry.MaxOutputTokens, c.wantOut)
 			}
 
 			settings, err := os.ReadFile(filepath.Join(wt, ".wings-aider", "model.settings.yml"))
@@ -1139,6 +1157,71 @@ func TestStageAiderModelFilesThinking(t *testing.T) {
 		raw := render(t, aiderSampler{})
 		if strings.Contains(raw, "chat_template_kwargs") {
 			t.Errorf("staged settings = %q, want no chat_template_kwargs", raw)
+		}
+	})
+}
+
+// TestStageAiderModelFilesInputBudget pins the metadata's input-side
+// gating: a positive maxInputTokens stages the key, zero stages no
+// max_input_tokens at all — no wings-side input budget rides the metadata
+// (the no-cropping ruling; aider feeds itself uncapped) — and the
+// completion cap rides either way.
+func TestStageAiderModelFilesInputBudget(t *testing.T) {
+	stage := func(t *testing.T, maxInputTokens int) string {
+		t.Helper()
+		wt := gitRepo(t)
+		if err := os.MkdirAll(filepath.Join(wt, ".wings-aider"), 0o700); err != nil {
+			t.Fatalf("mkdir .wings-aider: %v", err)
+		}
+		if err := stageAiderModelFiles(wt, "glm-selfhost", maxInputTokens, 8192, aiderSampler{}); err != nil {
+			t.Fatalf("stageAiderModelFiles: %v", err)
+		}
+		b, err := os.ReadFile(filepath.Join(wt, ".wings-aider", "model.metadata.json"))
+		if err != nil {
+			t.Fatalf("read staged metadata: %v", err)
+		}
+		return string(b)
+	}
+	parse := func(t *testing.T, raw string) struct {
+		MaxInputTokens  *int `json:"max_input_tokens"`
+		MaxOutputTokens int  `json:"max_output_tokens"`
+	} {
+		t.Helper()
+		var parsed map[string]struct {
+			MaxInputTokens  *int `json:"max_input_tokens"`
+			MaxOutputTokens int  `json:"max_output_tokens"`
+		}
+		if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+			t.Fatalf("staged metadata is not a JSON object keyed by model name: %v\n%s", err, raw)
+		}
+		entry, ok := parsed["glm-selfhost"]
+		if !ok {
+			t.Fatalf("staged metadata keys = %v, want an entry for glm-selfhost", keysOf(parsed))
+		}
+		return entry
+	}
+
+	t.Run("a declared window stages max_input_tokens", func(t *testing.T) {
+		entry := parse(t, stage(t, 131072))
+		if entry.MaxInputTokens == nil || *entry.MaxInputTokens != 131072 {
+			t.Errorf("max_input_tokens = %v, want the declared window 131072", entry.MaxInputTokens)
+		}
+		if entry.MaxOutputTokens != 8192 {
+			t.Errorf("max_output_tokens = %d, want 8192", entry.MaxOutputTokens)
+		}
+	})
+
+	t.Run("zero stages no input budget", func(t *testing.T) {
+		raw := stage(t, 0)
+		entry := parse(t, raw)
+		if entry.MaxInputTokens != nil {
+			t.Errorf("max_input_tokens = %d, want no key at all — no wings-side input budget", *entry.MaxInputTokens)
+		}
+		if strings.Contains(raw, "max_input_tokens") {
+			t.Errorf("staged metadata names max_input_tokens with zero input: %s", raw)
+		}
+		if entry.MaxOutputTokens != 8192 {
+			t.Errorf("max_output_tokens = %d, want the completion cap riding even without an input budget", entry.MaxOutputTokens)
 		}
 	})
 }
@@ -3971,28 +4054,42 @@ func TestFinalOutputLine(t *testing.T) {
 	}
 }
 
-// TestFailureTail pins the rendered-failure trimming: output under the cap
-// rides verbatim; output over the cap answers the last maxFailureTailBytes
-// bytes advanced to the first newline so the first kept line is whole — the
-// multi-KB ai-jail access-report banner is head noise and never masks the
-// exit-time error line at the tail.
-func TestFailureTail(t *testing.T) {
-	for _, c := range []struct {
-		name string
-		out  string
-		want string
-	}{
-		{"short output rides verbatim", "tiny", "tiny"},
-		{"empty output", "", ""},
-		{"exactly at the cap is unchanged", strings.Repeat("a", maxFailureTailBytes), strings.Repeat("a", maxFailureTailBytes)},
-		{"over the cap cut mid-line keeps the whole first kept line", strings.Repeat("z", maxFailureTailBytes) + "alpha\nbeta\n", "beta\n"},
-		{"over the cap with no newline returns the whole tail", strings.Repeat("w", maxFailureTailBytes+5), strings.Repeat("w", maxFailureTailBytes)},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			if got := failureTail(c.out); got != c.want {
-				t.Errorf("failureTail(%q) = %q, want %q", c.out, got, c.want)
-			}
-		})
+// TestJailedRoundFailureReasonRidesWhole pins the no-cropping ruling on the
+// failure faces: a pathological long single-line death rides the reason
+// whole — no 300-byte cut, no ellipsis — and the same line still leads the
+// reason right after the wrap prefix, with no banner and no escape
+// sequences ahead of it.
+func TestJailedRoundFailureReasonRidesWhole(t *testing.T) {
+	scrubBugFilingEnv(t)
+	newStubLog(t)
+	death := "Error: the deployment is unreachable: " + strings.Repeat("x", 500)
+	stubBin(t, "ai-jail", "printf '%s\\n' '▸ Landlock: fully enforced'\n"+
+		"printf '%s\\n' '- [ERROR] OPEN: host environment variable PATH'\n"+
+		"printf '%s\\n' 'User-approved host environment names: none'\n"+
+		"printf '%s\\n' '"+death+"'\n"+
+		"exit 1")
+
+	wt := gitRepo(t)
+	env := []string{"PATH=/bin", "HOME=" + wt, "OPENAI_BASE_URL=https://api.example/v1", "OPENAI_API_KEY=sk", "OPENAI_MODEL=sonnet"}
+	_, err := runJailedRoundFolders(context.Background(), env, RoleDev, "claude", wt, "fix the bug", nil, nil, "", "")
+	if err == nil {
+		t.Fatal("runJailedRoundFolders = nil error, want the failure wrap")
+	}
+	const wrap = "ai-jail agent run: exit status 1: "
+	got := err.Error()
+	if !strings.HasPrefix(got, wrap) {
+		t.Errorf("error = %q, want the %q prefix", got, wrap)
+	}
+	rest := strings.TrimPrefix(got, wrap)
+	want := "Error: the deployment is unreachable: " + strings.Repeat("x", 500)
+	if rest != want {
+		t.Errorf("reason = %d bytes, want the whole %d-byte death line — no cut, no ellipsis", len(rest), len(want))
+	}
+	if strings.HasSuffix(rest, "...") {
+		t.Errorf("reason %q ends in an ellipsis; the death line rides uncropped", got)
+	}
+	if strings.Contains(rest, "\x1b") {
+		t.Errorf("reason carries an escape sequence: %q", got)
 	}
 }
 
@@ -4996,51 +5093,10 @@ func TestJailEnvStaging(t *testing.T) {
 	})
 }
 
-func TestCapFailureReasonTail(t *testing.T) {
-	t.Run("under the cap rides verbatim", func(t *testing.T) {
-		in := strings.Repeat("a", 100)
-		if got := capFailureReasonTail(in); got != in {
-			t.Errorf("capFailureReasonTail = %q, want the input verbatim", got)
-		}
-	})
-
-	t.Run("exactly at the cap is unchanged", func(t *testing.T) {
-		in := strings.Repeat("b", maxFailureReasonBytes)
-		if got := capFailureReasonTail(in); got != in {
-			t.Errorf("capFailureReasonTail = %q, want the input verbatim at the cap", got)
-		}
-	})
-
-	t.Run("over the cap cuts at 300 bytes with ellipsis", func(t *testing.T) {
-		in := strings.Repeat("c", 400)
-		got := capFailureReasonTail(in)
-		if len(got) != maxFailureReasonBytes {
-			t.Errorf("capFailureReasonTail = %d bytes, want the 300-byte cap", len(got))
-		}
-		if !strings.HasSuffix(got, "...") {
-			t.Errorf("capFailureReasonTail = %q, a cut tail ends with ...", got)
-		}
-		if !strings.HasPrefix(got, strings.Repeat("c", maxFailureReasonBytes-3)) {
-			t.Errorf("capFailureReasonTail = %q, want the leading bytes preserved", got)
-		}
-	})
-
-	t.Run("a long death line cuts at the cap with its ellipsis", func(t *testing.T) {
-		// Feature D: the tail is the ANSI-stripped death line alone — a
-		// pathological single-line face is exactly what the cap bounds.
-		deathLine := "Error: " + strings.Repeat("x", 400)
-		got := capFailureReasonTail(deathLine)
-		if got != deathLine[:maxFailureReasonBytes-3]+"..." {
-			t.Errorf("capFailureReasonTail = %q, want the death line cut at the %d-byte cap with ...", got, maxFailureReasonBytes)
-		}
-	})
-}
-
 // TestJailedRoundFailureReasonFeatureD pins the rendered failure reason on
 // the exit-1 path: the variable portion after the "ai-jail agent run:
 // exit status N: " wrap prefix is the round's death line alone (Feature D)
-// — not ai-jail's access-report banner, no escape sequences — capped at
-// maxFailureReasonBytes with an ellipsis when a long face is cut.
+// — not ai-jail's access-report banner, no escape sequences.
 func TestJailedRoundFailureReasonFeatureD(t *testing.T) {
 	scrubBugFilingEnv(t)
 	newStubLog(t)
@@ -5067,9 +5123,6 @@ exit 1`)
 	}
 	if strings.Contains(rest, "\x1b") {
 		t.Errorf("reason carries an escape sequence: %q", got)
-	}
-	if len(rest) > maxFailureReasonBytes {
-		t.Errorf("reason variable portion = %d bytes, over the %d-byte cap", len(rest), maxFailureReasonBytes)
 	}
 }
 

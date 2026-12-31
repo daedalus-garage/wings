@@ -13,14 +13,12 @@
 // the tool's schema and pi receives a synthetic single-delta tool_calls
 // stream. Everything else replays the upstream bytes untouched, and every
 // lift failure degrades to that passthrough — fail-open, no new workflow
-// failure path. Request-side, the relay likewise caps what the model
-// sees: a forwarded completions request has every oversized role:"tool"
-// message elided to head + tail + marker, so one unbounded tool result
-// cannot stuff the served model's context window into degenerate replies,
-// and every empty assistant message (no usable content, no tool_calls)
-// is marker-filled, so a reasoning-only turn cannot kill the next request
-// at a strict provider's message validation while leaving message count
-// and indices stable.
+// failure path. Request-side, the relay repairs every empty assistant
+// message (no usable content, no tool_calls) by marker-filling it, so a
+// reasoning-only turn cannot kill the next request at a strict provider's
+// message validation while leaving message count and indices stable.
+// Tool results ride whole — no cropping, per the 2026-12-31 no-cropping
+// ruling.
 // The relay is stateless: no metrics store, no persistence;
 // one structured log line per inspected response (tool name only, never
 // argument bodies). When started with a positive per-minute cap the relay
@@ -43,24 +41,11 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 )
 
 // parserTimeout bounds one parser-model call; a slower parser fails the
 // lift and the response passes through as inert text.
 const parserTimeout = 60 * time.Second
-
-// maxToolResultChars caps one tool result's model-visible size. A single
-// unbounded command (a recursive listing over the repo root, .git/
-// included) can drop tens of thousands of tokens into the conversation in
-// one step; against a self-hosted window the agent runtime's output clamp
-// (window − prompt − reserve, floored at 1) is then left at one token and
-// the round degenerates — the model emits a fragment, the incomplete
-// tool-call envelope is withheld, the replay guard fails the round, and
-// the retry resumes the same stuffed transcript, so the loop is foregone.
-// Fixed constant, not config: the window it protects (context_tokens) is
-// the configurable part.
-const maxToolResultChars = 16384
 
 // rateLimiter bounds upstream requests to max per sliding window. One
 // Relay owns one limiter, so the window is shared by every round the
@@ -214,24 +199,19 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 				return
 			}
 		}
-		// Request-side hygiene before forwarding: capToolResults elides
-		// every oversized tool result in the messages, so one unbounded
-		// command's output cannot stuff the served model's context window
-		// into degenerate replies, and sanitizeEmptyAssistant repairs every
-		// empty assistant message, so a reasoning-only turn cannot fail the
-		// next request at a strict provider. Stateless per request — pi's
-		// local transcript keeps the full blob as the round's source of
-		// truth, and a session already carrying a bloated result or an
-		// empty turn heals on its next request.
+		// Request-side hygiene before forwarding: sanitizeEmptyAssistant
+		// repairs every empty assistant message, so a reasoning-only turn
+		// cannot fail the next request at a strict provider. Stateless per
+		// request — pi's local transcript keeps the full blob as the
+		// round's source of truth, and a session already carrying an
+		// empty turn heals on its next request. Tool results ride whole:
+		// no cropping, per the 2026-12-31 no-cropping ruling.
 		body, err := io.ReadAll(req.Body)
 		if err != nil {
 			http.Error(w, "toolrelay: read request body: "+err.Error(), http.StatusBadRequest)
 			return
 		}
 		orig := body
-		if capped := capToolResults(body); capped != nil {
-			body = capped
-		}
 		if repaired := sanitizeEmptyAssistant(body); repaired != nil {
 			body = repaired
 		}
@@ -262,63 +242,10 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	r.proxy.ServeHTTP(w, req)
 }
 
-// capToolResults walks the messages of an OpenAI chat-completions request
-// body and returns the body with every role:"tool" message whose text
-// exceeds maxToolResultChars replaced by head + tail + elision marker — or
-// nil when nothing needed capping or the body is not parseable JSON, so
-// the cap is hygiene and never a new failure path. The relay is the one
-// wings-owned point every served completion passes through, and the
-// only side of the wire it owns request-wise: pi executes the tools and
-// cannot be capped there, while what a model types into bash cannot be
-// bounded by the prompt — the oversized result is elided as it forwards.
-// ponytail: tool content in parts-array form passes uncapped — pi sends
-// plain strings.
-func capToolResults(body []byte) []byte {
-	var wire struct {
-		Messages []json.RawMessage `json:"messages"`
-	}
-	if err := json.Unmarshal(body, &wire); err != nil {
-		return nil
-	}
-	replaced := make(map[int]json.RawMessage, len(wire.Messages))
-	for i, raw := range wire.Messages {
-		var msg struct {
-			Role    string          `json:"role"`
-			Content json.RawMessage `json:"content"`
-		}
-		if err := json.Unmarshal(raw, &msg); err != nil || msg.Role != "tool" {
-			continue
-		}
-		var text string
-		if err := json.Unmarshal(msg.Content, &text); err != nil || utf8.RuneCountInString(text) <= maxToolResultChars {
-			continue
-		}
-		content, err := json.Marshal(elideToolResult(text))
-		if err != nil { // unreachable: string marshal
-			continue
-		}
-		// Rebuild just this message from its own raw fields so everything
-		// else it carries (tool_call_id and friends) survives untouched.
-		var obj map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &obj); err != nil { // unreachable: raw parsed above
-			continue
-		}
-		obj["content"] = content
-		rebuilt, err := json.Marshal(obj)
-		if err != nil { // unreachable: map of valid raw values
-			continue
-		}
-		replaced[i] = rebuilt
-	}
-	return replaceMessages(body, wire.Messages, replaced)
-}
-
 // replaceMessages reassembles a chat-completions request body around the
 // replaced message indexes; every other message and every other top-level
 // field rides as raw JSON, byte-exact. nil when nothing was replaced —
 // the no-rewrite signal both request-side transforms return, so an
-// already-valid body is forwarded byte-identical — or when an encode step
-// fails (each is unreachable over raw values parsed above).
 func replaceMessages(body []byte, messages []json.RawMessage, replaced map[int]json.RawMessage) []byte {
 	if len(replaced) == 0 {
 		return nil
@@ -496,29 +423,10 @@ func toolLoopSteer(body []byte) []byte {
 	return replaceMessages(body, newMsgs, map[int]json.RawMessage{len(newMsgs) - 1: steer})
 }
 
-// elideToolResult shortens one oversized tool result to its head and tail
-// around an elision marker naming the way out (re-run the command bounded).
-// Cuts snap to rune boundaries so multi-byte content is never split, and
-// the counts are runes; the 8000+8000 keep leaves the marker its slack
-// inside maxToolResultChars for any digit count.
-func elideToolResult(text string) string {
-	const keepEach = 8000
-	headAt, tailAt := keepEach, len(text)-keepEach
-	for !utf8.RuneStart(text[headAt]) {
-		headAt--
-	}
-	for tailAt < len(text) && !utf8.RuneStart(text[tailAt]) {
-		tailAt++
-	}
-	head, tail := text[:headAt], text[tailAt:]
-	elided := utf8.RuneCountInString(text) - utf8.RuneCountInString(head) - utf8.RuneCountInString(tail)
-	return head + fmt.Sprintf("[output truncated: %d of %d chars elided — re-run with head/tail/grep if needed]", elided, utf8.RuneCountInString(text)) + tail
-}
-
 // emptyAssistantMarker is the content an empty assistant message is
 // repaired to. Marker-fill, not drop: the message count and indices stay
 // stable (the provider rejection that motivated the repair names an
-// index), and the established head+tail+marker elision style is followed.
+// index).
 const emptyAssistantMarker = "(empty assistant turn)"
 
 // loopSteerMarker is the advisory steer's content prefix; once a message in

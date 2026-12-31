@@ -1073,17 +1073,12 @@ func runHandsServeRound(ctx context.Context, env []string, role SessionRole, wor
 				}
 				if noDeliver := handsWatchdogNoDeliver(events); noDeliver != "" {
 					noDelErr := fmt.Errorf("%w: hands round died on a no-delivery kill: %s", ErrAgentNoDelivery, noDeliver)
-					// The salvage ceiling: the staged max output tokens. A
-					// usage frame sitting at it with no tool call before the
-					// next text turn is the clamped no-delivery tail's onset,
-					// and the capture is cut there so the degenerate clamp
-					// tail never reaches the verdict parse or repair (see
-					// handsPreTailText).
-					maxOut := handsDefaultMaxOutTokens
-					if n, err := strconv.Atoi(envLookup(env, config.MaxOutputTokensEnv)); err == nil && n > 0 {
-						maxOut = n
-					}
-					if captured := handsPreTailText(events, int64(maxOut)); captured != "" &&
+					// The salvage capture rides whole — no tail cut, per the
+					// 2026-12-31 no-cropping ruling: the stranded capture's
+					// last substantive text is taken as-is
+					// (handsStrandedText), degenerate clamp tail included,
+					// and the verdict parse or repair reads the whole thing.
+					if captured := handsStrandedText(events); captured != "" &&
 						!strings.Contains(captured, noDeliveryCaptureBegin) &&
 						!strings.Contains(captured, noDeliveryCaptureEnd) {
 						noDelErr = fmt.Errorf("%w\n%s\n%s\n%s", noDelErr,
@@ -1101,7 +1096,7 @@ func runHandsServeRound(ctx context.Context, env []string, role SessionRole, wor
 				// (stuck, no-delivery, the api-error report) keep their wire
 				// class and pinned text untouched.
 				return res, fmt.Errorf("hands round %s ended on a failed event: %s%s",
-					currentID, failureTail(res.Stdout), stagedDialTarget(env))
+					currentID, res.Stdout, stagedDialTarget(env))
 			}
 			return res, nil
 		case handsRideDetached:

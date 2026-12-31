@@ -4301,15 +4301,13 @@ func TestRunNativeTestsActivityFail(t *testing.T) {
 	}
 }
 
-// TestRunNativeTestsActivityCarriesUnderLimitLogsComplete pins that native
-// test output at or under the transport limit (testOutputTailLimit) reaches
-// the activity result complete — no truncation marker, no byte bound — so a
-// tests-fix round digests the whole failure, head and tail alike. Over-limit
-// output follows the other contract: boundedOutput reduces it to both ends
-// — the first and last testOutputTailLimit bytes around a marker — with the
-// complete record already in the task log (pinned on RunTestSuiteActivity
-// and on boundedOutput directly).
-func TestRunNativeTestsActivityCarriesUnderLimitLogsComplete(t *testing.T) {
+// TestRunNativeTestsActivityCarriesLogsComplete pins that native test
+// output reaches the activity result complete — a six-figure run rides
+// whole (no truncation marker, no byte bound), so a tests-fix round
+// digests the whole failure, head and tail alike. The complete record also
+// reaches the task log first (pinned on RunTestSuiteActivity's huge-output
+// tests).
+func TestRunNativeTestsActivityCarriesLogsComplete(t *testing.T) {
 	newStubLog(t)
 	stubBin(t, "go", `head -c 100000 /dev/zero | tr '\0' 'x'; echo 'FAIL: at the end'; exit 1`)
 
@@ -4320,14 +4318,15 @@ func TestRunNativeTestsActivityCarriesUnderLimitLogsComplete(t *testing.T) {
 	if result.Passed {
 		t.Error("Passed = true, want false")
 	}
-	if strings.Contains(result.Logs, "[... earlier output truncated ...]") {
+	want := strings.Repeat("x", 100000) + "FAIL: at the end\n"
+	if result.Logs != want {
+		t.Errorf("logs = %d bytes, want the whole %d-byte run byte-exact — no bounding, no marker", len(result.Logs), len(want))
+	}
+	if strings.Contains(result.Logs, "[wings: suite output exceeds") {
 		t.Error("logs carry a truncation marker; output must travel complete")
 	}
 	if !strings.Contains(result.Logs, "FAIL: at the end") {
 		t.Error("logs should keep the tail (where failures live)")
-	}
-	if len(result.Logs) < 100000 {
-		t.Errorf("logs length %d lost the bulk of a 100000-byte run", len(result.Logs))
 	}
 }
 
@@ -4673,8 +4672,8 @@ func TestRunTestSuiteActivity(t *testing.T) {
 
 // hugeSuiteCommand returns a shell command whose combined output is a HEAD
 // sentinel line, fill bytes of filler, and a tail sentinel line —
-// deterministic byte total, head and tail straddling the transport bound —
-// plus that total for marker assertions. exitCode picks the verdict: 1
+// deterministic byte total, sized far past any historical transport bound —
+// plus that total for whole-ride assertions. exitCode picks the verdict: 1
 // makes a red round, 0 a green one.
 func hugeSuiteCommand(exitCode int) (command string, head, tail string, total int) {
 	head, tail = "HEAD-SENTINEL", "THE-END-SENTINEL"
@@ -4684,110 +4683,14 @@ func hugeSuiteCommand(exitCode int) (command string, head, tail string, total in
 	return command, head, tail, total
 }
 
-// TestBoundedOutput pins the transport-bounding contract at the function
-// level: output that fits the limit travels byte-identical; larger output
-// keeps both ends — exactly the first testOutputTailLimit bytes, then a
-// marker line (the true total size, the fact of the cut, and when one was
-// written the path holding the complete record), then exactly the final
-// testOutputTailLimit bytes — so the head (where a multi-package suite's
-// failure blocks live) and the tail (where the summary trails last) both
-// survive the bound.
-func TestBoundedOutput(t *testing.T) {
-	t.Run("fits the limit, travels complete", func(t *testing.T) {
-		out := strings.Repeat("x", testOutputTailLimit-1)
-		for _, path := range []string{"", "/tmp/wings/wf.log"} {
-			if got := boundedOutput(path, out); got != out {
-				t.Errorf("boundedOutput(%q) bounded output that fits the limit (got %d bytes, want %d, byte-identical)", path, len(got), len(out))
-			}
-		}
-	})
-
-	t.Run("exactly the limit, travels complete", func(t *testing.T) {
-		out := strings.Repeat("x", testOutputTailLimit)
-		if got := boundedOutput("/tmp/wings/wf.log", out); got != out {
-			t.Errorf("boundedOutput bounded output at exactly the limit (got %d bytes, want %d, byte-identical)", len(got), len(out))
-		}
-	})
-
-	t.Run("over the limit keeps both ends around the marker", func(t *testing.T) {
-		head, tail := "HEAD-SENTINEL\n", "THE-END-SENTINEL\n"
-		out := head + strings.Repeat("y", testOutputTailLimit) + tail
-		got := boundedOutput("", out)
-		if !strings.HasPrefix(got, out[:testOutputTailLimit]) {
-			t.Errorf("bounded output lost the head: the first %d bytes must travel verbatim (where multi-package failure blocks live)", testOutputTailLimit)
-		}
-		if !strings.HasSuffix(got, out[len(out)-testOutputTailLimit:]) {
-			t.Errorf("bounded output lost the tail: the last %d bytes must travel verbatim (where the summary trails)", testOutputTailLimit)
-		}
-		wantMarker := fmt.Sprintf("[wings: suite output exceeds the transport limit — %d bytes total; the middle is cut, the first and last %d bytes follow]\n",
-			len(out), testOutputTailLimit)
-		if want := out[:testOutputTailLimit] + wantMarker + out[len(out)-testOutputTailLimit:]; got != want {
-			t.Errorf("bounded output = %d bytes, want %d — the first %d bytes, the marker, then the last %d bytes",
-				len(got), len(want), testOutputTailLimit, testOutputTailLimit)
-		}
-	})
-
-	t.Run("over the limit names the full record", func(t *testing.T) {
-		out := strings.Repeat("y", testOutputTailLimit+10)
-		const path = "/tmp/wings/wf-1.log"
-		got := boundedOutput(path, out)
-		if !strings.Contains(got, fmt.Sprintf("; full output: %s]", path)) {
-			t.Errorf("marker does not name the path holding the complete record: %q", path)
-		}
-		wantMarker := fmt.Sprintf("[wings: suite output exceeds the transport limit — %d bytes total; the middle is cut, the first and last %d bytes follow; full output: %s]\n",
-			len(out), testOutputTailLimit, path)
-		if want := out[:testOutputTailLimit] + wantMarker + out[len(out)-testOutputTailLimit:]; got != want {
-			t.Errorf("bounded output = %d bytes, want %d — the first %d bytes, the marker naming %q, then the last %d bytes",
-				len(got), len(want), testOutputTailLimit, path, testOutputTailLimit)
-		}
-	})
-
-	t.Run("1 byte over the limit", func(t *testing.T) {
-		out := strings.Repeat("x", testOutputTailLimit+1)
-		got := boundedOutput("", out)
-		wantMarker := fmt.Sprintf("[wings: suite output exceeds the transport limit — %d bytes total; the middle is cut, the first and last %d bytes follow]\n",
-			len(out), testOutputTailLimit)
-		want := out[:testOutputTailLimit] + wantMarker + out[len(out)-testOutputTailLimit:]
-		if got != want {
-			t.Errorf("bounded output = %d, want %d:\n got: %s\nwant: %s",
-				len(got), len(want), got, want)
-		}
-		if !strings.HasPrefix(got, out[:testOutputTailLimit]) {
-			t.Errorf("bounded output lost the head (first %d bytes)", testOutputTailLimit)
-		}
-		if !strings.HasSuffix(got, out[len(out)-testOutputTailLimit:]) {
-			t.Errorf("bounded output lost the tail (last %d bytes)", testOutputTailLimit)
-		}
-	})
-
-	t.Run("empty output travels complete", func(t *testing.T) {
-		out := ""
-		for _, path := range []string{"", "/tmp/wings/wf.log"} {
-			if got := boundedOutput(path, out); got != out {
-				t.Errorf("boundedOutput(%q) empty output (got %d bytes, want %d, byte-identical)", path, len(got), len(out))
-			}
-		}
-	})
-}
-
-// firstLine returns everything up to the first newline of s (all of s when
-// it has none), for readable assertions on bounded output.
-func firstLine(s string) string {
-	if i := strings.IndexByte(s, '\n'); i >= 0 {
-		return s[:i]
-	}
-	return s
-}
-
-// TestRunTestSuiteActivityHugeOutputTaskLogAndBoundedLogs pins the
-// payload-limit contract end to end, inside a real activity context: a red
-// round's over-limit output lands complete in the run's task log BEFORE the
-// result is bounded (the record never loses a byte), the bounded Logs keep
-// both ends around the marker, and the red round — dumping off, here —
-// still dumps the complete record into the worktree's default
-// .wings/test-output dir, whose path the marker names. A failing suite
-// stays a red round, not a system error.
-func TestRunTestSuiteActivityHugeOutputTaskLogAndBoundedLogs(t *testing.T) {
+// TestRunTestSuiteActivityHugeOutputRidesWholeAndDumps pins the
+// no-cropping contract end to end, inside a real activity context: a red
+// round's over-limit output rides whole in the result (byte-exact, no
+// truncation marker), and the complete record still lands in the run's
+// task log BEFORE the result is built and in the worktree's default
+// .wings/test-output dump dir, whose path the result names. A failing
+// suite stays a red round, not a system error.
+func TestRunTestSuiteActivityHugeOutputRidesWholeAndDumps(t *testing.T) {
 	dir := useTaskLogDir(t)
 	command, head, tail, total := hugeSuiteCommand(1)
 	wt := t.TempDir()
@@ -4810,20 +4713,16 @@ func TestRunTestSuiteActivityHugeOutputTaskLogAndBoundedLogs(t *testing.T) {
 		t.Error("Passed = true, want false on non-zero exit")
 	}
 	if !strings.Contains(res.Logs, head) {
-		t.Error("bounded logs lost the head (where multi-package failure blocks live)")
+		t.Error("logs lost the head (where multi-package failure blocks live)")
 	}
 	if !strings.Contains(res.Logs, tail) {
-		t.Error("bounded logs lost the tail (where the summary trails)")
+		t.Error("logs lost the tail (where the summary trails)")
 	}
-	if !strings.Contains(res.Logs, fmt.Sprintf("%d bytes total", total)) {
-		t.Errorf("marker does not name the true output size %d (logs %d bytes)", total, len(res.Logs))
+	if len(res.Logs) != total {
+		t.Errorf("logs = %d bytes, want the whole %d-byte record — no bounding, no marker", len(res.Logs), total)
 	}
-	m := regexp.MustCompile(`full output: ([^\]]+)\]`).FindStringSubmatch(res.Logs)
-	if m == nil {
-		t.Fatalf("marker does not name the complete record (logs %d bytes)", len(res.Logs))
-	}
-	if m[1] != res.DumpPath {
-		t.Errorf("marker names %q, want the dump path %q", m[1], res.DumpPath)
+	if strings.Contains(res.Logs, "[wings: suite output exceeds") {
+		t.Error("logs carry a truncation marker; suite output rides uncropped")
 	}
 	if dumpRe := regexp.MustCompile(`^\.wings/test-output/\d{8}-\d{6}\.log$`); !dumpRe.MatchString(res.DumpPath) {
 		t.Fatalf("DumpPath = %q, want the default-dir dump a red round writes even with dumping off", res.DumpPath)
@@ -4832,11 +4731,15 @@ func TestRunTestSuiteActivityHugeOutputTaskLogAndBoundedLogs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the dump (%q) is not readable: %v", res.DumpPath, err)
 	}
-	if record := string(data); !strings.Contains(record, head) || !strings.Contains(record, tail) {
-		t.Errorf("the dump lacks the complete record (head or tail missing): %d bytes, want %d", len(record), total)
+	record := string(data)
+	if len(record) != total || !strings.Contains(record, head) || !strings.Contains(record, tail) {
+		t.Errorf("the dump is not the complete record: %d bytes, want %d (head or tail missing)", len(record), total)
 	}
-	// The task log still holds the complete record, written before anything
-	// was bounded.
+	if record != res.Logs {
+		t.Errorf("the dump and the result diverge: dump %d bytes vs logs %d bytes", len(record), len(res.Logs))
+	}
+	// The task log still holds the complete record, written before the
+	// result was built.
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -4848,18 +4751,24 @@ func TestRunTestSuiteActivityHugeOutputTaskLogAndBoundedLogs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if record := string(data); !strings.Contains(record, head) || !strings.Contains(record, tail) {
-		t.Errorf("the task log lacks the complete record (head or tail missing): %d bytes", len(record))
+	logged := string(data)
+	if !strings.Contains(logged, head) || !strings.Contains(logged, tail) {
+		t.Errorf("the task log lost an end of the record: head present = %v, tail present = %v (%d bytes)",
+			strings.Contains(logged, head), strings.Contains(logged, tail), len(logged))
+	}
+	// A task-log entry is a writeTaskLog event block: a one-line
+	// "=== ... ===" header ahead of the body. That header is the log's own
+	// framing, not a crop — past it the record must ride whole, byte-exact.
+	if lineEnd := strings.IndexByte(logged, '\n'); lineEnd < 0 || logged[lineEnd+1:] != res.Logs {
+		t.Errorf("the task log is not the complete record past its event header: %d bytes, want the whole %d-byte run after the header line", len(logged), total)
 	}
 }
 
 // TestRunTestSuiteActivityHugeOutputNoTaskLog pins the unit-test path:
 // outside a real activity context no task log exists, and a green round
 // with dumping off still dumps the complete record into the worktree's
-// default .wings/test-output dir — so over-limit output still bounds,
-// the marker names the worktree dump (never the nonexistent task log), no
-// task-log file appears, and the dump itself holds the whole record the
-// bounded Logs cut the middle from.
+// default .wings/test-output dir — while the result's Logs ride whole, no
+// task-log file appears, and the dump holds the same complete record.
 func TestRunTestSuiteActivityHugeOutputNoTaskLog(t *testing.T) {
 	dir := useTaskLogDir(t)
 	command, head, tail, total := hugeSuiteCommand(0)
@@ -4876,18 +4785,14 @@ func TestRunTestSuiteActivityHugeOutputNoTaskLog(t *testing.T) {
 		t.Error("Passed = false, want true on exit 0")
 	}
 	if !strings.Contains(res.Logs, head) || !strings.Contains(res.Logs, tail) {
-		t.Errorf("bounded logs lost an end: head present = %v, tail present = %v (%d bytes)",
+		t.Errorf("logs lost an end: head present = %v, tail present = %v (%d bytes)",
 			strings.Contains(res.Logs, head), strings.Contains(res.Logs, tail), len(res.Logs))
 	}
-	if !strings.Contains(res.Logs, fmt.Sprintf("%d bytes total", total)) {
-		t.Errorf("marker does not name the true output size %d (logs %d bytes)", total, len(res.Logs))
+	if len(res.Logs) != total {
+		t.Errorf("logs = %d bytes, want the whole %d-byte record — no bounding, no marker", len(res.Logs), total)
 	}
-	m := regexp.MustCompile(`full output: ([^\]]+)\]`).FindStringSubmatch(res.Logs)
-	if m == nil {
-		t.Fatalf("marker does not name the complete record (logs %d bytes)", len(res.Logs))
-	}
-	if m[1] != res.DumpPath {
-		t.Errorf("marker names %q, want the dump path %q", m[1], res.DumpPath)
+	if strings.Contains(res.Logs, "[wings: suite output exceeds") {
+		t.Error("logs carry a truncation marker; suite output rides uncropped")
 	}
 	if dumpRe := regexp.MustCompile(`^\.wings/test-output/\d{8}-\d{6}\.log$`); !dumpRe.MatchString(res.DumpPath) {
 		t.Fatalf("DumpPath = %q, want the default-dir dump a green round writes with dumping off", res.DumpPath)
@@ -4896,11 +4801,9 @@ func TestRunTestSuiteActivityHugeOutputNoTaskLog(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the dump (%q) is not readable: %v", res.DumpPath, err)
 	}
-	if record := string(data); len(record) != total || !strings.Contains(record, head) || !strings.Contains(record, tail) {
+	record := string(data)
+	if len(record) != total || !strings.Contains(record, head) || !strings.Contains(record, tail) {
 		t.Errorf("the dump is not the complete record: %d bytes, want %d (head or tail missing)", len(record), total)
-	}
-	if strings.Contains(res.Logs, dir) {
-		t.Errorf("marker names the task log %q no context created: %q", dir, firstLine(res.Logs))
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -5195,12 +5098,12 @@ func TestRunTestSuiteActivityDumpsToDefaultDir(t *testing.T) {
 	})
 }
 
-// TestRunTestSuiteActivityHugeOutputDumpNamesWorktreeRecord pins the
-// over-limit contract with dumping on: the marker names the worktree dump
-// — readable by a jailed agent — instead of the task log, and the dump
-// file itself holds the complete record the result lost.
-func TestRunTestSuiteActivityHugeOutputDumpNamesWorktreeRecord(t *testing.T) {
-	dir := useTaskLogDir(t)
+// TestRunTestSuiteActivityHugeOutputDumpMatchesLogs pins the no-cropping
+// contract with dumping on: the result's Logs carry the complete record
+// whole, the worktree dump — readable by a jailed agent — holds the very
+// same complete record, and the two never diverge.
+func TestRunTestSuiteActivityHugeOutputDumpMatchesLogs(t *testing.T) {
+	useTaskLogDir(t)
 	command, head, tail, total := hugeSuiteCommand(1)
 	wt := t.TempDir()
 
@@ -5222,23 +5125,22 @@ func TestRunTestSuiteActivityHugeOutputDumpNamesWorktreeRecord(t *testing.T) {
 	if res.Passed {
 		t.Error("Passed = true, want false on non-zero exit")
 	}
-	m := regexp.MustCompile(`full output: ([^\]]+)\]`).FindStringSubmatch(res.Logs)
-	if m == nil {
-		t.Fatalf("marker does not name the full record: %q", firstLine(res.Logs))
-	}
-	if m[1] != res.DumpPath {
-		t.Errorf("marker names %q, want the dump path %q", m[1], res.DumpPath)
-	}
-	if strings.Contains(res.Logs, dir) {
-		t.Errorf("marker falls back to the task log %q despite a written dump: %q", dir, firstLine(res.Logs))
+	if res.DumpPath == "" {
+		t.Fatal("DumpPath empty, want the worktree dump the round wrote")
 	}
 	data, err := os.ReadFile(filepath.Join(wt, res.DumpPath))
 	if err != nil {
 		t.Fatalf("the dump (%q) is not readable: %v", res.DumpPath, err)
 	}
 	record := string(data)
-	if !strings.Contains(record, head) || !strings.Contains(record, tail) {
-		t.Errorf("the dump lacks the complete record (head or tail missing): %d bytes, want %d", len(record), total)
+	if len(record) != total || !strings.Contains(record, head) || !strings.Contains(record, tail) {
+		t.Errorf("the dump is not the complete record: %d bytes, want %d", len(record), total)
+	}
+	if len(res.Logs) != total || !strings.Contains(res.Logs, head) || !strings.Contains(res.Logs, tail) {
+		t.Errorf("logs are not the complete record: %d bytes, want %d", len(res.Logs), total)
+	}
+	if record != res.Logs {
+		t.Errorf("the dump and the logs diverge: dump %d bytes vs logs %d bytes — one record, two whole copies", len(record), len(res.Logs))
 	}
 }
 

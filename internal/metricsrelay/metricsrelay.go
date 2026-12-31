@@ -562,8 +562,8 @@ func (r *Registry) Views() []RegistrationView {
 // and the stored record shows instead.
 type inflightCapture struct {
 	start time.Time
-	req   *cappedBuffer
-	resp  *cappedBuffer
+	req   *captureBuffer
+	resp  *captureBuffer
 }
 
 // Relay is the loopback proxy: the metrics daemon owns its lifecycle.
@@ -584,7 +584,7 @@ type Relay struct {
 // inflightEnd the capture endpoints may serve the call's live extraction
 // off resp's growing buffer. The tee writes resp; req is the request-side
 // capture already teeing on the way upstream.
-func (r *Relay) inflightBegin(k captureKey, req, resp *cappedBuffer, start time.Time) {
+func (r *Relay) inflightBegin(k captureKey, req, resp *captureBuffer, start time.Time) {
 	r.inflightMu.Lock()
 	defer r.inflightMu.Unlock()
 	if r.inflight == nil {
@@ -1362,7 +1362,7 @@ func (r *Relay) serveProxy(w http.ResponseWriter, req *http.Request) {
 			strings.HasSuffix("/"+upstreamPath, "/v1/messages"))
 	// A keyed, inspected round's request body tees into the capture on its
 	// way upstream — the prompt side -cot renders. The tee never errors
-	// the forward: cappedBuffer discards past its bound.
+	// the forward: captureBuffer keeps everything written to it, uncapped.
 	//
 	// The forward is full duplex by shape: the upstream transport reads
 	// this request body from its own write goroutine while the response
@@ -1378,10 +1378,10 @@ func (r *Relay) serveProxy(w http.ResponseWriter, req *http.Request) {
 	if err := http.NewResponseController(w).EnableFullDuplex(); err != nil {
 		log.Printf("metricsrelay: full-duplex forward unavailable: %v", err)
 	}
-	var reqCap *cappedBuffer
+	var reqCap *captureBuffer
 	var body io.Reader = req.Body
 	if inspect && keyed {
-		reqCap = newCappedBuffer(contentCap)
+		reqCap = newCaptureBuffer()
 		body = io.TeeReader(req.Body, reqCap)
 	}
 	// The upstream leg rides the detached context (forwardContext): the
@@ -1427,13 +1427,13 @@ func (r *Relay) serveProxy(w http.ResponseWriter, req *http.Request) {
 	}
 
 	start := time.Now()
-	var respCap *cappedBuffer
+	var respCap *captureBuffer
 	if keyed && inspect {
 		// The keyed round's response side joins the in-flight overlay:
 		// from here until the capture files below (or the forward errors)
 		// the capture endpoints serve the stream's live extraction — the
 		// decode-stream face the -cot views poll mid-call.
-		respCap = newCappedBuffer(contentCap)
+		respCap = newCaptureBuffer()
 		ck := captureKey{task, role, round, run}
 		r.inflightBegin(ck, reqCap, respCap, start)
 		defer r.inflightEnd(ck)
@@ -1551,14 +1551,16 @@ func (r *Relay) serveManagedProxy(w http.ResponseWriter, req *http.Request, work
 			strings.HasSuffix("/"+upstreamPath, "/v1/messages"))
 	// Pre-flight wants the request's model (serves the model?), so an
 	// inspected request's body buffers up front — the same bytes replay
-	// upstream, and a keyed round's capture keeps them. Bodies past the
-	// cap forward from the buffered head plus the live remainder; their
-	// model reads unparsed and selection skips the model constraint.
+	// upstream, and a keyed round's capture keeps the complete body: the
+	// tee below carries the buffered head plus the live remainder whole
+	// into the capture, uncropped. Bodies past the parse cap forward from
+	// the buffered head plus the live remainder; their model reads
+	// unparsed and selection skips the model constraint.
 	// ponytail: the model field has sat first in both wires' request
-	// shapes so far — a body that big is a capture-truncating outlier
+	// shapes so far — a body that big is a parse-degrading outlier
 	// already.
 	var head []byte
-	var reqCap *cappedBuffer
+	var reqCap *captureBuffer
 	var body io.Reader = req.Body
 	if inspect {
 		b, err := io.ReadAll(io.LimitReader(req.Body, managedBodyCap))
@@ -1569,8 +1571,8 @@ func (r *Relay) serveManagedProxy(w http.ResponseWriter, req *http.Request, work
 		head = b
 		body = io.MultiReader(bytes.NewReader(head), req.Body)
 		if keyed {
-			reqCap = newCappedBuffer(contentCap)
-			reqCap.Write(head)
+			reqCap = newCaptureBuffer()
+			body = io.TeeReader(body, reqCap)
 		}
 	}
 	model := requestModel(head)
@@ -1618,14 +1620,14 @@ func (r *Relay) serveManagedProxy(w http.ResponseWriter, req *http.Request, work
 		http.Error(w, "metricsrelay: serving entry url has no scheme/host", http.StatusBadGateway)
 		return
 	}
-	var respCap *cappedBuffer
+	var respCap *captureBuffer
 	if keyed && inspect {
 		// The keyed round's response side joins the in-flight overlay:
 		// from here until observeManaged files the capture (or the
 		// forward errors) the capture endpoints serve the stream's live
 		// extraction — the decode-stream face the -cot views poll
 		// mid-call.
-		respCap = newCappedBuffer(contentCap)
+		respCap = newCaptureBuffer()
 		ck := captureKey{task, role, round, run}
 		r.inflightBegin(ck, reqCap, respCap, start)
 		defer r.inflightEnd(ck)
@@ -1663,7 +1665,7 @@ type managedRecord struct {
 	run      string
 	keyed    bool
 	inspect  bool
-	reqCap   *cappedBuffer
+	reqCap   *captureBuffer
 	consumer string
 }
 
@@ -1725,7 +1727,7 @@ func entryForward(k *ManagedKey, upstreamPath, rawQuery string) (string, bool) {
 // tee nowhere persistent), and returns what the observer needs. ok is
 // false when the forward never happened — the error response is already
 // written.
-func (r *Relay) forwardManaged(w http.ResponseWriter, req *http.Request, forward string, body io.Reader, wire, key string, inspect bool, respCap *cappedBuffer) (forwardResult, bool) {
+func (r *Relay) forwardManaged(w http.ResponseWriter, req *http.Request, forward string, body io.Reader, wire, key string, inspect bool, respCap *captureBuffer) (forwardResult, bool) {
 	// The upstream leg rides the detached context (forwardContext), same
 	// as the legacy path: the inbound connection's post-upload half-close
 	// must not cancel the forward mid-stream (the truncated-SSE tear
@@ -2038,8 +2040,7 @@ func (r *Relay) serveSeatProxy(w http.ResponseWriter, req *http.Request) {
 
 // requestModel reads the model field off a buffered request body — the
 // pre-flight's model dimension. A body that is not the plain JSON both
-// inspected shapes carry (including one truncated at the buffer cap)
-// reads "".
+// inspected shapes carry reads "".
 func requestModel(body []byte) string {
 	var head struct {
 		Model string `json:"model"`

@@ -112,8 +112,8 @@ func taskFilePresent(path string) bool {
 
 // taskRecheckNote is the standing prompt line telling a jailed round
 // where the run's task text lives. It rides every round of a -l run (the
-// file's presence is the gate), so a mid-work round whose prompt the
-// shrink or context-window gates trimmed can still recheck the task.
+// file's presence is the gate), so a mid-work round whose staged prompt
+// window left the task text out can still recheck the task.
 const taskRecheckNote = "The run's task text (title, brief, full description) is mounted read-only at .dh/task.md — read or grep it there any round your prompt no longer carries the task; the file is the submit-time snapshot and never changes mid-run."
 
 // WorktreeOutput reports the location of a created worktree.

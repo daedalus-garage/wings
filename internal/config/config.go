@@ -1517,7 +1517,7 @@ type TinyConfig struct {
 	DisablePlanReview *bool `yaml:"disable_plan_review,omitempty"`
 	// MaxInputTokens is the tiny input gate's ceiling: a `wings run` that
 	// resolves to the tiny flow refuses to start when its task input — the
-	// shrunken text (internal/shrink) the run would embed in every round
+	// raw text the run would embed in every round
 	// prompt — counts more than this many tokens. The gate fires at submit,
 	// before any workflow, worktree, or worker round, and the error tells
 	// the operator to split the task. Zero (the key unset or empty) means

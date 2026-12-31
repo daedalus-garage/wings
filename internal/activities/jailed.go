@@ -1222,8 +1222,8 @@ var ErrPromptOverWindow = errors.New("initial prompt exceeds the staged context 
 // the exact value every provider staging consumes); no
 // staged window, no arithmetic to refuse on, gate off. Refusal, not trim:
 // a round prompt is workflow-composed phase instructions — trimming it
-// would corrupt the phase — and dieting task text is the submit half of
-// the preflight (the tiny flow's max_input_tokens gate).
+// would corrupt the phase — and refusing oversized task text is the
+// submit half of the preflight (the tiny flow's max_input_tokens gate).
 // ponytail: the estimate covers only the prompt wings sends; a resumed
 // session's transcript projection is invisible here by design — the
 // api-error retry's fresh pi session (AgentRunInput.FreshRetry) is that
@@ -2462,11 +2462,15 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 		if model := envLookup(env, "OPENAI_MODEL"); model != "" {
 			prefixed := "openai/" + model
 			// The configured context window (anthropic.context_tokens) rides
-			// the same export claude reads; here it replaces the staged
-			// metadata's input side. The completion cap below has its own
+			// the same export claude reads; here it becomes the staged
+			// metadata's input side — an operator-declared window, not a
+			// cap: with no declaration nothing is staged (the 65536
+			// fallback budget is gone, per the 2026-12-31 no-cropping
+			// ruling), and aider feeds itself without a wings-side bound.
+			// The completion cap below has its own
 			// knob (anthropic.max_output_tokens, same channel) — the window
 			// says nothing about output size.
-			in := aiderMaxInputTokens
+			in := 0
 			if n, err := strconv.Atoi(envLookup(env, config.ContextTokensEnv)); err == nil && n > 0 {
 				in = n
 			}
@@ -2768,18 +2772,20 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 		// failover, no dry-hold, and no quota heartbeat fire on it; the
 		// workflow answers it with its own rider retry.
 		if last := finalOutputLine(out); last != "" && matchesAny(last, agentInputDeniedMarkers) {
-			return res, fmt.Errorf("%w: %s", ErrAgentInputDenied, redactSecrets(failureTail(out)))
+			return res, fmt.Errorf("%w: %s", ErrAgentInputDenied, redactSecrets(out))
 		}
 		// Feature D: the reason is the death face only — the ANSI-stripped
 		// final output line. No multi-line tail, no banner: the ai-jail
-		// access-report banner rode the old failureTail composition into
-		// the Temporal reason, where its ESC-heavy bytes rendered as
-		// garbage ahead of the exit status (#245's class). The wrap prefix
+		// access-report banner stayed out of the Temporal reason, where
+		// its ESC-heavy bytes rendered as garbage ahead of the exit status
+		// (#245's class). The wrap prefix
 		// and err below already carry the exit status, the diagnosis lives
 		// in the round's captured output, and the strip runs before
 		// redactSecrets so the reason carries neither escape bytes nor
-		// secrets. An outputless death carries the wrap prefix alone.
-		tail := capFailureReasonTail(stripANSIEscape(finalOutputLine(out)))
+		// secrets. The death line rides whole — no cap, per the
+		// 2026-12-31 no-cropping ruling. An outputless death carries the
+		// wrap prefix alone.
+		tail := stripANSIEscape(finalOutputLine(out))
 		if matchesAny(out, apiExhaustionMarkers) || matchesAny(out, apiErrorTextMarkers) {
 			return res, fmt.Errorf("%w: %w: %s", ErrAPIExhausted, err, redactSecrets(tail))
 		}
@@ -2822,7 +2828,7 @@ func runJailedRoundFolders(ctx context.Context, env []string, role SessionRole, 
 			}
 			if matchesAny(last, apiErrorTextMarkers) {
 				return res, fmt.Errorf("%w: %s round reported an api error and exited clean: %s",
-					ErrAPIExhausted, selected, redactSecrets(capFailureReasonTail(stripANSIEscape(last))))
+					ErrAPIExhausted, selected, redactSecrets(stripANSIEscape(last)))
 			}
 		}
 	}
@@ -2892,14 +2898,15 @@ const (
 )
 
 // The self-hosted models aider rounds serve are absent from litellm's model
-// DB, so litellm assumes a tiny default context window and aider over-fills
-// context until the backend errors. 64k in / 8k out restore sane budgeting
-// for aider's chat-history trimming and repo map. These are the fallbacks
-// for an unset anthropic.context_tokens (which rides ContextTokensEnv and
-// replaces the input side per round) and an unset anthropic.max_output_tokens
+// DB, so litellm would assume a tiny default context window; the staged
+// metadata declares the output side only — 8k out restores sane completion
+// budgeting — and stages no input budget (the 64k fallback was removed by
+// the 2026-12-31 no-cropping ruling: aider feeds itself without a
+// wings-side bound; the operator's anthropic.context_tokens still declares
+// the window when set). The output constant is the fallback
+// for an unset anthropic.max_output_tokens
 // (which rides MaxOutputTokensEnv and replaces the output side per round).
 const (
-	aiderMaxInputTokens  = 65536
 	aiderMaxOutputTokens = 8192
 )
 
@@ -2963,28 +2970,27 @@ func yamlFloat(v float64) string {
 
 // stageAiderModelFiles writes aider's model metadata and settings for the
 // prefixed model name the argv flag passes, keyed by that same name.
-// maxInputTokens is the context window the metadata declares — the config's
-// anthropic.context_tokens when set, the constant otherwise; maxOutputTokens
+// maxInputTokens is the operator-declared context window the metadata
+// carries — the config's anthropic.context_tokens when set; zero stages no
+// max_input_tokens at all (no wings-side input budget, per the
+// 2026-12-31 no-cropping ruling). maxOutputTokens
 // is the completion cap — anthropic.max_output_tokens when set, the
 // constant otherwise. sampler's non-nil fields join the settings' request
 // params (see aiderSampler). The metadata file is a JSON object keyed by
-// model name — a YAML sequence fails aider's json5 parse and aider then
-// only logs a stderr warning before continuing on litellm's tiny default
-// budget, which is exactly the silent over-fill this file exists to
-// prevent. Both files are needed: the metadata alone changes aider's
-// internal arithmetic (context budgeting, history trimming) but not the
-// wire request, so the completion cap must also ride
+// model name — a YAML sequence fails aider's json5 parse. The metadata file
+// changes aider's
+// internal arithmetic (context budgeting, history trimming) and the
+// wire request cap rides
 // extra_params.max_tokens. Standard litellm params (temperature, top_p,
 // presence_penalty, repetition_penalty) sit at extra_params' top level;
 // the provider-specific top_k/min_p sit under extra_body — litellm's
 // syntax for params it does not map natively.
 func stageAiderModelFiles(worktreePath, prefixedModel string, maxInputTokens, maxOutputTokens int, sampler aiderSampler) error {
-	metadata, err := json.Marshal(map[string]any{
-		prefixedModel: map[string]int{
-			"max_input_tokens":  maxInputTokens,
-			"max_output_tokens": maxOutputTokens,
-		},
-	})
+	entry := map[string]any{"max_output_tokens": maxOutputTokens}
+	if maxInputTokens > 0 {
+		entry["max_input_tokens"] = maxInputTokens
+	}
+	metadata, err := json.Marshal(map[string]any{prefixedModel: entry})
 	if err != nil {
 		return err
 	}
@@ -3585,48 +3591,6 @@ func NoDeliveryCapturedText(err error) string {
 	}
 	text, _, _ := strings.Cut(rest, noDeliveryCaptureEnd)
 	return strings.TrimSpace(text)
-}
-
-// maxFailureTailBytes caps the rendered failure message: ai-jail prints its
-// multi-KB access-report banner before exec'ing the agent, so the banner
-// dominates the message head and Temporal/UI truncation cuts the exit-time
-// error at the tail before anyone sees it. Carry the tail — the face that
-// names the death — instead, the same final-line rule finalOutputLine
-// (below) already applies to classification.
-const maxFailureTailBytes = 2000
-
-// failureTail returns out unchanged when it fits in maxFailureTailBytes,
-// otherwise the last maxFailureTailBytes bytes advanced to the first
-// newline at or after the cut so the first kept line is whole. The banner
-// head is noise; the tail carries the exit-time error line.
-func failureTail(out string) string {
-	if len(out) <= maxFailureTailBytes {
-		return out
-	}
-	tail := out[len(out)-maxFailureTailBytes:]
-	if i := strings.IndexByte(tail, '\n'); i >= 0 {
-		return tail[i+1:]
-	}
-	return tail
-}
-
-// maxFailureReasonBytes caps the variable portion of a jailed failure
-// reason — the ANSI-stripped death line, everything after the "ai-jail
-// agent run: exit status N: " wrap prefix — so even a pathological
-// single-line face can't swallow the reason the workflow and Temporal/UI
-// show. The banner is gone outright (Feature D: the reason is the death
-// line only); the cap bounds the death line itself.
-const maxFailureReasonBytes = 300
-
-// capFailureReasonTail truncates tail to maxFailureReasonBytes, appending
-// "..." when it is cut. Applied after ANSI stripping so the cut never
-// lands mid-escape.
-func capFailureReasonTail(tail string) string {
-	if len(tail) <= maxFailureReasonBytes {
-		return tail
-	}
-	// Keep the cut on a byte boundary per the 300-byte cap; "..." is 3 bytes.
-	return tail[:maxFailureReasonBytes-3] + "..."
 }
 
 // stripANSIEscape removes ANSI escape sequences from s: CSI sequences

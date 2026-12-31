@@ -26,7 +26,7 @@ func misrouteBreakerEnabled(ctx workflow.Context) bool {
 // so the same set of failures is the same signature whatever order
 // parallel packages reported them in. An output that names no failures —
 // another suite runner's face, or a red whose inventory is unrecoverable
-// — falls back to the bounded logs themselves, minus the dump-path
+// — falls back to the logs themselves, minus the dump-path
 // pointer line whose per-round timestamp would break every comparison.
 // The fallback is the stricter match (byte-identical logs), so it
 // under-fires into the standing streak cap before it ever over-fires.

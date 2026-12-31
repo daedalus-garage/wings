@@ -85,7 +85,7 @@ up.
 - [USAGE.md](USAGE.md) — the full usage reference: every command, flag,
   and flag interaction, with worked examples.
 - [TINY.md](TINY.md) — tiny mode, the micro-stepped atomic flow for small
-  self-hosted models (input diet, tool-call relay, per-role overrides,
+  self-hosted models (input gate, tool-call relay, per-role overrides,
   sizing checklist).
 - [MID.md](MID.md) — mid-tier mode for capable remote models on the
   deployment's own provider channel, and the verdict-repair reference both
@@ -379,10 +379,10 @@ issue never share live state). Re-running
   exclusion too (a jail audit mandate there would demand what their agents
   are forbidden to do), so a jail-touching task must run feature-dev or
   dev-only (filed out-of-scope 2026-09-30).
-- **History diet**: the agent's visible text and chain of thought come back
-  in the activity result tail-bounded to 16 KiB each (visible per round in
-  the Temporal UI), test logs likewise; the worker log keeps the full
-  untruncated stream.
+- **History uncropped**: the agent's visible text, chain of thought, and
+  test logs ride the activity results whole, whatever their size — no tail
+  bounds anywhere per the 2026-12-31 no-cropping ruling (visible per round
+  in the Temporal UI); the worker log keeps the full untruncated stream.
 - **Multiple projects / flows on one Temporal**: each deployment sets its own
   `temporal.task_queue`; workflow IDs (`<queue>-issue-<id>`, flow-scoped
   `<queue>-<flow>-issue-<id>` for the non-default flows) and worktree

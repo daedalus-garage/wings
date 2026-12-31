@@ -652,10 +652,9 @@ API outputted for the execution: the run-scoped newest relay capture,
 else the last round's claimed transcript, else the newest CoT-bearing
 finished round from the addressed execution's Temporal history (the
 daemon-down or aged-out fallback). The captured response renders whole,
-whatever its length; the relay's 1 MiB cap and its inline truncation
-marker bound the captured prompt instead — the request side, which this
-face never renders (it stays reachable through the capture record,
-/capture).
+whatever its length, and the captured prompt rides whole in the record —
+the request side, which this face never renders (it stays reachable
+through /capture).
 
 -c/--config is rejected for every log mode: the raw log and --status read
 the file by name alone, no config needed; -cot dials the resolved

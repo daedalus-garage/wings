@@ -212,16 +212,22 @@ func TestClaimRoundPersistsAndRefreshes(t *testing.T) {
 	})
 }
 
-// TestClaimRoundCapEvictsOldest pins the record's bound: past roundClaimCap
-// the claim whose start is oldest is dropped, and the incoming claim is in.
-func TestClaimRoundCapEvictsOldest(t *testing.T) {
+// TestClaimRoundKeepsEveryClaim pins the record's shape since the
+// no-cropping ruling: claims ride whole — seeding past the historical cap
+// (16) and claiming one more leaves every claim standing with its
+// attribution intact, the seeded oldest included, and the incoming claim
+// appended. No eviction, no replacement of another round's claim.
+func TestClaimRoundKeepsEveryClaim(t *testing.T) {
 	fakeHome(t)
 	wt := t.TempDir()
 
 	inActivityEnv(t, func(ctx context.Context) error {
 		_, runID := taskLogIdentity(ctx)
+		// 16 was the historical roundClaimCap; the pin crosses it to show
+		// nothing trims the record at or past that size anymore.
+		const seeded = 16
 		var claims []RoundAttribution
-		for i := 0; i < roundClaimCap; i++ {
+		for i := 0; i < seeded; i++ {
 			claims = append(claims, RoundAttribution{
 				ActivityID: fmt.Sprintf("act-%02d", i),
 				Workflow:   "wf",
@@ -236,22 +242,39 @@ func TestClaimRoundCapEvictsOldest(t *testing.T) {
 		claimRound(ctx, wt, "pi", RoleDev, "")
 
 		st, _ := readSessionState(wt)
-		if len(st.Runs[runID].Rounds) != roundClaimCap {
-			t.Fatalf("record holds %d claims, want the cap %d", len(st.Runs[runID].Rounds), roundClaimCap)
+		rounds := st.Runs[runID].Rounds
+		if len(rounds) != seeded+1 {
+			t.Fatalf("record holds %d claims, want all %d seeded plus the incoming one — nothing is evicted", len(rounds), seeded)
 		}
-		for _, r := range st.Runs[runID].Rounds {
-			if r.ActivityID == "act-00" {
-				t.Errorf("the oldest claim survived the eviction: %+v", r)
+		byID := map[string]RoundAttribution{}
+		for _, r := range rounds {
+			byID[r.ActivityID] = r
+		}
+		for i := 0; i < seeded; i++ {
+			id := fmt.Sprintf("act-%02d", i)
+			r, ok := byID[id]
+			if !ok {
+				t.Errorf("claim %s did not survive: the record keeps every claim, oldest included", id)
+				continue
+			}
+			if r.Agent != "claude" || r.Role != string(RoleDev) || r.RunID != fmt.Sprintf("run-%02d", i) {
+				t.Errorf("claim %s attribution drifted: %+v", id, r)
+			}
+			if !r.Started.Equal(claimBase.Add(time.Duration(i) * time.Minute)) {
+				t.Errorf("claim %s Started = %v, want the seeded %v — eviction would not rewrite it, but neither may anything else", id, r.Started, claimBase.Add(time.Duration(i)*time.Minute))
 			}
 		}
+		if _, ok := byID["act-00"]; !ok {
+			t.Errorf("the oldest claim was dropped; the record evicts nothing")
+		}
 		var landed bool
-		for _, r := range st.Runs[runID].Rounds {
+		for _, r := range rounds {
 			if r.Agent == "pi" && r.ActivityID != "" {
 				landed = true
 			}
 		}
 		if !landed {
-			t.Errorf("the incoming claim never landed: %+v", st.Runs[runID].Rounds)
+			t.Errorf("the incoming claim never landed: %+v", rounds)
 		}
 		return nil
 	})
