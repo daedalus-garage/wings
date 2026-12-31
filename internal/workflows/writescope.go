@@ -178,6 +178,15 @@ func (r *pipelineRun) enforceWriteScope(stage string, role activities.SessionRol
 			r.writeScopeViolations = 0
 			return reply, nil
 		}
+		// The violation record rides the run's workflow-local state
+		// (scopeViolations, maintainer ruling 2026-12-31): every verify
+		// that flagged this round's writes appends one entry — stage,
+		// role, and the raw violation strings, deletions included — so
+		// the reviewer seats later see the violation happened, whether or
+		// not this route-back's revert lands. Append-only: the clean
+		// verify above resets the route-back counter, never the record.
+		r.scopeViolations = append(r.scopeViolations,
+			fmt.Sprintf("%s (%s round): %s", stage, role, strings.Join(raw, "; ")))
 		r.writeScopeViolations++
 		if r.writeScopeViolations > maxWriteScopeViolations {
 			return reply, r.park(fmt.Sprintf("phase write-scope violation persisted: the %s session crossed its write scope %d times in a row (round %q) — a session that cannot respect its scope cannot converge; a maintainer must arbitrate:\n%s",
