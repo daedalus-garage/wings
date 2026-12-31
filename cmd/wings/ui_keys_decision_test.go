@@ -474,3 +474,541 @@ func TestKeysDecisionProbe(t *testing.T) {
 		}
 	})
 }
+
+// The parity faces (the verdict key dash parity task): the Decision row's
+// Actions dropdown (Edit, Validate, Check Now, Delete — no Replicate, no
+// Re-enable), the quota select naming the verdict format alone, the
+// persisted validate verdict surviving a restart, the quota check's
+// persistence, the delete's removal back to the config section, and the
+// verdict-call metrics fold — the pool keys' operational faces carried
+// onto the decision entry.
+
+// decisionCheckStub harnesses the dash beside a stub systemone endpoint for
+// the row's Validate/Check Now actions (returned as the url to store),
+// counting every hit.
+func decisionCheckStub(t *testing.T, hits *atomic.Int32, status int, body string) (*keysHarness, string) {
+	t.Helper()
+	h := newKeysHarness(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		w.Write([]byte(body))
+	}))
+	t.Cleanup(srv.Close)
+	return h, srv.URL
+}
+
+// decisionSaveForm posts the Decision form's field set with the named
+// quota format through the /keys decision save and returns the response
+// unread-redirected — the shape every entry seeding below rides.
+func decisionSaveForm(t *testing.T, h *keysHarness, rawURL, model, key, quotaFormat string) (int, http.Header, string) {
+	t.Helper()
+	f := decisionForm(rawURL, model, key)
+	f.Set("quota_format", quotaFormat)
+	return h.postForm(t, "/keys", f)
+}
+
+// decisionSection returns the rendered keys page's Decision API section —
+// the slice from the section div's opening tag on, so the pins below never
+// trip over the pool table's lookalike markup (its own key-actions
+// dropdowns, its Re-enable buttons, its quota selects) nor the dropdown
+// script's getElementById mention of the section's id.
+func decisionSection(page string) string {
+	start := strings.Index(page, `<div id="decision-api"`)
+	if start < 0 {
+		return ""
+	}
+	return page[start:]
+}
+
+// reopenKeysHarness builds a fresh harness over an existing harness's
+// store file — the restarted daemon's shape, the face every persistence
+// pin below reads through.
+func reopenKeysHarness(t *testing.T, dbPath string) *keysHarness {
+	t.Helper()
+	store, err := metricsrelay.OpenStore(dbPath, 0)
+	if err != nil {
+		t.Fatalf("reopen the harness store: %v", err)
+	}
+	t.Cleanup(func() { store.Close() })
+	h := &keysHarness{
+		store:  store,
+		pool:   metricsrelay.NewPool(store),
+		reg:    metricsrelay.NewRegistry(time.Minute),
+		led:    &metricsrelay.Ledger{},
+		dbPath: dbPath,
+	}
+	h.s = newUIServer(config.Config{}, h.led, nil, nil)
+	h.s.pool, h.s.registry, h.s.mstore = h.pool, h.reg, store
+	h.srv = httptest.NewServer(h.s.routes())
+	t.Cleanup(h.srv.Close)
+	return h
+}
+
+// seedVerdictCalls files five crafted reports into the harness's ledger —
+// two promoted 200s, a 500 fail-open, a no-answer fail-open, and one off
+// consult (never dialed, its duration the -1 face) — the mix every metrics
+// fold below reads back. The base stands six minutes before now at the
+// newest report, an age relTime renders in minutes.
+func seedVerdictCalls(t *testing.T, h *keysHarness) {
+	t.Helper()
+	base := time.Now().Add(-10 * time.Minute)
+	for _, vc := range []metricsrelay.VerdictCall{
+		{At: base, Outcome: metricsrelay.VerdictOutcomePromoted, Status: 200, DurationMS: 100},
+		{At: base.Add(time.Minute), Outcome: metricsrelay.VerdictOutcomePromoted, Status: 200, DurationMS: 300},
+		{At: base.Add(2 * time.Minute), Outcome: metricsrelay.VerdictOutcomeFailOpen, Status: 500, DurationMS: 200},
+		{At: base.Add(3 * time.Minute), Outcome: metricsrelay.VerdictOutcomeFailOpen, Status: 0, DurationMS: 50},
+		{At: base.Add(4 * time.Minute), Outcome: metricsrelay.VerdictOutcomeOff, DurationMS: -1},
+	} {
+		h.led.AppendVerdictCall(vc)
+	}
+}
+
+func TestKeysDecisionQuotaSelect(t *testing.T) {
+	t.Run("the form renders the verdict select alone", func(t *testing.T) {
+		h := newKeysHarness(t)
+		page := h.get(t, "/keys")
+		for _, want := range []string{
+			`id="df-quota"`,
+			`name="quota_format"`,
+			`value="verdict"`,
+			// The format's own note: the check, the binary ruling, the
+			// unknown quota face.
+			"one small classify check",
+		} {
+			if !strings.Contains(page, want) {
+				t.Errorf("the decision form lost %q:\n%s", want, page)
+			}
+		}
+		// The pool form's four provider members never ride the decision
+		// select — pinned on the form fragment, the decision form alone.
+		_, _, frag := h.postHX(t, "/keys", decisionForm("", "", ""))
+		for _, member := range []string{`value="plan-quota"`, `value="openrouter-key"`, `value="claude"`, `value="openai"`} {
+			if strings.Contains(frag, member) {
+				t.Errorf("the decision form's select carries the pool member %s:\n%s", member, frag)
+			}
+		}
+		// The pool's capacity machinery has no fields on this form (design
+		// decision 7): no tier, max_workers, or max_runs input.
+		for _, field := range []string{`name="tier"`, `name="max_workers"`, `name="max_runs"`} {
+			if strings.Contains(frag, field) {
+				t.Errorf("the decision form carries the pool capacity field %s:\n%s", field, frag)
+			}
+		}
+	})
+
+	t.Run("the verdict format saves onto the row", func(t *testing.T) {
+		h := newKeysHarness(t)
+		if code, _, _ := decisionSaveForm(t, h, "http://127.0.0.1:11434/v1", "tev1:latest", "sk-decision-material", "verdict"); code != http.StatusSeeOther {
+			t.Fatalf("save = %d, want the 303", code)
+		}
+		stored, found, err := h.store.Key(metricsrelay.DecisionAlias)
+		if err != nil || !found {
+			t.Fatalf("Key(verdict_repair) = (%+v, %v, %v), want the saved entry", stored, found, err)
+		}
+		if stored.QuotaFormat != metricsrelay.QuotaFormatVerdict {
+			t.Errorf("stored quota format = %q, want verdict", stored.QuotaFormat)
+		}
+		// The capacity fields the form never exposes store zero (design
+		// decision 7): the row is not pool-eligible and carries no cap.
+		if stored.MaxWorkers != 0 || stored.MaxRuns != 0 || stored.DryKind != "" {
+			t.Errorf("stored capacity = (workers %d, runs %d, dry %q), want the observational zero face",
+				stored.MaxWorkers, stored.MaxRuns, stored.DryKind)
+		}
+		// A create seeds the triple's unknown face: never a fabricated 0%.
+		if stored.QuotaUsedPercentage != -1 {
+			t.Errorf("stored percentage = %g, want the seeded unknown face -1", stored.QuotaUsedPercentage)
+		}
+		if !strings.Contains(decisionSection(h.get(t, "/keys")), ">verdict</td>") {
+			t.Errorf("the row's quota cell lost the declared format:\n%s", h.get(t, "/keys"))
+		}
+	})
+
+	t.Run("an empty format saves off", func(t *testing.T) {
+		h := newKeysHarness(t)
+		if code, _, _ := decisionSaveForm(t, h, "http://127.0.0.1:11434/v1", "tev1:latest", "", ""); code != http.StatusSeeOther {
+			t.Fatalf("save = %d, want the 303", code)
+		}
+		if stored, _, _ := h.store.Key(metricsrelay.DecisionAlias); stored.QuotaFormat != "" {
+			t.Errorf("stored quota format = %q, want empty (quota management off)", stored.QuotaFormat)
+		}
+	})
+
+	t.Run("a bogus format re-renders naming the enum", func(t *testing.T) {
+		h := newKeysHarness(t)
+		code, _, body := decisionSaveForm(t, h, "http://127.0.0.1:11434/v1", "tev1:latest", "", "bogus-quota")
+		if code != http.StatusOK {
+			t.Fatalf("save = %d, want the re-render", code)
+		}
+		if !strings.Contains(body, "the quota format is verdict") {
+			t.Errorf("the re-render lost the enum error:\n%s", body)
+		}
+		if _, found, _ := h.store.Key(metricsrelay.DecisionAlias); found {
+			t.Error("the refused save stored anyway")
+		}
+	})
+
+	t.Run("an edit preserves the stored verdict and quota faces", func(t *testing.T) {
+		h := newKeysHarness(t)
+		if code, _, _ := decisionSaveForm(t, h, "http://127.0.0.1:11434/v1", "tev1:latest", "sk-decision-material", "verdict"); code != http.StatusSeeOther {
+			t.Fatalf("save = %d, want the 303", code)
+		}
+		stamp := time.Now().Add(-time.Minute)
+		if err := h.store.SetKeyValidity(metricsrelay.DecisionAlias, "valid", stamp); err != nil {
+			t.Fatalf("SetKeyValidity: %v", err)
+		}
+
+		if code, _, _ := decisionSaveForm(t, h, "http://127.0.0.1:9200/v1", "qwen3-decision", "", "verdict"); code != http.StatusSeeOther {
+			t.Fatalf("edit = %d, want the 303", code)
+		}
+		stored, found, err := h.store.Key(metricsrelay.DecisionAlias)
+		if err != nil || !found {
+			t.Fatalf("Key(verdict_repair) = (%+v, %v, %v), want the edited entry", stored, found, err)
+		}
+		if stored.URL != "http://127.0.0.1:9200/v1" || stored.Models[0] != "qwen3-decision" {
+			t.Errorf("edited entry = %+v, want url/model updated", stored)
+		}
+		// The whole-row write would have wiped these back to zero faces;
+		// the edit carries them (preserve-on-edit, design decision 3).
+		if stored.Validity != "valid" || !stored.ValidatedAt.Equal(stamp) {
+			t.Errorf("edited verdict = (%q, %v), want the stored verdict preserved", stored.Validity, stored.ValidatedAt)
+		}
+		if stored.QuotaUsedPercentage != -1 {
+			t.Errorf("edited percentage = %g, want the unknown face preserved", stored.QuotaUsedPercentage)
+		}
+	})
+}
+
+// TestKeysDecisionRowFaces pins the Decision row's own render (design
+// decisions 3 and 4): the Actions dropdown with its adapted action set,
+// the quota/validity/verdict-call cells, and the config-sourced face's
+// dropdown-less row.
+func TestKeysDecisionRowFaces(t *testing.T) {
+	newManagedRow := func(t *testing.T) *keysHarness {
+		t.Helper()
+		h := newKeysHarness(t)
+		if code, _, _ := decisionSaveForm(t, h, "http://127.0.0.1:11434/v1", "tev1:latest", "sk-decision-material", "verdict"); code != http.StatusSeeOther {
+			t.Fatalf("save = %d, want the 303", code)
+		}
+		return h
+	}
+
+	t.Run("the managed row renders the Actions dropdown", func(t *testing.T) {
+		h := newManagedRow(t)
+		section := decisionSection(h.get(t, "/keys"))
+		for _, want := range []string{
+			`details class="key-actions`,
+			">Actions <",
+			`href="#decision-form"`, // Edit
+			`hx-post="/keys/decision/validate"`,
+			`hx-post="/keys/decision/check"`,
+			">Check Now<",
+			`hx-post="/keys/decision/delete"`,
+			"hx-confirm=",
+		} {
+			if !strings.Contains(section, want) {
+				t.Errorf("the decision row's dropdown lost %q:\n%s", want, section)
+			}
+		}
+		// The omitted actions (design decision 7): no Replicate (one
+		// reserved entry), no Re-enable (no dry state to clear).
+		for _, gone := range []string{"Replicate", "Re-enable"} {
+			if strings.Contains(section, gone) {
+				t.Errorf("the decision row's dropdown carries %q — the observational entry has no such action:\n%s", gone, section)
+			}
+		}
+	})
+
+	t.Run("a never-validated row renders the plain face", func(t *testing.T) {
+		h := newManagedRow(t)
+		section := decisionSection(h.get(t, "/keys"))
+		// The validity cell's plain face: the label uncolored, no verdict
+		// word on the dropdown's validate button.
+		if !strings.Contains(section, `<span class="">Validate</span>`) {
+			t.Errorf("the decision row lost the plain validate face:\n%s", section)
+		}
+		if strings.Contains(section, ">Valid</button>") || strings.Contains(section, ">Invalid</button>") {
+			t.Errorf("the unvalidated row rendered a verdict word:\n%s", section)
+		}
+		// The quota triple's unknown face: the format declared, no
+		// percentage invented.
+		if !strings.Contains(section, ">verdict</td>") {
+			t.Errorf("the row's quota cell lost the declared format:\n%s", section)
+		}
+	})
+
+	t.Run("the config-sourced row renders no dropdown", func(t *testing.T) {
+		h := newKeysHarness(t)
+		h.s.cfg.VerdictRepair = config.VerdictRepairConfig{URL: "http://config.example/v1", Model: "config-model"}
+		section := decisionSection(h.get(t, "/keys"))
+		for _, action := range []string{
+			`hx-post="/keys/decision/validate"`,
+			`hx-post="/keys/decision/check"`,
+			`hx-post="/keys/decision/delete"`,
+			`details class="key-actions`,
+		} {
+			if strings.Contains(section, action) {
+				t.Errorf("the config-sourced row rendered the decision action %q:\n%s", action, section)
+			}
+		}
+	})
+
+	t.Run("the verdict-call cell renders the zero face alone", func(t *testing.T) {
+		h := newManagedRow(t)
+		section := decisionSection(h.get(t, "/keys"))
+		if !strings.Contains(section, "0 calls · promoted 0 · fail-open 0 · off 0 · failures 0") {
+			t.Errorf("the row's metric cell lost the zero face:\n%s", section)
+		}
+		if !strings.Contains(section, "p50 — · p95 — · last —") {
+			t.Errorf("the row's metric cell lost the dash percentile face:\n%s", section)
+		}
+	})
+
+	t.Run("the verdict-call cell folds the ledger's reports", func(t *testing.T) {
+		h := newManagedRow(t)
+		seedVerdictCalls(t, h)
+		section := decisionSection(h.get(t, "/keys"))
+		if !strings.Contains(section, "4 calls · promoted 2 · fail-open 2 · off 1 · failures 2") {
+			t.Errorf("the row's metric cell lost the folded mix:\n%s", section)
+		}
+		if !strings.Contains(section, "p50 100ms · p95 300ms") {
+			t.Errorf("the row's metric cell lost the folded latencies:\n%s", section)
+		}
+		// The newest report stands six minutes before the wall clock.
+		if !strings.Contains(section, "last 6m ago") {
+			t.Errorf("the row's metric cell lost the last report's age:\n%s", section)
+		}
+	})
+}
+
+// TestKeysDecisionValidatePersists pins the persisted-validation face
+// (design decision 3): the row's Validate and Check Now actions run the
+// verdict format's one classify check and persist its verdict onto the
+// entry, the faces render green/red per the stored word, and the verdict
+// survives a server restart — beside the ad-hoc form Probe, which still
+// persists nothing.
+func TestKeysDecisionValidatePersists(t *testing.T) {
+	liveBody := `{"answers": {"verdict": {"type": "choice", "choice": "APPROVED", "confidence": 1}}}`
+
+	t.Run("validate persists the valid verdict", func(t *testing.T) {
+		var hits atomic.Int32
+		h, stubURL := decisionCheckStub(t, &hits, http.StatusOK, liveBody)
+		if code, _, _ := decisionSaveForm(t, h, stubURL, "tev1:latest", "sk-decision-material", "verdict"); code != http.StatusSeeOther {
+			t.Fatalf("save = %d, want the 303", code)
+		}
+
+		code, _, body := h.postForm(t, "/keys/decision/validate", url.Values{})
+		if code != http.StatusOK {
+			t.Fatalf("validate = %d, want the refreshed section body", code)
+		}
+		if !strings.Contains(body, "validated "+metricsrelay.DecisionAlias+" — valid at") {
+			t.Errorf("the validate flash lost its answer:\n%s", body)
+		}
+		stored, found, err := h.store.Key(metricsrelay.DecisionAlias)
+		if err != nil || !found {
+			t.Fatalf("Key(verdict_repair) = (%+v, %v, %v), want the row", stored, found, err)
+		}
+		if stored.Validity != "valid" || stored.ValidatedAt.IsZero() {
+			t.Errorf("stored verdict = (%q, %v), want valid at a stamped moment", stored.Validity, stored.ValidatedAt)
+		}
+		// The check never invents a percentage (the format has none).
+		if stored.QuotaUsedPercentage != -1 {
+			t.Errorf("stored percentage = %g, want the unknown face untouched", stored.QuotaUsedPercentage)
+		}
+		if got := hits.Load(); got != 1 {
+			t.Errorf("the stub saw %d requests, want exactly one classify call", got)
+		}
+		// The page re-render reads the persisted verdict back green.
+		section := decisionSection(h.get(t, "/keys"))
+		if !strings.Contains(section, ">Valid</button>") || !strings.Contains(section, "text-emerald-700") {
+			t.Errorf("the row lost the green valid face:\n%s", section)
+		}
+	})
+
+	t.Run("a refusal persists the invalid verdict", func(t *testing.T) {
+		var hits atomic.Int32
+		h, stubURL := decisionCheckStub(t, &hits, http.StatusInternalServerError, "boom")
+		if code, _, _ := decisionSaveForm(t, h, stubURL, "tev1:latest", "", "verdict"); code != http.StatusSeeOther {
+			t.Fatalf("save = %d, want the 303", code)
+		}
+
+		_, _, body := h.postForm(t, "/keys/decision/check", url.Values{})
+		if !strings.Contains(body, "checked "+metricsrelay.DecisionAlias+" — invalid at") {
+			t.Errorf("the check flash lost its answer:\n%s", body)
+		}
+		if stored, _, _ := h.store.Key(metricsrelay.DecisionAlias); stored.Validity != "invalid" || stored.ValidatedAt.IsZero() {
+			t.Errorf("stored verdict = (%q, %v), want the refusal persisted invalid", stored.Validity, stored.ValidatedAt)
+		}
+		section := decisionSection(h.get(t, "/keys"))
+		if !strings.Contains(section, ">Invalid</button>") || !strings.Contains(section, "text-red-600") {
+			t.Errorf("the row lost the red invalid face:\n%s", section)
+		}
+	})
+
+	t.Run("the stored face survives a restart", func(t *testing.T) {
+		var hits atomic.Int32
+		h, stubURL := decisionCheckStub(t, &hits, http.StatusOK, liveBody)
+		if code, _, _ := decisionSaveForm(t, h, stubURL, "tev1:latest", "sk-decision-material", "verdict"); code != http.StatusSeeOther {
+			t.Fatalf("save = %d, want the 303", code)
+		}
+		if _, _, body := h.postForm(t, "/keys/decision/validate", url.Values{}); !strings.Contains(body, "— valid at") {
+			t.Fatalf("the validate flash lost its answer:\n%s", body)
+		}
+		if err := h.store.Close(); err != nil {
+			t.Fatalf("close the validated store: %v", err)
+		}
+
+		h2 := reopenKeysHarness(t, h.dbPath)
+		section := decisionSection(h2.get(t, "/keys"))
+		if !strings.Contains(section, ">Valid</button>") || !strings.Contains(section, "text-emerald-700") {
+			t.Errorf("the restarted dash lost the persisted valid face:\n%s", section)
+		}
+		if !strings.Contains(section, ">verdict</td>") {
+			t.Errorf("the restarted dash lost the declared quota format:\n%s", section)
+		}
+	})
+
+	t.Run("a locked store refuses the actions", func(t *testing.T) {
+		h := newDecisionAuthHarness(t, "")
+		for _, route := range []string{"/keys/decision/validate", "/keys/decision/check", "/keys/decision/delete"} {
+			_, _, body := h.postForm(t, route, url.Values{})
+			if !strings.Contains(body, "the key store is locked") {
+				t.Errorf("POST %s flash = %q, want the locked refusal", route, body)
+			}
+		}
+		// A locked boot cannot unseal the rows back (Key reads found=false
+		// there), so nothing persisted is proven by reopening unlocked:
+		// the seeded entry still stands, carrying no validate verdict.
+		unlocked, err := metricsrelay.OpenStore(h.dbPath, 0, authPassphrase)
+		if err != nil {
+			t.Fatalf("reopen the store unlocked: %v", err)
+		}
+		defer unlocked.Close()
+		stored, found, err := unlocked.Key(metricsrelay.DecisionAlias)
+		if err != nil || !found {
+			t.Fatalf("read the seeded entry unlocked: found %v, err %v", found, err)
+		}
+		if stored.Validity != "" {
+			t.Errorf("stored validity = %q, want the locked actions to persist nothing", stored.Validity)
+		}
+	})
+
+	t.Run("an entry-less store refuses the actions", func(t *testing.T) {
+		h := newKeysHarness(t)
+		for _, route := range []string{"/keys/decision/validate", "/keys/decision/check", "/keys/decision/delete"} {
+			_, _, body := h.postForm(t, route, url.Values{})
+			if !strings.Contains(body, "no Decision API entry is stored") {
+				t.Errorf("POST %s flash = %q, want the entry-less refusal", route, body)
+			}
+		}
+	})
+}
+
+// TestKeysDecisionDelete pins the override's removal face (design decision
+// 4): Delete removes the dash-managed row so the section folds the config's
+// verdict_repair again, and the flash names the fallback with the
+// sealed-store caveat when the store carries a password.
+func TestKeysDecisionDelete(t *testing.T) {
+	t.Run("delete removes the row and folds the config back", func(t *testing.T) {
+		h := newKeysHarness(t)
+		h.s.cfg.VerdictRepair = config.VerdictRepairConfig{URL: "http://config.example/v1", Model: "config-model"}
+		if code, _, _ := decisionSaveForm(t, h, "http://127.0.0.1:11434/v1", "tev1:latest", "", "verdict"); code != http.StatusSeeOther {
+			t.Fatalf("save = %d, want the 303", code)
+		}
+
+		code, _, body := h.postForm(t, "/keys/decision/delete", url.Values{})
+		if code != http.StatusOK {
+			t.Fatalf("delete = %d, want the refreshed section body", code)
+		}
+		if !strings.Contains(body, "deleted "+metricsrelay.DecisionAlias) || !strings.Contains(body, "fall back to the config&#39;s") {
+			t.Errorf("the delete flash lost its answer:\n%s", body)
+		}
+		if _, found, _ := h.store.Key(metricsrelay.DecisionAlias); found {
+			t.Fatal("the delete left the stored row behind")
+		}
+		// The section folds the config again: no managed note, no actions.
+		section := decisionSection(h.get(t, "/keys"))
+		if strings.Contains(section, "dash-managed entry's values") || strings.Contains(section, `details class="key-actions`) {
+			t.Errorf("the deleted row's faces survived:\n%s", section)
+		}
+		if !strings.Contains(section, "the config's") {
+			t.Errorf("the section lost the config fold after the delete:\n%s", section)
+		}
+	})
+
+	t.Run("the flash names the sealed-store caveat", func(t *testing.T) {
+		h := newDecisionAuthHarness(t, authPassphrase) // sealed, booted unlocked
+		if code, _, _ := decisionSaveForm(t, h, "http://127.0.0.1:11434/v1", "tev1:latest", "", ""); code != http.StatusSeeOther {
+			t.Fatalf("save = %d, want the 303", code)
+		}
+		_, _, body := h.postForm(t, "/keys/decision/delete", url.Values{})
+		if !strings.Contains(body, "password-sealed") || !strings.Contains(body, "keep the config&#39;s section") {
+			t.Errorf("the delete flash lost the sealed caveat:\n%s", body)
+		}
+	})
+}
+
+// TestKeysDecisionMetricsFold pins the Q2 metric set's fold (design
+// decision 5): the verdict-usage reports summarize into the dialed call
+// count, the outcome mix (off rounds ride the mix, never the call count),
+// endpoint failures among the dialed, the nearest-rank p50/p95 of the
+// dialed latencies, and the last report's age — and a ledger that answers
+// nothing folds to the all-dash zero face.
+func TestKeysDecisionMetricsFold(t *testing.T) {
+	now := time.Now().Add(-2 * time.Hour)
+	seed := func(h *keysHarness) {
+		t.Helper()
+		base := now.Add(-5 * time.Minute)
+		for _, vc := range []metricsrelay.VerdictCall{
+			{At: base, Outcome: metricsrelay.VerdictOutcomePromoted, Status: 200, DurationMS: 100},
+			{At: base.Add(time.Minute), Outcome: metricsrelay.VerdictOutcomePromoted, Status: 200, DurationMS: 300},
+			{At: base.Add(2 * time.Minute), Outcome: metricsrelay.VerdictOutcomeFailOpen, Status: 500, DurationMS: 200},
+			{At: base.Add(3 * time.Minute), Outcome: metricsrelay.VerdictOutcomeFailOpen, Status: 0, DurationMS: 50},
+			{At: base.Add(4 * time.Minute), Outcome: metricsrelay.VerdictOutcomeOff, DurationMS: -1},
+		} {
+			h.led.AppendVerdictCall(vc)
+		}
+	}
+
+	t.Run("the reports fold into the Q2 set", func(t *testing.T) {
+		h := newKeysHarness(t)
+		seed(h)
+		m := h.s.verdictMetrics(now)
+		if m.Calls != 4 {
+			t.Errorf("calls = %d, want the four dialed reports (the off consult dialed nothing)", m.Calls)
+		}
+		if m.Promoted != 2 || m.FailOpen != 2 || m.Off != 1 {
+			t.Errorf("outcome mix = (promoted %d, fail-open %d, off %d), want 2/2/1", m.Promoted, m.FailOpen, m.Off)
+		}
+		if m.Failures != 2 {
+			t.Errorf("failures = %d, want the 500 and the no-answer call among the dialed", m.Failures)
+		}
+		if m.P50 != "100ms" || m.P95 != "300ms" {
+			t.Errorf("latencies = (p50 %q, p95 %q), want the nearest-rank 100ms/300ms", m.P50, m.P95)
+		}
+		// The newest report stands one minute before the fold clock.
+		if m.Last != "1m ago" {
+			t.Errorf("last = %q, want the newest report's age against the fold clock", m.Last)
+		}
+	})
+
+	t.Run("a quiet ledger folds the zero face", func(t *testing.T) {
+		h := newKeysHarness(t)
+		m := h.s.verdictMetrics(now)
+		if m.Calls != 0 || m.Promoted != 0 || m.FailOpen != 0 || m.Off != 0 || m.Failures != 0 {
+			t.Errorf("quiet fold = %+v, want the zero counts", m)
+		}
+		if m.P50 != "—" || m.P95 != "—" || m.Last != "—" {
+			t.Errorf("quiet fold = (p50 %q, p95 %q, last %q), want the all-dash face", m.P50, m.P95, m.Last)
+		}
+	})
+
+	t.Run("an unwired ledger folds the zero face too", func(t *testing.T) {
+		s := newUIServer(config.Config{}, nil, nil, nil)
+		m := s.verdictMetrics(now)
+		if m.Calls != 0 || m.P50 != "—" || m.Last != "—" {
+			t.Errorf("unwired fold = %+v, want the all-dash zero face", m)
+		}
+	})
+}

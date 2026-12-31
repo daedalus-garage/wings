@@ -766,9 +766,14 @@ type keysPageData struct {
 	SeatSnippet  uiSeatSnippet
 	Decision     uiDecisionRow
 	DecisionForm uiDecisionForm
-	Auth         uiKeyAuth
-	Flash        string
-	Collision    []string
+	// DecisionFlash is the Decision section's own action flash — the
+	// validate/check/delete answers render inside the section's
+	// refreshable body (frag_decision_body), not the page-level slot the
+	// saves and the pool actions answer into.
+	DecisionFlash string
+	Auth          uiKeyAuth
+	Flash         string
+	Collision     []string
 }
 
 // uiSeatSnippet is the seat's worker-config face (S4): the provider block
@@ -795,6 +800,19 @@ type uiDecisionRow struct {
 	Key    string // masked, "—" when unset — the material is never rendered
 	Export string // the env names a worker boot exports, "—" when none
 	Set    bool   // url and model both set — the repair layer's own on-rule
+	// QuotaFormat is the stored entry's declared quota format ("verdict",
+	// or empty when none is declared); the row's quota face names it.
+	QuotaFormat string
+	// The stored validate verdict's face (design decision 3), the pool
+	// rows' validateFace shapes: green Valid, red Invalid, plain
+	// Validate-not-attempted, with the verdict's age.
+	ValidateLabel string
+	ValidateCls   string
+	ValidatedAgo  string // "—" when never validated
+	// Metrics is the Q2-ruled verdict-call set folded from the repair
+	// path's reports: total dialed call count, the outcome mix, endpoint
+	// failures, the p50/p95 classify latency, and the last call's age.
+	Metrics uiVerdictMetrics
 	// Managed names the row's source (D7): true — the values fold the
 	// dash-managed entry (alias verdict_repair, wire decision), which
 	// overrides the config's section at worker boot while the store is
@@ -806,6 +824,22 @@ type uiDecisionRow struct {
 	// and never adopt the entry; the boot-export claim above holds only
 	// from a passwordless store.
 	Sealed bool
+}
+
+// uiVerdictMetrics is the Decision row's verdict-call fold (Q2): the
+// repair path's reports summarized — the dialed classify calls counted,
+// the outcome mix over every report (off rounds dialed nothing and ride
+// the mix, not the call count), endpoint failures among the dialed, the
+// nearest-rank p50/p95 of the dialed latencies, and the last report's age.
+type uiVerdictMetrics struct {
+	Calls    int64
+	Promoted int64
+	FailOpen int64
+	Off      int64
+	Failures int64
+	P50      string // "—" when no dialed call stands
+	P95      string
+	Last     string // "—" when no report stands
 }
 
 // decisionEntry reads the dash-managed Decision API entry (D5): found
@@ -842,6 +876,11 @@ func (s *uiServer) decisionRow() uiDecisionRow {
 			vr.Model = k.Models[0]
 		}
 		row.Managed = true
+		row.QuotaFormat = k.QuotaFormat
+		row.ValidateLabel, row.ValidateCls = validateFace(k.Validity)
+		if !k.ValidatedAt.IsZero() {
+			row.ValidatedAgo = relTime(k.ValidatedAt, time.Now())
+		}
 	}
 	row.URL = vr.URL
 	row.Model = vr.Model
@@ -871,7 +910,58 @@ func (s *uiServer) decisionRow() uiDecisionRow {
 	if row.Export == "" {
 		row.Export = "—"
 	}
+	// The metrics fold runs whatever the entry's source: the repair path
+	// reports the endpoint it armed from — a config-section endpoint's
+	// calls count like a managed entry's. The section is the page's
+	// static content (outside the polled region), so a wall clock is its
+	// render time; the polled payloads' data-derived determinism rule
+	// does not reach here.
+	row.Metrics = s.verdictMetrics(time.Now())
 	return row
+}
+
+// verdictMetrics folds the ledger's verdict-usage reports into the Q2
+// set: dialed calls counted, the outcome mix over every report (the off
+// bucket dialed nothing — it rides the mix, never the call count),
+// endpoint failures among the dialed (no HTTP answer or a non-2xx), the
+// nearest-rank p50/p95 of the dialed latencies, and the last report's
+// age. A ledger that answers nothing folds to the all-dash zero face.
+func (s *uiServer) verdictMetrics(now time.Time) uiVerdictMetrics {
+	m := uiVerdictMetrics{P50: "—", P95: "—", Last: "—"}
+	if s.ledger == nil {
+		return m
+	}
+	var durs []int64
+	var last time.Time
+	for _, c := range s.ledger.VerdictCalls() {
+		switch c.Outcome {
+		case metricsrelay.VerdictOutcomePromoted:
+			m.Promoted++
+		case metricsrelay.VerdictOutcomeFailOpen:
+			m.FailOpen++
+		case metricsrelay.VerdictOutcomeOff:
+			m.Off++
+		}
+		if c.DurationMS >= 0 {
+			m.Calls++
+			if c.Status == 0 || c.Status < 200 || c.Status > 299 {
+				m.Failures++
+			}
+			durs = append(durs, c.DurationMS)
+		}
+		if c.At.After(last) {
+			last = c.At
+		}
+	}
+	if len(durs) > 0 {
+		sort.Slice(durs, func(i, j int) bool { return durs[i] < durs[j] })
+		m.P50 = latencyDur(time.Duration(percentile(durs, 50)) * time.Millisecond)
+		m.P95 = latencyDur(time.Duration(percentile(durs, 95)) * time.Millisecond)
+	}
+	if !last.IsZero() {
+		m.Last = relTime(last, now)
+	}
+	return m
 }
 
 // uiDecisionForm is the Decision API section's inline form state (D6):
@@ -879,14 +969,15 @@ func (s *uiServer) decisionRow() uiDecisionRow {
 // render gate — the store wired and unlocked; a locked or unwired store
 // renders the read-only row alone.
 type uiDecisionForm struct {
-	Open      bool
-	Editing   bool
-	URL       string
-	Model     string
-	HasKey    bool
-	KeyMasked string
-	Errors    map[string]string
-	Err       string
+	Open        bool
+	Editing     bool
+	URL         string
+	Model       string
+	QuotaFormat string // the declared quota format: "" (off) or "verdict"
+	HasKey      bool
+	KeyMasked   string
+	Errors      map[string]string
+	Err         string
 	// Sealed is the store's at-rest face (uiDecisionRow.Sealed): it
 	// qualifies the form note's boot-export claim — a password-sealed
 	// store boots locked for workers, so the saved entry overrides the
@@ -914,6 +1005,7 @@ func (s *uiServer) decisionFormFor() uiDecisionForm {
 	if len(k.Models) > 0 {
 		form.Model = k.Models[0]
 	}
+	form.QuotaFormat = k.QuotaFormat
 	form.HasKey = k.Key != ""
 	form.KeyMasked = metricsrelay.MaskKey(k.Key)
 	return form
@@ -1455,8 +1547,9 @@ func (s *uiServer) saveDecision(w http.ResponseWriter, req *http.Request) {
 	}
 	urlStr := strings.TrimSpace(req.FormValue("url"))
 	model := strings.TrimSpace(req.FormValue("model"))
+	quotaFormat := strings.TrimSpace(req.FormValue("quota_format"))
 	keyMaterial := req.FormValue("key")
-	form := uiDecisionForm{Open: true, URL: urlStr, Model: model, Errors: map[string]string{}}
+	form := uiDecisionForm{Open: true, URL: urlStr, Model: model, QuotaFormat: quotaFormat, Errors: map[string]string{}}
 	stored, found, err := s.mstore.Key(metricsrelay.DecisionAlias)
 	legacy := err == nil && found && stored.Wire != metricsrelay.WireDecision
 	if err != nil || !found || stored.Wire != metricsrelay.WireDecision {
@@ -1475,6 +1568,15 @@ func (s *uiServer) saveDecision(w http.ResponseWriter, req *http.Request) {
 	if model == "" {
 		form.Errors["model"] = "a model is required — the repair layer names no decision model without it."
 	}
+	// The quota format's enum (the parity task): this form names the
+	// verdict format alone — the pool form's four provider members never
+	// ride it — and a bogus value errors loud naming the enum, the pool
+	// form's copy shape (keyFromForm's provider case).
+	switch quotaFormat {
+	case "", metricsrelay.QuotaFormatVerdict:
+	default:
+		form.Errors["quota_format"] = "the quota format is verdict — the one smallest classify check — or empty for off."
+	}
 	if len(form.Errors) > 0 {
 		fail(form)
 		return
@@ -1485,13 +1587,14 @@ func (s *uiServer) saveDecision(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	k := metricsrelay.ManagedKey{
-		Alias:     metricsrelay.DecisionAlias,
-		Wire:      metricsrelay.WireDecision,
-		URL:       urlStr,
-		Models:    []string{model},
-		Tier:      1,
-		Enabled:   true,
-		UpdatedAt: time.Now(),
+		Alias:       metricsrelay.DecisionAlias,
+		Wire:        metricsrelay.WireDecision,
+		URL:         urlStr,
+		Models:      []string{model},
+		Tier:        1,
+		Enabled:     true,
+		QuotaFormat: quotaFormat,
+		UpdatedAt:   time.Now(),
 	}
 	// Write-only key: re-submitted only on change — blank on an edit keeps
 	// the stored material; a create may leave it unset (the key is
@@ -1500,6 +1603,22 @@ func (s *uiServer) saveDecision(w http.ResponseWriter, req *http.Request) {
 		k.Key = keyMaterial
 	} else if found {
 		k.Key = stored.Key
+	}
+	if found {
+		// The edit carries the state a whole-row PutKey would otherwise
+		// wipe back to zero faces: the observed quota triple, the stored
+		// validate verdict (preserve-on-edit, design decision 3), and the
+		// dry/LRU columns the observational row never carries but a
+		// whole-row write would still zero.
+		k.QuotaWindowType, k.QuotaUsedPercentage, k.QuotaResetTimestamp = stored.QuotaWindowType, stored.QuotaUsedPercentage, stored.QuotaResetTimestamp
+		k.Validity, k.ValidatedAt = stored.Validity, stored.ValidatedAt
+		k.DryKind, k.DryUntil, k.DrySince, k.LastUsed = stored.DryKind, stored.DryUntil, stored.DrySince, stored.LastUsed
+	} else {
+		// A create seeds the triple's unknown face: the zero percentage
+		// would persist as a real, fully-unspent 0% — absent fields are
+		// never guessed (UQ7), and the verdict format has no percentage
+		// source at all.
+		k.QuotaUsedPercentage = -1
 	}
 	if err := s.mstore.PutKey(k); err != nil {
 		form.Err = err.Error()
@@ -1539,6 +1658,112 @@ func (s *uiServer) decisionProbe(w http.ResponseWriter, req *http.Request) {
 		Err:    p.Err,
 		At:     time.Now().Format("15:04:05"),
 	})
+}
+
+// decisionQuotaRun is the Decision row's Validate and Check Now engine
+// (the parity task's design decisions 1 and 3): the stored entry's
+// standing QuotaCheck — the verdict format's one smallest classify call —
+// whose answer the check persists (Validity/ValidatedAt; the quota-state
+// triple stays unknown, the format has no percentage source). The
+// refreshed section body is the answer: the row's faces re-read from the
+// store, the flash line above them names what ran. Both actions dial the
+// same single check — the ruling makes the prompt check the format's only
+// check, so the two buttons differ in word, not in wire.
+func (s *uiServer) decisionQuotaRun(w http.ResponseWriter, req *http.Request, verb string) {
+	body := func(flash string) {
+		d := s.keysPageData(req)
+		d.DecisionFlash = flash
+		s.render(w, http.StatusOK, "frag_decision_body", d)
+	}
+	if s.mstore == nil || s.pool == nil {
+		body("the managed pool is not wired — the keys screen needs the sqlite metrics store")
+		return
+	}
+	if s.mstore.Locked() {
+		body("the key store is locked — unlock it on the Keys screen to operate the Decision API entry")
+		return
+	}
+	k, found, err := s.mstore.Key(metricsrelay.DecisionAlias)
+	if err != nil {
+		body("read key: " + err.Error())
+		return
+	}
+	if !found || k.Wire != metricsrelay.WireDecision {
+		body("no Decision API entry is stored — save one in the form below first")
+		return
+	}
+	// The format-less row refuses before the check (the pool Check Now's
+	// honest shape, checkKeyRow's provider gate): the "— none —" save is a
+	// first-class state and QuotaCheck's gated-off arm dials nothing and
+	// persists nothing, so running it would flash a stored verdict that
+	// was never checked or stored.
+	if k.QuotaFormat == "" {
+		body("no quota provider declared for " + metricsrelay.DecisionAlias + " — pick verdict on the form below to enable checks")
+		return
+	}
+	if err := s.pool.QuotaCheck(&k); err != nil {
+		body(verb + " " + metricsrelay.DecisionAlias + " — " + err.Error())
+		return
+	}
+	body(verb + " " + metricsrelay.DecisionAlias + " — " + k.Validity + " at " + time.Now().Format("15:04:05") + ". The verdict is stored — the row's face reads it back on refresh. The quota face stays unknown: the verdict format has no usage percentage.")
+}
+
+// decisionValidate is POST /keys/decision/validate — the dropdown's
+// Validate action: the verdict check, its verdict persisted onto the row.
+func (s *uiServer) decisionValidate(w http.ResponseWriter, req *http.Request) {
+	s.decisionQuotaRun(w, req, "validated")
+}
+
+// decisionCheck is POST /keys/decision/check — the dropdown's Check Now:
+// the same verdict check as the Validate action (the ruling makes the
+// prompt check the format's only check), quota face unknown as ever.
+func (s *uiServer) decisionCheck(w http.ResponseWriter, req *http.Request) {
+	s.decisionQuotaRun(w, req, "checked")
+}
+
+// decisionDelete is POST /keys/decision/delete — the dropdown's Delete
+// action: the dash-managed override's removal (design decision 4). Worker
+// boots fall back to the config's verdict_repair section — subject to the
+// sealed-store caveat the section already states, named in the flash.
+// The pool's delete route keeps its D12 refusal: this section is the
+// decision row's only remover.
+func (s *uiServer) decisionDelete(w http.ResponseWriter, req *http.Request) {
+	body := func(flash string) {
+		d := s.keysPageData(req)
+		d.DecisionFlash = flash
+		s.render(w, http.StatusOK, "frag_decision_body", d)
+	}
+	if s.mstore == nil {
+		body("the managed pool is not wired — the keys screen needs the sqlite metrics store")
+		return
+	}
+	if s.mstore.Locked() {
+		body("the key store is locked — unlock it on the Keys screen to operate the Decision API entry")
+		return
+	}
+	k, found, err := s.mstore.Key(metricsrelay.DecisionAlias)
+	if err != nil {
+		body("read key: " + err.Error())
+		return
+	}
+	if !found {
+		body("no Decision API entry is stored")
+		return
+	}
+	if k.Wire != metricsrelay.WireDecision {
+		body("the alias verdict_repair is held by a legacy pool key — remove it through the pool's own remove")
+		return
+	}
+	if err := s.mstore.DeleteKey(metricsrelay.DecisionAlias); err != nil {
+		body("delete key: " + err.Error())
+		return
+	}
+	s.eyesSyncLayout()
+	flash := "deleted " + metricsrelay.DecisionAlias + " — the dash-managed override is gone; worker boots fall back to the config's verdict_repair section at their next boot."
+	if s.mstore.HasPassword() {
+		flash += " This store is password-sealed and workers hold no dash password, so their boots read it locked and keep the config's section until it is unsealed."
+	}
+	body(flash)
 }
 
 // keyFromForm validates the submitted fields — the inline-error set — and

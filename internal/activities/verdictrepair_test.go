@@ -572,3 +572,199 @@ func TestRepairReviewVerdictWireFaces(t *testing.T) {
 		}
 	})
 }
+
+// reportedVerdict is one usage report the stub relay endpoint received:
+// the request's path plus the payload's three fields, the call facts as
+// pointers so a missing field is distinguishable from a zero one (the
+// nullable report payload — absent means the consult dialed nothing).
+type reportedVerdict struct {
+	path       string
+	outcome    string
+	status     *int
+	durationMS *int64
+}
+
+// TestRepairFilesUsageReport pins the repair path's fire-and-forget
+// telemetry (the verdict parity task, design decision 5): every consult
+// files exactly one report with the metrics relay — the consult's outcome
+// (the Q2 mix: promoted / fail-open / off) with the classify call's HTTP
+// status and latency riding only when a call was actually dialed —
+// delivered to the relay's /verdict/report path derived from the staged
+// relay roots, and a dead or absent relay never blocks or fails the repair
+// (the fail-open contract covers its telemetry too).
+func TestRepairFilesUsageReport(t *testing.T) {
+	// reportStub answers the relay's report endpoint, recording every
+	// payload and signaling its arrival — the await below makes the
+	// fire-and-forget goroutine's delivery observable.
+	reportStub := func(t *testing.T) (*httptest.Server, chan reportedVerdict) {
+		t.Helper()
+		ch := make(chan reportedVerdict, 8)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Outcome    string `json:"outcome"`
+				Status     *int   `json:"status"`
+				DurationMS *int64 `json:"duration_ms"`
+			}
+			json.NewDecoder(r.Body).Decode(&body)
+			ch <- reportedVerdict{path: r.URL.Path, outcome: body.Outcome, status: body.Status, durationMS: body.DurationMS}
+			w.Write([]byte("{}"))
+		}))
+		t.Cleanup(srv.Close)
+		return srv, ch
+	}
+	awaitReport := func(t *testing.T, ch chan reportedVerdict) reportedVerdict {
+		t.Helper()
+		select {
+		case rep := <-ch:
+			return rep
+		case <-time.After(5 * time.Second):
+			t.Fatal("the usage report never arrived at the relay")
+			return reportedVerdict{}
+		}
+	}
+	assertOutcome := func(t *testing.T, rep reportedVerdict, wantOutcome string) {
+		t.Helper()
+		if rep.path != "/verdict/report" {
+			t.Errorf("report path = %q, want the relay's verdict report endpoint", rep.path)
+		}
+		if rep.outcome != wantOutcome {
+			t.Errorf("report outcome = %q, want %q", rep.outcome, wantOutcome)
+		}
+	}
+
+	t.Run("a promoted consult files one promoted report with the call facts", func(t *testing.T) {
+		cs := newClassifyServer(t, "APPROVED", 0.95)
+		armVerdictRepair(t, cs, "")
+		srv, ch := reportStub(t)
+		t.Setenv(config.MetricsRelayAnthropicEnv, srv.URL)
+
+		in := ReviewResult{NoVerdict: true, Comments: "folded"}
+		out := repairReviewVerdict(context.Background(), in)
+
+		if !out.Approved {
+			t.Errorf("Approved = false, want the promoted round the report names")
+		}
+		rep := awaitReport(t, ch)
+		assertOutcome(t, rep, "promoted")
+		if rep.status == nil || *rep.status != http.StatusOK {
+			t.Errorf("report status = %v, want the classify call's 200", rep.status)
+		}
+		if rep.durationMS == nil || *rep.durationMS < 0 {
+			t.Errorf("report duration = %v, want the dialed call's non-negative latency", rep.durationMS)
+		}
+	})
+
+	t.Run("a classified-but-not-promoted consult files one fail-open report", func(t *testing.T) {
+		cs := newClassifyServer(t, "CHANGES_REQUESTED", 0.5)
+		armVerdictRepair(t, cs, "")
+		srv, ch := reportStub(t)
+		t.Setenv(config.MetricsRelayOpenAIEnv, srv.URL) // the other staged root works too
+
+		out := repairReviewVerdict(context.Background(), ReviewResult{NoVerdict: true, Comments: "folded"})
+
+		if out.Approved {
+			t.Error("Approved = true, want the below-threshold round to keep its pre-repair behavior")
+		}
+		rep := awaitReport(t, ch)
+		assertOutcome(t, rep, "fail-open")
+		if rep.status == nil || *rep.status != http.StatusOK {
+			t.Errorf("report status = %v, want the dialed call's 200 (the classify ran, it just did not promote)", rep.status)
+		}
+	})
+
+	t.Run("a refused classify files one fail-open report", func(t *testing.T) {
+		cs := newClassifyServer(t, "APPROVED", 1)
+		cs.status = http.StatusInternalServerError
+		armVerdictRepair(t, cs, "")
+		srv, ch := reportStub(t)
+		t.Setenv(config.MetricsRelayAnthropicEnv, srv.URL)
+
+		repairReviewVerdict(context.Background(), ReviewResult{NoVerdict: true, Comments: "folded"})
+
+		rep := awaitReport(t, ch)
+		assertOutcome(t, rep, "fail-open")
+		if rep.status == nil || *rep.status != http.StatusInternalServerError {
+			t.Errorf("report status = %v, want the refusal's 503", rep.status)
+		}
+	})
+
+	t.Run("a budget-starved skip files one report without call facts", func(t *testing.T) {
+		cs := newClassifyServer(t, "APPROVED", 1)
+		armVerdictRepair(t, cs, "")
+		srv, ch := reportStub(t)
+		t.Setenv(config.MetricsRelayAnthropicEnv, srv.URL)
+		ctx, cancel := context.WithTimeout(context.Background(), repairTimeout-time.Second)
+		defer cancel()
+
+		repairReviewVerdict(ctx, ReviewResult{NoVerdict: true, Comments: "folded"})
+
+		if n := cs.count(); n != 0 {
+			t.Errorf("decision endpoint dialed %d times, want the dial skipped entirely", n)
+		}
+		rep := awaitReport(t, ch)
+		assertOutcome(t, rep, "fail-open")
+		if rep.status != nil || rep.durationMS != nil {
+			t.Errorf("report call facts = (%v, %v), want both absent — the consult dialed nothing", rep.status, rep.durationMS)
+		}
+	})
+
+	t.Run("a repair-off consult files one off report with no call facts", func(t *testing.T) {
+		srv, ch := reportStub(t)
+		t.Setenv(config.MetricsRelayAnthropicEnv, srv.URL)
+		t.Setenv(config.VerdictRepairURLEnv, "")
+		t.Setenv(config.VerdictRepairModelEnv, "")
+
+		out := repairReviewVerdict(context.Background(), ReviewResult{NoVerdict: true, Comments: "folded"})
+
+		if out.RepairState != "off" {
+			t.Errorf("RepairState = %q, want off", out.RepairState)
+		}
+		rep := awaitReport(t, ch)
+		assertOutcome(t, rep, "off")
+		if rep.status != nil || rep.durationMS != nil {
+			t.Errorf("report call facts = (%v, %v), want both absent — the off consult dialed nothing", rep.status, rep.durationMS)
+		}
+	})
+
+	t.Run("a dead relay never blocks or fails the repair", func(t *testing.T) {
+		cs := newClassifyServer(t, "APPROVED", 0.95)
+		armVerdictRepair(t, cs, "")
+		dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		dead.Close() // the port is closed; the staged root still names it
+		t.Setenv(config.MetricsRelayAnthropicEnv, dead.URL)
+
+		in := ReviewResult{NoVerdict: true, Comments: "folded"}
+		out := repairReviewVerdict(context.Background(), in)
+
+		want := in
+		want.Approved = true
+		want.LikelyVerdict = "APPROVED"
+		want.LikelyConfidence = 0.95
+		want.RepairModel = "tev1:latest" // recorded at call time, the staged env
+		if out != want {
+			t.Errorf("result = %+v, want the full promotion through — a dead relay must never touch the repair", out)
+		}
+		if cs.count() != 1 {
+			t.Errorf("decision endpoint dialed %d times, want exactly one classify call", cs.count())
+		}
+	})
+
+	t.Run("an absent relay files nothing and never fails the repair", func(t *testing.T) {
+		cs := newClassifyServer(t, "APPROVED", 0.95)
+		armVerdictRepair(t, cs, "")
+		t.Setenv(config.MetricsRelayAnthropicEnv, "")
+		t.Setenv(config.MetricsRelayOpenAIEnv, "")
+
+		in := ReviewResult{NoVerdict: true, Comments: "folded"}
+		out := repairReviewVerdict(context.Background(), in)
+
+		want := in
+		want.Approved = true
+		want.LikelyVerdict = "APPROVED"
+		want.LikelyConfidence = 0.95
+		want.RepairModel = "tev1:latest" // recorded at call time, the staged env
+		if out != want {
+			t.Errorf("result = %+v, want the full promotion through — an absent relay must never touch the repair", out)
+		}
+	})
+}

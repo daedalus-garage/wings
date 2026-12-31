@@ -73,6 +73,22 @@ CREATE TABLE IF NOT EXISTS relay_captures (
     PRIMARY KEY (task, role, round, run)
 );
 CREATE INDEX IF NOT EXISTS idx_relay_captures_at ON relay_captures(at);
+-- The repair path's verdict-usage reports (the verdict key dash parity
+-- task): one row per repair consult, the Q2 metric set's raw samples —
+-- outcome named, status/duration nullable and present only when a
+-- classify call was actually dialed (NULL = not dialed / no HTTP answer,
+-- absent fields never guessed). A dedicated observation table rather than
+-- columns on relay_entries: the reports are no provider request, and
+-- stamping them onto the entries table would seep into every existing
+-- entry fold — additive schema here keeps each fold byte-identical. The
+-- age pruner sweeps it with the ledger (prune below).
+CREATE TABLE IF NOT EXISTS verdict_calls (
+    at INTEGER NOT NULL,
+    outcome TEXT NOT NULL,
+    status INTEGER,
+    duration_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_verdict_calls_at ON verdict_calls(at);
 CREATE TABLE IF NOT EXISTS managed_keys (
     alias TEXT PRIMARY KEY,
     wire TEXT NOT NULL,
@@ -742,6 +758,61 @@ func (s *Store) Append(e Entry) {
 	s.maybePrune(time.Now())
 }
 
+// AppendVerdictCall inserts one repair consult's verdict-usage report —
+// the sqlite-mode half of Ledger.AppendVerdictCall. Best-effort like
+// Append: the report is observability, the reporter fails open regardless.
+// The hourly prune rides along, one table swept more.
+func (s *Store) AppendVerdictCall(v VerdictCall) {
+	var status, dur any
+	if v.Status != 0 {
+		status = v.Status // 0 = the dial never reached an HTTP answer
+	}
+	if v.DurationMS >= 0 {
+		dur = v.DurationMS // -1 = the consult dialed nothing
+	}
+	if _, err := s.db.Exec(`INSERT INTO verdict_calls (at, outcome, status, duration_ms) VALUES (?, ?, ?, ?)`,
+		v.At.UnixNano(), v.Outcome, status, dur); err != nil {
+		log.Printf("metricsrelay: verdict call insert: %v", err)
+	}
+	s.maybePrune(time.Now())
+}
+
+// VerdictCalls reads every recorded verdict call back, oldest first — the
+// Decision row's metric fold's full-window read (the pruner bounds it).
+func (s *Store) VerdictCalls() ([]VerdictCall, error) {
+	rows, err := s.db.Query(`SELECT at, outcome, status, duration_ms FROM verdict_calls ORDER BY at ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("metricsrelay: verdict calls read: %w", err)
+	}
+	defer rows.Close()
+	var out []VerdictCall
+	for rows.Next() {
+		var (
+			v      VerdictCall
+			at     int64
+			status sql.NullInt64
+			dur    sql.NullInt64
+		)
+		if err := rows.Scan(&at, &v.Outcome, &status, &dur); err != nil {
+			return nil, fmt.Errorf("metricsrelay: verdict call scan: %w", err)
+		}
+		v.At = time.Unix(0, at)
+		if status.Valid {
+			v.Status = int(status.Int64)
+		}
+		if dur.Valid {
+			v.DurationMS = dur.Int64
+		} else {
+			v.DurationMS = -1 // NULL = the consult dialed nothing
+		}
+		out = append(out, v)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("metricsrelay: verdict calls read: %w", err)
+	}
+	return out, nil
+}
+
 // maybePrune runs the age prune at most once per hour of appends: the
 // boot pass (OpenStore) plus one DELETE an hour is ample for a 45-day
 // horizon, and the DELETE is the one statement that rewrites the table.
@@ -757,17 +828,21 @@ func (s *Store) maybePrune(now time.Time) {
 }
 
 func (s *Store) prune(now time.Time) {
-	// The age prune sweeps exactly the two observation tables — the
-	// ledger rows and the captures whose life the retention horizon
-	// bounds. The pool's tables (managed_keys, key_assignments, seats)
-	// are configuration, not observation: they are never swept, however
-	// long they sit idle (D18).
+	// The age prune sweeps exactly the observation tables — the ledger
+	// rows, the captures whose life the retention horizon bounds, and the
+	// verdict-usage reports (the same observational kind: one row per
+	// repair consult, worthless past the horizon). The pool's tables
+	// (managed_keys, key_assignments, seats) are configuration, not
+	// observation: they are never swept, however long they sit idle (D18).
 	cutoff := now.Add(-s.maxAge).UnixNano()
 	if _, err := s.db.Exec(`DELETE FROM relay_entries WHERE at < ?`, cutoff); err != nil {
 		log.Printf("metricsrelay: ledger prune: %v", err)
 	}
 	if _, err := s.db.Exec(`DELETE FROM relay_captures WHERE at < ?`, cutoff); err != nil {
 		log.Printf("metricsrelay: capture prune: %v", err)
+	}
+	if _, err := s.db.Exec(`DELETE FROM verdict_calls WHERE at < ?`, cutoff); err != nil {
+		log.Printf("metricsrelay: verdict call prune: %v", err)
 	}
 }
 
@@ -1500,6 +1575,28 @@ func (s *Store) SetKeyQuotaState(alias, windowType string, usedPct float64, rese
 	if _, err := s.db.Exec(`UPDATE managed_keys SET quota_window_type = ?, quota_used_percentage = ?, quota_reset_timestamp = ?, updated_at = ? WHERE alias = ?`,
 		windowType, usedPct, resetArg, time.Now().UnixNano(), alias); err != nil {
 		return fmt.Errorf("metricsrelay: managed key quota state %q: %w", alias, err)
+	}
+	return nil
+}
+
+// SetKeyValidity writes the validate verdict's two columns — the verdict
+// format check's and the Decision row's validate action's persistence
+// point. The same targeted shape SetKeyEnabled keeps: a verdict landing
+// must not revert a concurrent dry mark or quota refresh. Empty validity
+// clears the moment with it (PutKey's derived coherence).
+func (s *Store) SetKeyValidity(alias, validity string, at time.Time) error {
+	switch validity {
+	case "", "valid", "invalid":
+	default:
+		return fmt.Errorf("metricsrelay: managed key %q: validity %q is \"valid\" or \"invalid\" — empty for not attempted", alias, validity)
+	}
+	var atArg any
+	if validity != "" && !at.IsZero() {
+		atArg = at.UnixNano()
+	}
+	if _, err := s.db.Exec(`UPDATE managed_keys SET validity = ?, validated_at = ?, updated_at = ? WHERE alias = ?`,
+		validity, atArg, time.Now().UnixNano(), alias); err != nil {
+		return fmt.Errorf("metricsrelay: managed key validity %q: %w", alias, err)
 	}
 	return nil
 }

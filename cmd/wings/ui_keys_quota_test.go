@@ -173,3 +173,72 @@ func TestQuotaProviderDropdownFaces(t *testing.T) {
 		}
 	}
 }
+
+// selectBlock returns the rendered page's <select> block carrying the
+// named id — the slice from the id to the block's closing tag, so enum
+// pins can name one select without tripping over the other form's
+// lookalike members.
+func selectBlock(page, id string) string {
+	start := strings.Index(page, `id="`+id+`"`)
+	if start < 0 {
+		return ""
+	}
+	end := strings.Index(page[start:], "</select>")
+	if end < 0 {
+		return ""
+	}
+	return page[start : start+end]
+}
+
+// TestQuotaEnumVerdictStaysDecisionOnly pins the enum extension's boundary
+// (the verdict key dash parity task): the `verdict` format rides the
+// Decision API form alone — the pool form's provider select never gains it,
+// the decision select never gains the pool's provider members, and a pool
+// save posting the verdict format is refused with the pool enum's own
+// error copy.
+func TestQuotaEnumVerdictStaysDecisionOnly(t *testing.T) {
+	h := newKeysHarness(t)
+	page := h.get(t, "/keys")
+	poolSelect, decisionSelect := selectBlock(page, "kf-qfmt"), selectBlock(page, "df-quota")
+
+	if poolSelect == "" || decisionSelect == "" {
+		t.Fatalf("the page lost a quota select (pool %d bytes, decision %d bytes)", len(poolSelect), len(decisionSelect))
+	}
+	if !strings.Contains(decisionSelect, `value="verdict"`) {
+		t.Errorf("the decision select lost the verdict member:\n%s", decisionSelect)
+	}
+	if strings.Contains(poolSelect, `value="verdict"`) {
+		t.Errorf("the pool select gained the verdict member — the format belongs to the decision entry alone:\n%s", poolSelect)
+	}
+	for _, member := range []string{`value="plan-quota"`, `value="openrouter-key"`, `value="claude"`, `value="openai"`} {
+		if !strings.Contains(poolSelect, member) {
+			t.Errorf("the pool select lost the member %s:\n%s", member, poolSelect)
+		}
+		if strings.Contains(decisionSelect, member) {
+			t.Errorf("the decision select gained the pool member %s:\n%s", member, decisionSelect)
+		}
+	}
+
+	// The pool save path refuses the verdict format with the pool enum's
+	// own copy — the formats never cross.
+	form := keyUpsertForm("k-x", "anthropic", "http://127.0.0.1:9101", "sk-k-x-material", "", "2", "", "", "", true)
+	form.Set("quota_format", "verdict")
+	code, _, body := h.postForm(t, "/keys", form)
+	if code != http.StatusOK {
+		t.Fatalf("pool save(verdict format) = %d, want the re-render", code)
+	}
+	if !strings.Contains(body, "the quota provider is plan-quota, openrouter-key, claude, openai, or empty for off") {
+		t.Errorf("the re-render lost the pool enum refusal:\n%s", body)
+	}
+	if k, found, _ := h.store.Key("k-x"); found {
+		t.Errorf("the refused pool save stored anyway: %+v", k)
+	}
+
+	// The form builder's own pin: verdict is not a pool provider pick.
+	f := uiKeyForm{Alias: "k", Wire: metricsrelay.WireAnthropic, URL: "http://u.example",
+		Tier: 2, Enabled: true, Errors: map[string]string{}, QuotaFormat: metricsrelay.QuotaFormatVerdict}
+	_, errs := keyFromForm(f, "sk-material", "2", metricsrelay.ManagedKey{}, false)
+	if errs["quota_format"] == "" {
+		t.Errorf("errors = %v, want the pool enum refusing the verdict pick", errs)
+	}
+}

@@ -386,14 +386,15 @@ func TestKeysCheckFadeScript(t *testing.T) {
 // edges and grow the card a scrollbar), the fixed coords come from the
 // summary's viewport rect with a flip above the trigger near the viewport
 // bottom, and any scroll or resize closes the menus. toggle does not
-// bubble, so the capture listener on the poll div is the pin's shape too.
+// bubble, so the capture listener on each menu region (the poll div and
+// the Decision API section) is the pin's shape too.
 func TestKeysMenuScript(t *testing.T) {
 	h := newKeysHarness(t)
 	page := h.get(t, "/keys")
 	for _, want := range []string{
 		`function closeMenus(){`,
-		`poll.querySelectorAll('details.key-actions[open]')`,
-		`poll.addEventListener('toggle', function(e){`,
+		`region.querySelectorAll('details.key-actions[open]')`,
+		`region.addEventListener('toggle', function(e){`,
 		`menu.style.position = 'fixed';`,
 		`r.bottom + menu.offsetHeight + 8 > window.innerHeight`,
 		`window.addEventListener('scroll', closeMenus, true);`,

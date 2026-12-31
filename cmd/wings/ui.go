@@ -268,6 +268,13 @@ func (s *uiServer) routes() http.Handler {
 	// classify call against the entered endpoint, nothing persisted.
 	mux.HandleFunc("POST /keys", s.saveKey)
 	mux.HandleFunc("POST /keys/decision/probe", s.decisionProbe)
+	// The Decision row's own action faces (the parity task's dropdown):
+	// the persisted validate, the quota check-now, and the dash-managed
+	// override's delete. The pool's /keys/{alias} routes keep their D12
+	// refusals — the decision section operates its row itself.
+	mux.HandleFunc("POST /keys/decision/validate", s.decisionValidate)
+	mux.HandleFunc("POST /keys/decision/check", s.decisionCheck)
+	mux.HandleFunc("POST /keys/decision/delete", s.decisionDelete)
 	// The create form's Check button (CK-E): the pasted field values
 	// verified before anything is saved — the ad-hoc check persists
 	// nothing, the verdict renders inline in the form's action row.
