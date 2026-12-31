@@ -37,7 +37,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -952,6 +954,40 @@ type uiRunDetail struct {
 	// `wings log` prints, kept out of the page's first paint inside a
 	// collapsed details.
 	LogTail string
+	// GradeCard carries the run's grade face: nil — no card — when the
+	// walk found no grade stamp (a run never graded, or its grade run
+	// predates this session's own execution). A stamp is immutable once
+	// written, so a non-nil card renders byte-identically across polls;
+	// the roster line is ledger-derived and deterministic for a closed
+	// run the same way every other ledger fold on this page is.
+	GradeCard *uiGradeCard
+}
+
+// uiGradeCard is the grade stamp's rendered face (the UI design ruling):
+// the dominant sum, the two judge values labeled by lens, the actually-
+// used per-role models roster, and the judges' reports folded with the
+// grade run link.
+type uiGradeCard struct {
+	Sum            string // "7.5" — the 2–10 sum, half steps
+	JudgeOne       string // judge one's 1–5 half-step score (the "what" lens)
+	JudgeTwo       string // judge two's 1–5 half-step score (the "how" lens)
+	JudgeOneReport string
+	JudgeTwoReport string
+	// GradeRunID / GradeRunRunID identify the grade run the stamp came
+	// from — the workflow id and its stamped execution's run id, the run
+	// view's own link shape (/runs/<id>/<run>).
+	GradeRunID    string
+	GradeRunRunID string
+	// Roster is the compact per-role models line: deduplicated model
+	// names in first-use order, "a → b" joined. Empty renders no line.
+	Roster []uiRosterRow
+}
+
+// uiRosterRow is one roster entry: the role label and its observed
+// models, first-use order, arrow-joined.
+type uiRosterRow struct {
+	Label  string
+	Models string
 }
 
 // reviewVerdict names a reviewer round's outcome and its badge — the
@@ -1124,6 +1160,8 @@ func (s *uiServer) detail(workflowID, runID string) (uiRunDetail, error) {
 	if len(prices) > 0 {
 		roundCosts = roundLedgerCosts(ledger, prices, ledgerTaskID(workflowID))
 	}
+	// The verdict-repair roster's models, collected on the walk below.
+	var repairModels []string
 	// The serving-entry column's fold: one ledger read prices the rounds
 	// and names the key each rode (D18).
 	roundAliases := roundLedgerAliases(ledger, ledgerTaskID(workflowID))
@@ -1195,6 +1233,16 @@ func (s *uiServer) detail(workflowID, runID string) (uiRunDetail, error) {
 						// first-pass approval.
 						if outcome == "CHANGES_REQUESTED" {
 							d.ChangesRequested++
+						}
+						// The verdict-repair roster entry: the model the
+						// repair layer's classify call dialed, recorded on
+						// the round that called it (ReviewResult.
+						// RepairModel) — first-use order on this
+						// chronological walk. Empty on every round the
+						// repair never touched, so a run whose repair never
+						// fired shows no verdict-repair entry.
+						if r.RepairModel != "" && !slices.Contains(repairModels, r.RepairModel) {
+							repairModels = append(repairModels, r.RepairModel)
 						}
 						d.ReviewFound = true
 						d.ReviewVd, d.ReviewBadge = outcome, badge
@@ -1281,7 +1329,180 @@ func (s *uiServer) detail(workflowID, runID string) (uiRunDetail, error) {
 	d.LedgerCost, d.LedgerTotal = s.runLedgerCost(workflowID)
 	d.TotalCost = d.LedgerTotal
 	d.LogTail = taskLogTail(workflowID)
+	// The grade card, last: the stamp walk reaches into the derived grade
+	// run's histories, so it stays off the main loop's error path — a
+	// lookup that fails for any reason degrades to no card (the ungraded
+	// face), never a failed page.
+	d.GradeCard = s.gradeCardFor(c, dc, &d, ledger, repairModels, start)
 	return d, nil
+}
+
+// gradeCardFor resolves the run's grade stamp and renders its card face:
+// nil — no card — when the derived grade run carries none this session
+// can claim. The grade run's id derives the generic flow-scoped way
+// ("<queue>-grade-<target-id>", runstart.Start's derivation with
+// WorkflowName "grade" and the target id verbatim as IssueID); the walk
+// reads its executions (first page, the listWorkflowRuns scope), keeps
+// the ones that started after this session's own execution — a re-run
+// session must not inherit a previous session's grade — and takes the
+// newest stamp among them. Every failure degrades to nil: the card is
+// additive to a page that already renders without it.
+func (s *uiServer) gradeCardFor(c client.Client, dc converter.DataConverter, d *uiRunDetail, ledger []metricsrelay.Entry, repairModels []string, runStart time.Time) *uiGradeCard {
+	if d.Queue == "" || d.WorkflowID == "" {
+		return nil
+	}
+	gradeID := d.Queue + "-grade-" + d.WorkflowID
+	if strings.ContainsAny(gradeID, "'\\") {
+		// Unreachable through the id gate, but a malformed filter is a
+		// server error here, not a user input — degrade to no card.
+		return nil
+	}
+	resp, err := c.ListWorkflow(context.Background(), &workflowservice.ListWorkflowExecutionsRequest{
+		Namespace: "default",
+		PageSize:  100,
+		Query:     fmt.Sprintf("WorkflowId = '%s'", gradeID),
+	})
+	if err != nil {
+		return nil
+	}
+	type execStart struct {
+		id    string
+		start time.Time
+	}
+	var runs []execStart
+	for _, e := range resp.GetExecutions() {
+		st := e.GetStartTime().AsTime()
+		if !st.After(runStart) {
+			continue
+		}
+		runs = append(runs, execStart{e.GetExecution().GetRunId(), st})
+	}
+	sort.Slice(runs, func(i, j int) bool { return runs[i].start.Before(runs[j].start) })
+	var stamp activities.GradeStamp
+	found := false
+	var stampRunID string
+	for _, r := range runs {
+		var ex activities.GradeStamp
+		if !decodeGradeStamp(c, dc, gradeID, r.id, &ex) {
+			continue
+		}
+		// Oldest-to-newest execution order: the newest stamp wins.
+		stamp, found, stampRunID = ex, true, r.id
+	}
+	if !found {
+		return nil
+	}
+	card := &uiGradeCard{
+		Sum:            gradeFigure(stamp.Sum),
+		JudgeOne:       gradeFigure(stamp.JudgeOne),
+		JudgeTwo:       gradeFigure(stamp.JudgeTwo),
+		JudgeOneReport: strings.TrimSpace(stamp.JudgeOneReport),
+		JudgeTwoReport: strings.TrimSpace(stamp.JudgeTwoReport),
+		GradeRunID:     gradeID,
+		GradeRunRunID:  stampRunID,
+		Roster:         gradeRoster(ledger, ledgerTaskID(d.WorkflowID), d.Flow, repairModels),
+	}
+	return card
+}
+
+// decodeGradeStamp walks one grade execution's history for the stamp
+// activity's result — the latest one wins on the chronological pass.
+// False when the walk fails or finds no stamp (an execution that died
+// before stamping).
+func decodeGradeStamp(c client.Client, dc converter.DataConverter, gradeID, runID string, out *activities.GradeStamp) bool {
+	scheduled := map[int64]string{}
+	found := false
+	iter := c.GetWorkflowHistory(context.Background(), gradeID, runID,
+		false, enums.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	for iter.HasNext() {
+		ev, err := iter.Next()
+		if err != nil {
+			return found
+		}
+		if a := ev.GetActivityTaskScheduledEventAttributes(); a != nil {
+			scheduled[ev.GetEventId()] = a.GetActivityType().GetName()
+			continue
+		}
+		if a := ev.GetActivityTaskCompletedEventAttributes(); a != nil {
+			if scheduled[a.GetScheduledEventId()] != "StampGradeActivity" {
+				continue
+			}
+			ps := a.GetResult().GetPayloads()
+			if len(ps) == 0 {
+				continue
+			}
+			var st activities.GradeStamp
+			if dc.FromPayload(ps[0], &st) == nil && st.Sum != 0 {
+				*out, found = st, true
+			}
+		}
+	}
+	return found
+}
+
+// gradeFigure renders a grade number without a trailing ".0" — "10",
+// "7.5", "4" — the card's and the report's shared face.
+func gradeFigure(sum float64) string {
+	if sum == float64(int(sum)) {
+		return strconv.Itoa(int(sum))
+	}
+	return strconv.FormatFloat(sum, 'f', 1, 64)
+}
+
+// gradeRoster folds the run's ledger entries into the card's compact
+// per-role models line: the actually-used roster (the models ruling —
+// observed Role/Model pairs, never configured stage_models), models
+// deduplicated in first-use order over the At-ascending entries, roles in
+// a fixed label order. The dev-review, test-review, and final-review
+// chains collapse into one reviewer row — the card is a compact line, and
+// the collapse mirrors the chains' shared reviewer seat. A tiny run's
+// parse rounds claim dev attribution in the ledger (the tiny parse round
+// runs RoleDev), so its dev row is labeled dev + parse — the honest fold,
+// not a configured-model guess. Verdict-repair rides the RepairModel the
+// walk decoded off review rounds (the repair writes no ledger entry), so
+// its entry appears only when the repair actually ran.
+func gradeRoster(entries []metricsrelay.Entry, taskID, flow string, repairModels []string) []uiRosterRow {
+	rows := map[string][]string{}
+	for _, e := range entries {
+		if e.Task != taskID || e.Model == "" {
+			continue
+		}
+		key := gradeRoleKey(e.Role)
+		if !slices.Contains(rows[key], e.Model) {
+			rows[key] = append(rows[key], e.Model)
+		}
+	}
+	var out []uiRosterRow
+	for _, key := range []string{"dev", "reviewer", "planner", "test", "triage"} {
+		models := rows[key]
+		if len(models) == 0 {
+			continue
+		}
+		out = append(out, uiRosterRow{Label: gradeRoleLabel(key, flow), Models: strings.Join(models, " → ")})
+	}
+	if len(repairModels) > 0 {
+		out = append(out, uiRosterRow{Label: "verdict-repair", Models: strings.Join(repairModels, " → ")})
+	}
+	return out
+}
+
+// gradeRoleKey maps a ledger Role value to its roster key: the review
+// chains collapse into one reviewer key, everything else keeps its name.
+func gradeRoleKey(role string) string {
+	if strings.HasSuffix(role, "-review") {
+		return "reviewer"
+	}
+	return role
+}
+
+// gradeRoleLabel names a roster key for the card.
+func gradeRoleLabel(key, flow string) string {
+	if key == "dev" && flow == "tiny" {
+		// The tiny flow's parse rounds claim dev attribution, so the
+		// row's models served both seats.
+		return "dev + parse"
+	}
+	return key
 }
 
 // taskLogTail reads the run's captured task log for the detail view — the
@@ -1621,10 +1842,16 @@ func (s *uiServer) workerOptions(selected string) []uiWorkerOption {
 }
 
 // formFlows lists the registry's names for the workflow dropdown — the
-// same map the CLI's -w validates against, never a hardcoded list.
+// same map the CLI's -w validates against, never a hardcoded list. The
+// grade flow is excluded: it is not a task a form submits (its input
+// names a run to judge, not a task to do), so its selection surface is
+// the dedicated `wings grade <workflow-id>` subcommand alone.
 func formFlows() []string {
 	names := make([]string, 0, len(runstart.Registry))
 	for name := range runstart.Registry {
+		if name == runstart.GradeWorkflowName {
+			continue
+		}
 		names = append(names, name)
 	}
 	sort.Strings(names)

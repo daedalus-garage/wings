@@ -183,6 +183,16 @@ func LoadOverrides(dir, baseDir string) error {
 		if _, err := renderOverride(ov, representativeData[name]); err != nil {
 			return fmt.Errorf("prompt overrides: %s: %w", path, err)
 		}
+		if name == "grade_judge" {
+			// The challenger framing renders the rubric's second lens set
+			// and the opponent section, both behind {{if .Challenger}} —
+			// an override broken only inside it fails the start instead
+			// of killing the first judge-two round mid-run. The evidence
+			// handoff rides the same render, exercising its guard.
+			if _, err := renderOverride(ov, gradeJudgeData{Challenger: true, Opponent: "judge one's assessment", Evidence: &GradeEvidenceHandoff{}}); err != nil {
+				return fmt.Errorf("prompt overrides: %s (in the challenger framing): %w", path, err)
+			}
+		}
 		if name == "review" {
 			if _, err := renderOverride(ov, reviewData{Handoff: &DiffHandoff{}, SkillInstructions: "skill instructions"}); err != nil {
 				return fmt.Errorf("prompt overrides: %s (with a diff handoff attached): %w", path, err)
@@ -273,6 +283,7 @@ var representativeData = map[string]any{
 	"tests_failed":     testsFailedData{},
 	"tests_review":     testsReviewData{},
 	"triage":           triageData{},
+	"grade_judge":      gradeJudgeData{},
 }
 
 // checkOverride is the cheap structural pre-filter of a parsed override
@@ -641,6 +652,22 @@ type DiffHandoff struct {
 	Files []string
 }
 
+// GradeEvidenceHandoff is the grade flow's evidence pack handoff — the
+// diff-handoff shape for the judges' evidence file: the complete pack
+// (brief, deliverable diff, run metrics, review history) is written to a
+// worktree file and the prompt carries the path, the size, the diff's
+// compact summary, and the section table of contents instead of the pack
+// itself. Files holds one precomputed entry per pack section — "lines
+// a-b: title", the address a slice read (sed -n 'a,bp') takes — so the
+// template renders each entry as dot only and the override field
+// vocabulary stays exact.
+type GradeEvidenceHandoff struct {
+	Path  string
+	Lines int
+	Stat  string
+	Files []string
+}
+
 // ReviewExtra is one optional attachment to a reviewer prompt. The
 // interface is sealed by its unexported method to this package's five
 // concrete kinds: Jail (the jail carve-out), *DiffHandoff (the
@@ -814,6 +841,7 @@ func Review(focus, diff, testLogs string, testsInScope bool, agentReply, bugDir 
 	}
 	return review(d)
 }
+
 // ReviewRepro is Review's bug-fix framing: the diff's own tests are part of
 // its deliverable, and the reviewer must judge whether the repro actually
 // captures the reported bug — something the repro-first gate cannot. No
@@ -925,6 +953,42 @@ type investigateData struct {
 	// BugDir is the configured out-of-scope-bug filing folder; empty drops
 	// the bug policy (see Implement).
 	BugDir string
+}
+
+// gradeJudgeData is grade_judge.md's data — one grade judge's round.
+type gradeJudgeData struct {
+	// Subject names the run under judgment: "run <id> (flow <flow>,
+	// outcome <outcome>)" — the identity both prompts open with, so the
+	// two judges' assessments describe the same subject by name.
+	Subject string
+	// Challenger marks judge two (the challenger framing renders and the
+	// rubric swaps its lens); Opponent carries judge one's full
+	// assessment, the reasoning the challenger weighs and pokes at.
+	// Both zero on judge one.
+	Challenger bool
+	Opponent   string
+	// Evidence is the pack handoff (path, size, diff digest, section
+	// table of contents). Nil never renders — the guard keeps the
+	// zero-value startup render valid.
+	Evidence *GradeEvidenceHandoff
+}
+
+// GradeJudge builds one judge's prompt for the grade flow's two-phase
+// deliberation. Judge one reads the evidence pack first; judge two —
+// challenger-primed — reads the same pack plus judge one's assessment
+// and scores on its own judgment. The rubric rides verbatim from the
+// grading ruling (shared anchor plus one judge's own lenses), and the
+// score contract at the prompt's end is the machine contract
+// activities.ParseGradeScore reads: the reply's final line is exactly
+// `SCORE:` plus one number on the half-step scale (1–5 inclusive, 0.5
+// steps).
+func GradeJudge(subject, opponent string, challenger bool, evidence *GradeEvidenceHandoff) (string, error) {
+	return render("grade_judge", gradeJudgeData{
+		Subject:    subject,
+		Challenger: challenger,
+		Opponent:   opponent,
+		Evidence:   evidence,
+	})
 }
 
 // Investigate opens a docs-only investigation run: analysis and written

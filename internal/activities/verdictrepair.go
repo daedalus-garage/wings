@@ -62,6 +62,12 @@ func repairReviewVerdict(ctx context.Context, result ReviewResult) ReviewResult 
 		result.RepairState = "failed"
 		return result
 	}
+	// The model is recorded only on the classified path: the grade card's
+	// models roster reads it to decide whether the verdict-repair entry
+	// belongs on the card (the actually-used rule — a repair that never
+	// answered names no model), and every fail-open outcome above leaves
+	// the field empty so configured-but-unanswered never reads as used.
+	result.RepairModel = os.Getenv(config.VerdictRepairModelEnv)
 	result.LikelyVerdict = verdict
 	result.LikelyConfidence = confidence
 	repaired := verdict == "APPROVED" && confidence >= repairPromotionThreshold

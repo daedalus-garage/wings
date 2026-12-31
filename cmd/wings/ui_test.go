@@ -309,20 +309,31 @@ func TestScheduledAgentRoleDecode(t *testing.T) {
 	}
 }
 
-// TestFormFlowsMatchesRegistry pins the New-Task dropdown's flows: exactly
-// the submit registry's names, sorted — never a hardcoded list that could
-// drift from what the CLI's -w accepts.
+// TestFormFlowsMatchesRegistry pins the New-Task dropdown's flows: the
+// submit registry's task-flow names, sorted — never a hardcoded list that
+// could drift from what the CLI's -w accepts. The grade flow is the one
+// deliberate exclusion: it is not a task a form submits (its input names
+// a run to judge, not a task to do), so its selection surface is the
+// dedicated `wings grade <workflow-id>` subcommand alone.
 func TestFormFlowsMatchesRegistry(t *testing.T) {
 	want := make([]string, 0, len(runstart.Registry))
 	for name := range runstart.Registry {
+		if name == runstart.GradeWorkflowName {
+			continue
+		}
 		want = append(want, name)
 	}
 	sort.Strings(want)
 	got := formFlows()
 	if strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Errorf("formFlows() = %v, want the registry's sorted names %v", got, want)
+		t.Errorf("formFlows() = %v, want the registry's task-flow names %v (grade excluded)", got, want)
 	}
-	if !strings.Contains(strings.Join(got, ","), "feature-dev") {
+	for _, flow := range got {
+		if flow == runstart.GradeWorkflowName {
+			t.Errorf("formFlows() = %v — the grade flow must never be selectable from the New-Task form", got)
+		}
+	}
+	if !slices.Contains(got, "feature-dev") {
 		t.Errorf("formFlows() = %v, want the default flow selectable", got)
 	}
 }

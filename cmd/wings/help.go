@@ -16,6 +16,8 @@ WORKFLOW COMMANDS
               flags: -w -d -p -cli -folder -dep -task -f -l -a --wait --skip-preflight
   mend        Resume a closed, failed, or parked session
               flags: -d -cli
+  grade       Grade a run's quality: a two-judge deliberation (2–10 scale) over its evidence
+              flags: -d
   steer       Send operator instructions to a running pipeline (the next agent
               round by default; --wait holds them for the next fix round)
               flags: --wait
@@ -58,6 +60,7 @@ EXAMPLES
   $ wings completion install            # one-time: tab completion for zsh, no rc edits
   $ wings run ./my-repo 42 "Add /health endpoint"
   $ wings guide wings-42 "Focus on the database migration first"
+  $ wings grade wings-42                # two-judge quality deliberation over the closed run
   $ wings worker restart all
   $ wings log wings-42
 
@@ -434,6 +437,34 @@ attached, pressing d detaches again without touching the run.
 
 EXAMPLE
   $ wings attach wings-42
+`,
+	"grade": `wings grade — grade a run's quality.
+
+USAGE
+  wings [-c config.yaml] grade [-d|--detach] <workflow-id>
+
+Submit a grade run for an existing run (usually a closed one): two fresh
+jailed judge sessions read the run's evidence pack — its task brief, the
+deliverable diff, its run metrics, and its review history — and
+deliberate. Judge one scores what the run delivered (correctness and
+scope discipline); judge two is challenger-primed: it reads judge one's
+assessment, pokes at it, and scores how the run ran (process economy and
+test discipline). Each judge scores 1–5 in half steps against a shared
+anchor; the final grade is the sum, 2–10. No third round, no retry loop:
+a judge whose reply carries no score retries once fresh, and a second
+failure fails the grade run loudly.
+
+The grade is stamped into the grade run's own history. The run's
+dashboard page renders it as a grade card (with the judges' reports and
+the models roster), and "wings worker report" carries a grades section.
+A run never graded renders nothing.
+
+Unless -d detaches, the invoking process waits the grade out and prints
+its summary; pressing d detaches without touching it. The grade run lands
+on the target's own task queue. A grade run itself cannot be graded.
+
+EXAMPLE
+  $ wings grade wings-42
 `,
 	"list": `wings list — display past and current sessions on the task queue.
 

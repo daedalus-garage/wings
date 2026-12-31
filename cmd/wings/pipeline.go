@@ -1083,6 +1083,41 @@ func attachPipeline(cfg config.Config, workflowID string) error {
 	return awaitPipeline(c.GetWorkflow(context.Background(), workflowID, exec.GetRunId()))
 }
 
+// gradePipeline submits a grade run for one existing run and, unless
+// detached, waits it out — the grade summary is the grade workflow's
+// result, so the wait ends with the figures. runstart.StartGrade resolves
+// and validates the target (unknown or malformed ids are usage errors);
+// the submit lands on the target's own task queue, so the worker preflight
+// runs against the invoking config first — the daemon that serves this
+// config's queue in the ordinary same-project case, and a no-op start of
+// an unrelated daemon in the cross-queue one.
+func gradePipeline(cfg config.Config, configPath, targetID string, detach bool) error {
+	if err := ensureWorkerActive(cfg, configPath); err != nil {
+		return err
+	}
+	run, err := runstart.StartGrade(cfg, targetID, os.Stdout)
+	if err != nil {
+		if errors.Is(err, runstart.ErrGradeTargetNotFound) {
+			usageFail("%s", err)
+		}
+		return err
+	}
+	fmt.Printf("Started grade run:\n")
+	fmt.Printf("  Workflow ID: %s\n", run.WorkflowID)
+	fmt.Printf("  Run ID:      %s\n", run.RunID)
+	if detach {
+		fmt.Printf("Detached — reattach with: wings attach %s\n", run.WorkflowID)
+		return nil
+	}
+	c, err := newClient(cfg)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	fmt.Printf("Press d to detach (the grade keeps executing); reattach later with: wings attach %s\n", run.WorkflowID)
+	return awaitPipeline(c.GetWorkflow(context.Background(), run.WorkflowID, run.RunID))
+}
+
 // errRunParked distinguishes a parked outcome from success for callers
 // gating on the exit code of `wings run`/`attach`/`continue`: the run
 // produced no deliverable. awaitPipeline has already printed the resume

@@ -357,12 +357,13 @@ func complete(words []string) []string {
 		if len(rest) == 0 {
 			return prefixed(liveWorkflowIDs(cfgPath, nil), toComplete)
 		}
-	case "continue", "mend", "log", "wipe", "melt":
-		// The workflow id from the recent set: all three address closed
-		// sessions as readily as running ones, and the freshness bound
-		// keeps the listing from aging into noise. `log -cot` also
-		// addresses one execution — after a `wf/` prefix the word
-		// completes to that workflow id's run uuids.
+	case "continue", "mend", "log", "wipe", "melt", "grade":
+		// The workflow id from the recent set: all of these address closed
+		// sessions as readily as running ones (grade's target is usually
+		// a finished run), and the freshness bound keeps the listing from
+		// aging into noise. `log -cot` also addresses one execution —
+		// after a `wf/` prefix the word completes to that workflow id's
+		// run uuids.
 		rest := positionalWords(typed[pos+1:])
 		if len(rest) == 0 {
 			if typed[pos] == "log" {

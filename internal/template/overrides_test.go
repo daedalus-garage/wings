@@ -36,7 +36,7 @@ func writeFiles(t *testing.T, dir string, files map[string]string) {
 // change.
 func TestPrompts(t *testing.T) {
 	want := []string{
-		"bugfix", "bugfix_fix", "continue", "implement", "implement_fix",
+		"bugfix", "bugfix_fix", "continue", "grade_judge", "implement", "implement_fix",
 		"investigate", "investigate_fix", "rebuild", "refactor", "refactor_fix",
 		"review", "tests", "tests_failed", "tests_review", "tiny_fix",
 		"tiny_parse", "tiny_parse_reask", "tiny_plan", "tiny_step", "triage",
