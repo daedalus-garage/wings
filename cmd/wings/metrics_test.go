@@ -557,6 +557,57 @@ func TestMetricsRegister(t *testing.T) {
 	})
 }
 
+// TestMetricsRegisterTinyMarker pins the tiny-run marker's worker-side
+// face: a pool-enrolled worker whose config arms the tiny posture (the
+// tiny section's enabled — the same posture WINGS_TINY=1 resolves
+// worker-side) sends tiny: true on the registration body, and a pool
+// worker without the posture keeps the body marker-free — the marker rides
+// only when armed, so every legacy body stays byte-identical.
+func TestMetricsRegisterTinyMarker(t *testing.T) {
+	for _, k := range []string{"ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_API_KEY"} {
+		t.Setenv(k, "") // restoreProcessEnv-style scrub: no ambient provider env on the host leaks in
+	}
+	post := func(t *testing.T, cfg config.Config) map[string]any {
+		t.Helper()
+		var gotBody map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+				t.Errorf("decode registration body: %v", err)
+			}
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer srv.Close()
+		if err := metricsRegister(cfg, srv.URL, "worker-minted-tok"); err != nil {
+			t.Fatalf("metricsRegister: %v", err)
+		}
+		return gotBody
+	}
+	managed := config.Config{
+		WorkerID: "w1",
+		Temporal: config.TemporalConfig{TaskQueue: "q7"},
+		Provider: &config.ProviderConfig{Type: "anthropic", ManagedKey: "pool"},
+	}
+
+	t.Run("a tiny-armed pool worker's body carries the marker", func(t *testing.T) {
+		cfg := managed
+		cfg.Tiny.Enabled = true
+		body := post(t, cfg)
+		if body["tiny"] != true {
+			t.Errorf("registration body tiny = %v, want the tiny-run marker armed", body["tiny"])
+		}
+	})
+
+	t.Run("a pool worker without the tiny posture keeps the body marker-free", func(t *testing.T) {
+		body := post(t, managed)
+		if _, present := body["tiny"]; present {
+			t.Errorf("registration body carries tiny = %v, want no marker (the legacy body's shape)", body["tiny"])
+		}
+		if body["managed"] == nil {
+			t.Errorf("registration body = %v, want the pool enrollment carried", body["managed"])
+		}
+	})
+}
+
 // TestMetricsDeregister pins the exit path's half of the registration
 // handshake at the client: the worker and its minted secret travel the
 // POST's body and a 204 succeeds, an empty root or token (metrics off, or a

@@ -39,6 +39,16 @@ type uiKeysView struct {
 	Rows  []uiKeyRow
 	Stops []uiStopRow
 	Seats []uiSeatRow
+	// HasTiny is the tabs' derived gate (stamped: tab presence is
+	// derived, not stored): true when at least one stored entry carries a
+	// tiny mode (mode tiny or both — a both entry lists under the tiny
+	// tab too, R5). No tiny entry, no tabs — today's single listing.
+	HasTiny bool
+	// HasDefaultFace is the default tab's derived gate: true when at
+	// least one entry lists under the default tab (mode default or both
+	// — a both entry lists under both tabs, R5). The default tab renders
+	// its rows once; an empty default face shows the tab-empty face.
+	HasDefaultFace bool
 	// NotWired is memory mode: no store, no pool — nothing to render.
 	NotWired bool
 	// Degraded is the relay-down face: the store renders the entries, and
@@ -105,6 +115,12 @@ type uiKeyRow struct {
 	QuotaUsedPercent string // "—" when unknown, else "NN%""
 	QuotaReset       string // humanized reset timestamp or "—"
 	QuotaNext        string // anchor-derived next refill boundary or "—" (p6)
+	// The tiny dimension (R1/R3/R5): the stored 3-option mode and, on a
+	// mode-tiny entry, its role. The row's tab face derives from the mode
+	// in the template — tiny → the tiny tab alone, both → both tabs,
+	// default → the default tab.
+	TinyMode string
+	TinyRole string
 }
 
 // uiSeatRow is one seat's display-ready row (D20).
@@ -324,6 +340,19 @@ func (s *uiServer) keysView(tf string) uiKeysView {
 			QuotaReset:       quotaResetCell(k.QuotaResetTimestamp, now),
 			QuotaNext:        quotaNextCell(k, now),
 			DeleteConfirm:    keyDeleteConfirm(k.Alias, workers, bound),
+			TinyMode:         k.TinyMode,
+			TinyRole:         k.TinyRole,
+		}
+		// The tabs' derived gate: any entry with a tiny mode arms them —
+		// the server render settles presence once per fold, never a
+		// stored flag.
+		if k.TinyMode != "" {
+			v.HasTiny = true
+		}
+		// A row lists under the default tab unless it is tiny-only — a
+		// both entry lists under both tabs (R5).
+		if k.TinyMode != metricsrelay.TinyModeTiny {
+			v.HasDefaultFace = true
 		}
 		// The validate face (Q5): the stored verdict's button copy and
 		// color, re-derived from the row on every render — the store's
@@ -443,6 +472,12 @@ func poolClassView(s *uiServer, rows []uiKeyRow, wire, class string, now time.Ti
 	for i := range rows {
 		r := &rows[i]
 		if r.Wire != wire || r.Class != class {
+			continue
+		}
+		// A tiny-only entry serves tiny rounds under its role alone — it
+		// is not this class's capacity and never counts toward the
+		// strip's eligible face (the acquire filter's mirror).
+		if r.TinyMode == metricsrelay.TinyModeTiny {
 			continue
 		}
 		if !hasEntry {
@@ -705,9 +740,16 @@ type uiKeyForm struct {
 	// QuotaWindowAnchor: weekday/day-of-month required, time optional.
 	QuotaWindow2       string
 	QuotaWindowAnchor2 string
-	Enabled            bool
-	DryKind            string
-	Expired            bool
+	// TinyMode is the 3-option tiny select (R1): "" / tiny / both — the
+	// role select (TinyRole, R3's planner/dev/review) renders beside a
+	// tiny pick alone, and the form drops a stale role when the mode
+	// moves off tiny (the Q2 stale-window rule). Both ride the failed
+	// submit's re-render with the rest.
+	TinyMode string
+	TinyRole string
+	Enabled  bool
+	DryKind  string
+	Expired  bool
 	// SubmitConfirm is the edit submit's hx-confirm text (D18) — empty on
 	// a create, where no confirm is due.
 	SubmitConfirm string
@@ -1245,6 +1287,8 @@ func (s *uiServer) keyFormFor(alias string) uiKeyForm {
 	form.QuotaWindowAnchor = k.QuotaWindowAnchor
 	form.QuotaWindow2 = k.QuotaWindow2
 	form.QuotaWindowAnchor2 = k.QuotaWindowAnchor2
+	form.TinyMode = k.TinyMode
+	form.TinyRole = k.TinyRole
 	form.Enabled = k.Enabled
 	form.DryKind = k.DryKind
 	form.Expired = k.Expired(time.Now())
@@ -1347,7 +1391,13 @@ func (s *uiServer) seatOptions(current string) []uiBoundKeyOption {
 		if k.Alias == current {
 			haveCurrent = true
 		}
-		eligible := k.Enabled && !k.Expired(now)
+		tinyOnly := k.TinyMode == metricsrelay.TinyModeTiny
+		// A seat rides its bound key's class through the plain full-size
+		// acquire — a tiny-only entry serves tiny rounds alone and can
+		// never answer a seat, so it is out of the new-binding set (kept
+		// visible when it is the current binding, labeled with why — the
+		// expired-key rule).
+		eligible := k.Enabled && !k.Expired(now) && !tinyOnly
 		if !eligible && k.Alias != current {
 			continue // the re-bind block: not offered for a new binding
 		}
@@ -1356,6 +1406,8 @@ func (s *uiServer) seatOptions(current string) []uiBoundKeyOption {
 			switch {
 			case k.Expired(now):
 				label += " · expired — current binding"
+			case tinyOnly:
+				label += " · tiny-only — current binding"
 			default:
 				label += " · disabled — current binding"
 			}
@@ -1445,6 +1497,8 @@ func (s *uiServer) saveKey(w http.ResponseWriter, req *http.Request) {
 		QuotaWindowAnchor:  strings.TrimSpace(req.FormValue("quota_window_anchor")),
 		QuotaWindow2:       strings.TrimSpace(req.FormValue("quota_window_2")),
 		QuotaWindowAnchor2: strings.TrimSpace(req.FormValue("quota_window_anchor_2")),
+		TinyMode:           strings.TrimSpace(req.FormValue("tiny_mode")),
+		TinyRole:           strings.TrimSpace(req.FormValue("tiny_role")),
 		Enabled:            req.FormValue("enabled") != "",
 		Errors:             map[string]string{},
 	}
@@ -1817,6 +1871,30 @@ func keyFromForm(form uiKeyForm, keyMaterial, tierStr string, stored metricsrela
 		}
 	default:
 		errs["class"] = "the class is dev or reviewer."
+	}
+	// The tiny dimension (R1/R3): the mode is the 3-option enum; the role
+	// select renders beside a tiny pick alone, so a mode that moved off
+	// tiny drops the stale role pick (the Q2 stale-window rule) rather
+	// than storing a field the form no longer shows. A tiny pick requires
+	// its role — an entry without one could never serve a tiny round
+	// (the filtered acquire matches per role), and the form says so.
+	switch form.TinyMode {
+	case metricsrelay.TinyModeDefault, metricsrelay.TinyModeTiny, metricsrelay.TinyModeBoth:
+		k.TinyMode = form.TinyMode
+	default:
+		errs["tiny_mode"] = "the tiny mode is default, tiny, or both — empty for default."
+	}
+	switch form.TinyRole {
+	case "", metricsrelay.TinyRolePlanner, metricsrelay.TinyRoleDev, metricsrelay.TinyRoleReview:
+	default:
+		errs["tiny_role"] = "the tiny role is planner, dev, or review."
+	}
+	if form.TinyMode == metricsrelay.TinyModeTiny {
+		if form.TinyRole == "" {
+			errs["tiny_role"] = "a tiny key carries its role — planner, dev, or review."
+		} else {
+			k.TinyRole = form.TinyRole
+		}
 	}
 	// The url's loud gate is the store's: a base path composes (BP-A), a
 	// query/fragment rides nowhere — PutKey refuses those, and the save
