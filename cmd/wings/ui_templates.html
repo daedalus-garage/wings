@@ -2325,7 +2325,7 @@ document.querySelectorAll('form[action$="/override"],form[action$="/restore"]').
   {{end}}
   </tbody>
  </table>
- <div class="dd-k-tabempty{{if $.HasDefaultFace}} hidden{{end}} p-6 text-center text-slate-500 text-sm">No entries in this tab.</div>
+ <div class="dd-k-tabempty{{if or (not $.HasTiny) $.HasDefaultFace}} hidden{{end}} p-6 text-center text-slate-500 text-sm">No entries in this tab.</div>
 </div>
 <div class="mb-2 font-medium">Seats</div>
 <div class="card overflow-x-auto mb-4">
