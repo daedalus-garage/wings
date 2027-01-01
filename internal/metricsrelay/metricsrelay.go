@@ -835,8 +835,11 @@ type registerRequest struct {
 	// posture (the config tiny section's presence). Sent only when true —
 	// the omitempty keeps every legacy body byte-identical — and a tiny
 	// marker without the pool marker is inert (there is no pool to serve
-	// tiny entries from), accepted and stored regardless: the dash's
-	// registration read shows it, the pool path never engages.
+	// tiny entries from), accepted and stored regardless. It is read by
+	// TinyRun (the same second-read-beside posture ManagedMode takes);
+	// no dash face renders it today — Views() carries Worker/Queue/Wires,
+	// Managed/Aliases, Priority but not Tiny — so nothing shows it and
+	// the pool path never engages on it alone.
 	Tiny bool `json:"tiny,omitempty"`
 	// Token is the worker's own restoration secret (worker-minted — see
 	// Register). Stored, compared, never returned: the response carries no
