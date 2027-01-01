@@ -963,6 +963,14 @@ func metricsRegister(cfg config.Config, root, token string) error {
 			finalReview = *cfg.Tiny.FinalReview
 		}
 		body["final_review"] = finalReview
+		// The tiny-run marker rides only when armed — the config tiny
+		// section's presence, the same posture WINGS_TINY=1 resolves
+		// worker-side. A tiny run's rounds acquire from the relay pool's
+		// tiny-capable entries under their tiny role; a config without
+		// tiny.enabled keeps the body byte-identical to today's.
+		if cfg.Tiny.Enabled {
+			body["tiny"] = true
+		}
 	}
 	data, err := json.Marshal(body)
 	if err != nil { // unreachable: map of marshalable values

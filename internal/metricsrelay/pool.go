@@ -959,6 +959,102 @@ func classForRole(role string, finalReview bool) string {
 	return ClassReviewer
 }
 
+// The tiny dimension (R1/R3/R5): the 3-option mode on a pool entry —
+// TinyModeDefault ("") is today's face, serving the dev/reviewer classes
+// and never tiny selection; TinyModeTiny arms the tiny role and serves
+// tiny runs under it alone; TinyModeBoth serves both faces — the classes
+// as today plus tiny dev/review rounds mapped class→role, never the
+// planner. The roles are the tiny seats' names, aligned with the config
+// chains (tiny.planner / tiny.dev / tiny.review).
+const (
+	TinyModeDefault = ""
+	TinyModeTiny    = "tiny"
+	TinyModeBoth    = "both"
+
+	TinyRolePlanner = "planner"
+	TinyRoleDev     = "dev"
+	TinyRoleReview  = "review"
+)
+
+// tinyForRole maps a round's attribution role onto its tiny role (R3's
+// vocabulary): the tiny flow's planner seat → planner, the review seats
+// → review, everything else (the tiny dev rounds — parse, step, fix) →
+// dev. The class dimension is untouched: a tiny round keeps reading its
+// class row for the assignment hint (R6), and the both-face candidates
+// map back from this role (R5, tinyWants).
+func tinyForRole(role string) string {
+	if role == "planner" {
+		return TinyRolePlanner
+	}
+	if reviewRoles[role] {
+		return TinyRoleReview
+	}
+	return TinyRoleDev
+}
+
+// tinyWants is the class scope's tiny dimension. tinyRole "" is a
+// full-size round's face: the class filter minus the tiny-mode entries —
+// a tiny-only entry never serves a full-size round. A named tiny role is
+// a tiny run's face (R4/R5): mode-tiny entries whose tiny role matches —
+// the class dimension does not scope them, their tiny role is the whole
+// routing face — plus mode-both entries whose class maps onto the
+// requested role (R5's mapping, dev → dev, reviewer → review, read from
+// the role itself so a gate-closed final-review round — class dev, tiny
+// role review — still draws the reviewer-face both entries it asks for),
+// never the planner.
+func tinyWants(k *ManagedKey, class, tinyRole string) bool {
+	if tinyRole == "" {
+		return k.TinyMode != TinyModeTiny && classMatches(k, class)
+	}
+	switch k.TinyMode {
+	case TinyModeTiny:
+		return k.TinyRole == tinyRole
+	case TinyModeBoth:
+		switch tinyRole {
+		case TinyRolePlanner:
+			return false // R1: a both entry carries no planner face
+		case TinyRoleReview:
+			return classMatches(k, ClassReviewer)
+		default:
+			return classMatches(k, ClassDev)
+		}
+	}
+	return false
+}
+
+// tinyRefusal is the tiny run's loud nothing-admitted answer (R4): the
+// pool_dry face, immediate — no throttle-gate hold, no widen, never a
+// full-size key (tiny runs never spend non-tiny quota).
+// serveManagedProxy's poolCodeDry branch rides it into the stopped FIFO.
+// Three truthful flavors, all the one wire code: absence (no enabled
+// tiny-capable entry for the role), the model miss (such entries stand
+// ready but none lists the model), and saturation (every candidate sat
+// at its cap through the admit ladder — the caller passes saturated at
+// that ladder's end; the marker labels its FIFO stop pool-saturated).
+func tinyRefusal(wire, model, tinyRole string, classed []*ManagedKey, saturated bool, now time.Time) *poolRefusal {
+	if !saturated {
+		ready, serving := 0, 0
+		for _, k := range classed {
+			if k.Enabled && k.DryKind == "" && !k.Expired(now) {
+				ready++
+				if model == "" || k.ServesModel(model) {
+					serving++
+				}
+			}
+		}
+		if ready == 0 {
+			return &poolRefusal{http.StatusTooManyRequests, poolCodeDry,
+				fmt.Sprintf("no enabled tiny-capable managed key serves the tiny %s role on wire %s (%s)", tinyRole, wire, poolState(wire, classed, now)), false}
+		}
+		if serving == 0 {
+			return &poolRefusal{http.StatusTooManyRequests, poolCodeDry,
+				fmt.Sprintf("no tiny-capable managed key serving the tiny %s role on wire %s lists model %q (%s)", tinyRole, wire, model, poolState(wire, classed, now)), false}
+		}
+	}
+	return &poolRefusal{http.StatusTooManyRequests, poolCodeDry,
+		fmt.Sprintf("every tiny-capable managed key serving the tiny %s role on wire %s is at its concurrency cap (%s)", tinyRole, wire, poolState(wire, classed, now)), true}
+}
+
 // acquire selects and admits the serving entry for one request — steps
 // 2 and 3 of the D13 path (pre-flight, throttle gate) in one pass.
 // preferred is the assignment or seat binding's alias ("" for an
@@ -970,6 +1066,17 @@ func classForRole(role string, finalReview bool) string {
 // exactly when nothing was admitted — its shape is the loud 4xx the
 // relay answers with, naming the class.
 func (p *Pool) acquire(consumer, wire, model, preferred, class string, priority int) (k *ManagedKey, release func(), ref *poolRefusal) {
+	return p.acquireFor(consumer, wire, model, preferred, class, "", priority)
+}
+
+// acquireFor is acquire's tiny-aware core. tinyRole "" is every
+// full-size round's face — byte for byte today's ladder. A named tiny
+// role (R2/R4/R5) filters the candidate set inside the same machinery —
+// one serving path, one throttle gate, one stopped FIFO — and drops the
+// widen ladders outright: a tiny run never drafts the other class's
+// entries (never a full-size key), and an empty tiny set fail-fasts on
+// the pool_dry face (tinyRefusal) instead of waiting.
+func (p *Pool) acquireFor(consumer, wire, model, preferred, class, tinyRole string, priority int) (k *ManagedKey, release func(), ref *poolRefusal) {
 	if p.store == nil {
 		return nil, nil, &poolRefusal{http.StatusInternalServerError, poolCodeError, errNoPoolStore.Error(), false}
 	}
@@ -993,31 +1100,36 @@ func (p *Pool) acquire(consumer, wire, model, preferred, class string, priority 
 	//     → reviewer alike.
 	// Disabled or expired entries that list the model stay class-scoped
 	// and ride acquire's D18 waiting face; they never trigger a widen.
+	// The tiny dimension rides the same scan (tinyWants): a tiny run's
+	// candidates are its tiny-capable entries alone, and the widens below
+	// never fire for it.
 	classed := make([]*ManagedKey, 0, len(keys))
 	for i := range keys {
-		if classMatches(&keys[i], class) {
+		if tinyWants(&keys[i], class, tinyRole) {
 			classed = append(classed, &keys[i])
 		}
 	}
-	// Dry-only bidirectional widen: the class lists the model and every
-	// serving entry is dry → serve the other class.
-	if other, dry := classDryFallback(classed, model, class); dry {
-		log.Printf("metricsrelay: pool: %s class on wire %s cannot serve %q right now — all serving entries dry, %s-class keys serve", class, wire, model, other)
-		for i := range keys {
-			if classMatches(&keys[i], other) {
-				classed = append(classed, &keys[i])
+	if tinyRole == "" {
+		// Dry-only bidirectional widen: the class lists the model and every
+		// serving entry is dry → serve the other class.
+		if other, dry := classDryFallback(classed, model, class); dry {
+			log.Printf("metricsrelay: pool: %s class on wire %s cannot serve %q right now — all serving entries dry, %s-class keys serve", class, wire, model, other)
+			for i := range keys {
+				if tinyWants(&keys[i], other, "") {
+					classed = append(classed, &keys[i])
+				}
 			}
-		}
-	} else if class == ClassReviewer && !classServes(classed, model) {
-		// Cannot-serve (empty/model-miss): one-sided reviewer → dev only.
-		if len(classed) == 0 {
-			log.Printf("metricsrelay: pool: reviewer class empty on wire %s — dev-class keys serve review rounds", wire)
-		} else {
-			log.Printf("metricsrelay: pool: reviewer class on wire %s cannot serve model %q — dev-class keys serve review rounds", wire, model)
-		}
-		for i := range keys {
-			if classMatches(&keys[i], ClassDev) {
-				classed = append(classed, &keys[i])
+		} else if class == ClassReviewer && !classServes(classed, model) {
+			// Cannot-serve (empty/model-miss): one-sided reviewer → dev only.
+			if len(classed) == 0 {
+				log.Printf("metricsrelay: pool: reviewer class empty on wire %s — dev-class keys serve review rounds", wire)
+			} else {
+				log.Printf("metricsrelay: pool: reviewer class on wire %s cannot serve model %q — dev-class keys serve review rounds", wire, model)
+			}
+			for i := range keys {
+				if tinyWants(&keys[i], ClassDev, "") {
+					classed = append(classed, &keys[i])
+				}
 			}
 		}
 	}
@@ -1093,6 +1205,12 @@ func (p *Pool) acquire(consumer, wire, model, preferred, class string, priority 
 		})
 	}
 	if len(cands) == 0 {
+		if tinyRole != "" {
+			// R4: a tiny round with no eligible tiny-capable entry
+			// fail-fasts — the pool_dry face immediately, no
+			// throttle-gate hold, no widen, never a full-size key.
+			return nil, nil, tinyRefusal(wire, model, tinyRole, classed, false, now)
+		}
 		return nil, nil, p.classifyRefusal(keys, classed, wire, model, class, now)
 	}
 	for _, c := range cands {
@@ -1108,6 +1226,11 @@ func (p *Pool) acquire(consumer, wire, model, preferred, class string, priority 
 			alias := c.Alias
 			return c, func() { p.releaseEntry(alias) }, nil
 		}
+	}
+	if tinyRole != "" {
+		// Every tiny candidate sat at its cap through the ladder: the
+		// saturated pool_dry face, its FIFO stop labeled pool-saturated.
+		return nil, nil, tinyRefusal(wire, model, tinyRole, classed, true, now)
 	}
 	return nil, nil, p.classifyRefusal(keys, classed, wire, model, class, now)
 }

@@ -57,6 +57,7 @@ details>summary::-webkit-details-marker{display:none}
  .mcard>td:not(.mcell){display:block}
  .mcell.mono,.mcell a.mono{@apply text-xs;}
  .mtable .mcell input{@apply min-h-[44px] min-w-0;}
+ .mtable tr[data-kface].hidden{display:none}
 }
 </style>
 </head>
@@ -2121,6 +2122,27 @@ document.querySelectorAll('form[action$="/override"],form[action$="/restore"]').
     t._hide = setTimeout(function(){ t.classList.add('hidden'); }, 6000);
    });
   })();
+  /* the entry table's default/tiny tabs (R5): every row renders once in
+     the DOM carrying its face list (data-kface — a both entry lists
+     "default tiny", R5), and the tab toggles row visibility in place.
+     The JSON poll slots cells and never rewrites a row or its face, so
+     the active tab survives every poll round; a row added or dropped
+     server-side rides the structural refresh that re-renders the tabs
+     from the store (tab presence is derived, not stored) — which also
+     resets the face to default, the one cost of keeping no tab state. */
+  function ddKeysTab(name){
+   document.querySelectorAll('[data-ktab]').forEach(function(b){
+    b.classList.toggle('on', b.getAttribute('data-ktab') === name);
+   });
+   var shown = 0;
+   document.querySelectorAll('.dd-k-rows tr[data-kface]').forEach(function(tr){
+    var on = (' ' + tr.getAttribute('data-kface') + ' ').indexOf(' ' + name + ' ') >= 0;
+    tr.classList.toggle('hidden', !on);
+    if (on) shown++;
+   });
+   var empty = document.querySelector('.dd-k-tabempty');
+   if (empty) empty.classList.toggle('hidden', shown > 0);
+  }
   /* the row-actions menu: an action item's click closes its menu — the
      answer lands in the flash or test slot anyway. The listener rides
      the poll div (stable across the body swaps, replaced on boost
@@ -2246,39 +2268,45 @@ document.querySelectorAll('form[action$="/override"],form[action$="/restore"]').
  {{end}}
 </div>
 {{end}}
+{{if .HasTiny}}
+<div class="flex items-center gap-1 mb-3 dd-k-tabs" role="tablist" aria-label="pool faces">
+ <button type="button" class="tab on" data-ktab="default" onclick="ddKeysTab('default')">default</button>
+ <button type="button" class="tab" data-ktab="tiny" onclick="ddKeysTab('tiny')">tiny</button>
+</div>
+{{end}}
 <div class="card overflow-x-auto mb-4">
- <table class="w-full text-sm text-left min-w-[1360px]">
+ <table class="mtable w-full text-sm text-left min-w-[1360px]">
   <thead class="text-left text-xs text-slate-500 border-b border-slate-200 dark:border-slate-800">
     <tr><th scope="col" class="p-3">Alias</th><th scope="col">Wire</th><th scope="col">URL</th><th scope="col">Models</th><th scope="col">Key</th><th scope="col">Tier</th><th scope="col">Max workers</th><th scope="col">Max runs</th><th scope="col">Quota</th><th scope="col">Pool</th><th scope="col">Status</th><th scope="col">Consumers</th><th scope="col">Queue</th><th scope="col">Usage</th><th scope="col" class="p-3">{{template "tf_control" "keys"}}</th></tr>
   </thead>
   <tbody class="dd-k-rows">
   {{range .Rows}}
-   <tr class="border-b last:border-0 border-slate-100 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40 align-top">
-    <td class="p-3 mono font-medium"><a class="text-emerald-700 dark:text-emerald-400 hover:underline" href="/keys?edit={{.Alias}}">{{.Alias}}</a></td>
-    <td class="mono text-xs pt-3">{{.Wire}} {{if eq .Class "reviewer"}}<span class="badge b-wait" title="reviewer class — rides review rounds only">reviewer</span>{{end}}</td>
-    <td class="mono text-xs pt-3">{{.Host}}</td>
-    <td class="mono text-xs pt-3">{{if .Models}}{{.Models}}{{else}}<span class="text-slate-500" title="an empty models list serves every model">all models</span>{{end}}</td>
-    <td class="mono text-xs pt-3" title="masked — the key material is never rendered">{{.KeyMasked}}</td>
-    <td class="pt-3">{{.Tier}}</td>
-    <td class="mono text-xs pt-3">{{.CapWorkers}}</td>
-    <td class="mono text-xs pt-3">{{.CapRuns}}</td>
-    <td class="text-xs pt-3 dd-k-quota">
+   <tr class="mcard border-b last:border-0 border-slate-100 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40{{if and $.HasTiny (eq .TinyMode "tiny")}} hidden{{end}}" data-kface="{{if eq .TinyMode "tiny"}}tiny{{else if eq .TinyMode "both"}}default tiny{{else}}default{{end}}">
+    <td class="p-3 mono font-medium mcell" data-th="Alias"><a class="text-emerald-700 dark:text-emerald-400 hover:underline" href="/keys?edit={{.Alias}}">{{.Alias}}</a></td>
+    <td class="mono text-xs pt-3 mcell" data-th="Wire">{{.Wire}} {{if eq .Class "reviewer"}}<span class="badge b-wait" title="reviewer class — rides review rounds only">reviewer</span>{{end}}{{if eq .TinyMode "tiny"}} <span class="badge b-run" title="tiny-mode entry — serves tiny runs under its role only, never the full-size classes">tiny · {{.TinyRole}}</span>{{else if eq .TinyMode "both"}} <span class="badge b-run" title="both-face entry — serves the dev/reviewer classes and tiny dev/review rounds (never tiny planner)">tiny+</span>{{end}}</td>
+    <td class="mono text-xs pt-3 mcell" data-th="URL">{{.Host}}</td>
+    <td class="mono text-xs pt-3 mcell" data-th="Models">{{if .Models}}{{.Models}}{{else}}<span class="text-slate-500" title="an empty models list serves every model">all models</span>{{end}}</td>
+    <td class="mono text-xs pt-3 mcell" data-th="Key" title="masked — the key material is never rendered">{{.KeyMasked}}</td>
+    <td class="pt-3 mcell" data-th="Tier">{{.Tier}}</td>
+    <td class="mono text-xs pt-3 mcell" data-th="Max workers">{{.CapWorkers}}</td>
+    <td class="mono text-xs pt-3 mcell" data-th="Max runs">{{.CapRuns}}</td>
+    <td class="text-xs pt-3 mcell dd-k-quota" data-th="Quota">
      {{if .QuotaWindowType}}<span class="badge b-idle mono">{{.QuotaWindowType}}</span> {{end}}{{.QuotaUsedPercent}}{{if ne .QuotaReset "—"}} · {{.QuotaReset}}{{end}}{{if ne .QuotaNext "—"}} · {{.QuotaNext}}{{end}}
     </td>
-    <td class="pt-3 dd-k-pool">{{if .Enabled}}<span class="badge b-run">enabled</span>{{else}}<span class="badge b-idle">disabled</span>{{end}}</td>
-    <td class="pt-3 dd-k-status">
+    <td class="pt-3 mcell dd-k-pool" data-th="Pool">{{if .Enabled}}<span class="badge b-run">enabled</span>{{else}}<span class="badge b-idle">disabled</span>{{end}}</td>
+    <td class="pt-3 mcell dd-k-status" data-th="Status">
      <span class="badge {{.Badge}}">{{.Status}}</span>
      {{if .Note}}<div class="text-xs text-slate-500 mt-0.5">{{.Note}}</div>{{end}}
     </td>
-    <td class="text-xs pt-3 dd-k-consumers">
+    <td class="text-xs pt-3 mcell dd-k-consumers" data-th="Consumers">
      {{if .Workers}}{{range $i, $w := .Workers}}{{if $i}}, {{end}}<span class="mono">{{$w}}</span>{{end}}{{else}}<span class="text-slate-500">no workers assigned</span>{{end}}
      <div class="text-slate-500">{{if .Seats}}seats: {{range $i, $st := .Seats}}{{if $i}}, {{end}}<span class="mono">{{$st}}</span>{{end}}{{else}}no seats bound{{end}}</div>
     </td>
-    <td class="text-xs pt-3 dd-k-holds">
+    <td class="text-xs pt-3 mcell dd-k-holds" data-th="Queue">
      {{if $.Degraded}}—{{else if gt .HoldCount 0}}<span class="text-amber-700 dark:text-amber-400">{{.HoldCount}} held</span><div class="text-slate-500">{{range $i, $c := .Holding}}{{if $i}}, {{end}}<span class="mono">{{$c}}</span>{{end}}</div>{{else}}<span class="text-slate-500">no holds</span>{{end}}
     </td>
-    <td class="mono text-xs pt-3 dd-k-usage">{{.Calls}} calls · <span title="tokens in / out">{{tok .In}}/{{tok .Out}}</span> · {{.Cost}}</td>
-    <td class="p-3"><details class="key-actions relative inline-block text-left">
+    <td class="mono text-xs pt-3 mcell dd-k-usage" data-th="Usage">{{.Calls}} calls · <span title="tokens in / out">{{tok .In}}/{{tok .Out}}</span> · {{.Cost}}</td>
+    <td class="p-3 mcell"><details class="key-actions relative inline-block text-left">
      <summary class="btn !px-2 !py-1 text-xs inline-flex items-center gap-1 cursor-pointer select-none">Actions <span class="text-slate-400">▾</span></summary>
      <div class="absolute right-0 top-full mt-1 w-44 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg z-10 py-1">
       <a class="block px-3 py-1.5 text-xs hover:bg-slate-100 dark:hover:bg-slate-800" href="/keys?edit={{.Alias}}">Edit</a>
@@ -2297,6 +2325,7 @@ document.querySelectorAll('form[action$="/override"],form[action$="/restore"]').
   {{end}}
   </tbody>
  </table>
+ <div class="dd-k-tabempty{{if $.HasDefaultFace}} hidden{{end}} p-6 text-center text-slate-500 text-sm">No entries in this tab.</div>
 </div>
 <div class="mb-2 font-medium">Seats</div>
 <div class="card overflow-x-auto mb-4">
@@ -2350,12 +2379,12 @@ document.querySelectorAll('form[action$="/override"],form[action$="/restore"]').
 {{end}}
 {{end}}
 
-{{define "frag_key_form"}}{{/* the entry add/edit form. The key input is write-only — the material is never rendered back, only its mask in the placeholder. The edit submit carries the D18 confirm. */}}
-<div id="key-form" class="card p-5">
- <div class="flex items-center justify-between gap-3 mb-3 flex-wrap">
+{{define "frag_key_form"}}{{/* the entry add/edit form. The key input is write-only — the material is never rendered back, only its mask in the placeholder. The edit submit carries the D18 confirm. The whole wizard rides a details: collapsed by default on the plain page, opened by an explicit edit/collapse intent or an error face, and a successful save redirects to /keys whose fresh render carries no intent — the auto-collapse (stamped: collapsed by default, collapses again after a save, stays open on a validation error). */}}
+<details id="key-form" class="card p-5"{{if or .Editing .Err .Collision .Errors}} open{{end}}>
+ <summary class="flex items-center justify-between gap-3 mb-3 flex-wrap">
   <div class="font-medium">{{if .Editing}}Edit key <span class="mono">{{.Alias}}</span>{{else}}Add a pool key{{end}}</div>
   {{if .Editing}}<a class="btn text-xs" href="/keys">Cancel</a>{{end}}
- </div>
+ </summary>
  {{if .Collision}}
  <div class="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-400 mb-3">Alias collision: worker{{if gt (len .Collision) 1}}s{{end}} {{range $i, $w := .Collision}}{{if $i}}, {{end}}<span class="mono">{{$w}}</span>{{end}} register{{if eq (len .Collision) 1}}s{{end}} this alias as {{if eq (len .Collision) 1}}its{{else}}their{{end}} key_alias — ledger rows fold onto one name until the alias is renamed or the worker re-registers without it.</div>
  {{end}}
@@ -2384,6 +2413,26 @@ document.querySelectorAll('form[action$="/override"],form[action$="/restore"]').
     </select>
     <p class="text-xs text-slate-500 mt-1">Review rounds ride reviewer keys (dev work never touches them); with none enrolled, dev keys serve review rounds.</p>
     {{if .Errors.class}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.class}}</p>{{end}}
+   </div>
+   <div>
+    <label class="lbl" for="kf-tiny-mode">Tiny <span class="font-normal">(optional)</span></label>
+    <select id="kf-tiny-mode" name="tiny_mode" class="inp mono" onchange="var r=document.getElementById('kf-tiny-role-wrap');if(r)r.style.display=this.value==='tiny'?'':'none';">
+     <option value="" {{if ne .TinyMode "tiny"}}{{if ne .TinyMode "both"}}selected{{end}}{{end}}>default</option>
+     <option value="tiny" {{if eq .TinyMode "tiny"}}selected{{end}}>tiny</option>
+     <option value="both" {{if eq .TinyMode "both"}}selected{{end}}>both</option>
+    </select>
+    <p class="text-xs text-slate-500 mt-1">Tiny runs (<span class="mono">-w tiny</span>, or a config with a <span class="mono">tiny:</span> section) pick their serving keys from the tiny entries per role; <span class="mono">both</span> keeps the dev/reviewer classes and adds tiny dev/review rounds.</p>
+    {{if .Errors.tiny_mode}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.tiny_mode}}</p>{{end}}
+   </div>
+   <div id="kf-tiny-role-wrap"{{if ne .TinyMode "tiny"}} style="display:none"{{end}}>
+    <label class="lbl" for="kf-tiny-role">Tiny role <span class="font-normal">(tiny keys)</span></label>
+    <select id="kf-tiny-role" name="tiny_role" class="inp mono">
+     <option value="planner" {{if eq .TinyRole "planner"}}selected{{end}}>planner</option>
+     <option value="dev" {{if eq .TinyRole "dev"}}selected{{end}}>dev</option>
+     <option value="review" {{if eq .TinyRole "review"}}selected{{end}}>review</option>
+    </select>
+    <p class="text-xs text-slate-500 mt-1">The tiny seat this key serves — a tiny run's round draws keys matching its role. Moving the mode off tiny drops the pick.</p>
+    {{if .Errors.tiny_role}}<p class="text-xs text-red-600 dark:text-red-400 mt-1">{{.Errors.tiny_role}}</p>{{end}}
    </div>
    <div>
     <label class="lbl" for="kf-url">Upstream url</label>
@@ -2565,7 +2614,7 @@ document.querySelectorAll('form[action$="/override"],form[action$="/restore"]').
   </script>
   {{end}}
  </form>
-</div>
+</details>
 {{end}}
 
 {{define "frag_seat_form"}}{{/* the seat form (D20): priority defaults to 1 and only downgrades to 2 or 3; the bound-key selector offers live keys, keeping the current binding visible when it left the eligible set. */}}

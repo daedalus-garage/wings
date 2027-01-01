@@ -363,8 +363,11 @@ func (l *Ledger) Query(worker string, page, pageSize int) (entries []Entry, tota
 // onto the managed key pool; Priority is the worker's D22 consumer
 // priority (1-3) for the throttle-gate hold queues; FinalReview is the
 // worker's resolved tiny.final_review gate (default true) — a closed gate
-// sends final-review rounds to the dev class. All zero/false on a legacy
-// registration — the pre-pool shape.
+// sends final-review rounds to the dev class. Tiny is the worker's
+// tiny-run marker (the config tiny section's presence, the same posture
+// WINGS_TINY=1 resolves worker-side): a tiny run's rounds acquire from
+// the pool's tiny-capable entries under their tiny role. All zero/false
+// on a legacy registration — the pre-pool shape.
 type registration struct {
 	Queue       string
 	Upstreams   map[string]*url.URL
@@ -375,6 +378,7 @@ type registration struct {
 	Managed     map[string]string
 	Priority    int
 	FinalReview bool
+	Tiny        bool
 }
 
 // RegisterOption carries a registration extension the legacy callers
@@ -390,6 +394,17 @@ func WithManaged(managed map[string]string, priority int, finalReview bool) Regi
 		reg.Managed = managed
 		reg.Priority = priority
 		reg.FinalReview = finalReview
+	}
+}
+
+// WithTiny arms a registration's tiny-run marker: the worker resolves
+// its tiny posture (the config tiny section's presence) and reports it,
+// so the relay serves that worker's runs from the pool's tiny-capable
+// entries. Absent on legacy registrations — the zero value keeps every
+// existing caller byte-identical.
+func WithTiny(tiny bool) RegisterOption {
+	return func(reg *registration) {
+		reg.Tiny = tiny
 	}
 }
 
@@ -521,6 +536,21 @@ func (r *Registry) ManagedMode(worker, wire string) (mode string, priority int, 
 		return "", 0, false
 	}
 	return reg.Managed[wire], reg.Priority, reg.FinalReview
+}
+
+// TinyRun reads one worker's tiny-run marker off its live registration —
+// the same second-read-beside posture ManagedMode takes (the resolve
+// shape is frozen). False for a dead or expired registration and for
+// every legacy one: only a worker that armed the tiny posture serves its
+// rounds from the pool's tiny-capable entries.
+func (r *Registry) TinyRun(worker string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	reg, known := r.m[worker]
+	if !known || r.now().After(reg.Expires) {
+		return false
+	}
+	return reg.Tiny
 }
 
 // Live reports how many workers currently hold an unexpired registration.
@@ -801,6 +831,13 @@ type registerRequest struct {
 	// (default true): a closed gate sends final-review rounds to the dev
 	// class at the relay.
 	FinalReview bool `json:"final_review,omitempty"`
+	// Tiny is the worker's tiny-run marker: the worker's resolved tiny
+	// posture (the config tiny section's presence). Sent only when true —
+	// the omitempty keeps every legacy body byte-identical — and a tiny
+	// marker without the pool marker is inert (there is no pool to serve
+	// tiny entries from), accepted and stored regardless: the dash's
+	// registration read shows it, the pool path never engages.
+	Tiny bool `json:"tiny,omitempty"`
 	// Token is the worker's own restoration secret (worker-minted — see
 	// Register). Stored, compared, never returned: the response carries no
 	// body.
@@ -875,6 +912,12 @@ func (r *Relay) serveRegister(w http.ResponseWriter, req *http.Request) {
 			priority = 3
 		}
 		opts = append(opts, WithManaged(rr.Managed, priority, rr.FinalReview))
+	}
+	// The tiny-run marker rides its own option so a legacy caller's
+	// option list is untouched (and so the marker survives whether or
+	// not this registration also carries the pool marker).
+	if rr.Tiny {
+		opts = append(opts, WithTiny(true))
 	}
 	if err := r.registry.Register(rr.Worker, rr.Queue, upstreams, keys, aliases, rr.Token, opts...); err != nil {
 		http.Error(w, "metricsrelay: "+err.Error(), http.StatusConflict)
@@ -1383,7 +1426,7 @@ func (r *Relay) serveProxy(w http.ResponseWriter, req *http.Request) {
 	// restoration path, its provider rate-limit behavior exactly as
 	// before the pool existed (D2 default off).
 	if mode, priority, finalReview := r.registry.ManagedMode(worker, wire); mode != "" {
-		r.serveManagedProxy(w, req, worker, wire, upstreamPath, queue, regToken, finalReview, priority)
+		r.serveManagedProxy(w, req, worker, wire, upstreamPath, queue, regToken, finalReview, priority, r.registry.TinyRun(worker))
 		return
 	}
 	// The remainder — the upstream's own path prefix plus whatever the CLI
@@ -1569,8 +1612,15 @@ func (r *Relay) serveProxy(w http.ResponseWriter, req *http.Request) {
 // stands the entry down per the D19 taxonomy; the ledger row stamps the
 // serving alias). The round's attribution role maps
 // onto the key class (review roles → reviewer; everything else, and a
-// final-review round under a closed tiny.final_review gate, → dev).
-func (r *Relay) serveManagedProxy(w http.ResponseWriter, req *http.Request, worker, wire, upstreamPath, queue, regToken string, finalReview bool, priority int) {
+// final-review round under a closed tiny.final_review gate, → dev). A
+// tiny worker (the registration's tiny marker) adds the tiny dimension:
+// the round's role maps onto its tiny role (planner → planner, review
+// roles → review, the rest → dev) and the acquire filters to the pool's
+// tiny-capable entries for that role — the class (and its assignment
+// hint, still read: R6) stands, the widen ladders never fire, and an
+// empty tiny set fail-fasts on the pool_dry face (R4), never a
+// full-size key.
+func (r *Relay) serveManagedProxy(w http.ResponseWriter, req *http.Request, worker, wire, upstreamPath, queue, regToken string, finalReview bool, priority int, tiny bool) {
 	if r.pool == nil {
 		// Memory mode wires no pool: answer the same shaped pool_error a
 		// store-less pool's acquire refuses with, so a managed worker's
@@ -1627,6 +1677,16 @@ func (r *Relay) serveManagedProxy(w http.ResponseWriter, req *http.Request, work
 	// rounds carry their own locality hint. The final-review gate rides
 	// the registration (default true).
 	class := classForRole(role, finalReview)
+	// The tiny dimension (R2/R4/R5): only a tiny worker's rounds carry a
+	// tiny role, and only mode-tiny/both entries match it below — a
+	// default worker's rounds keep today's face byte for byte. The class
+	// stays per today's rules (the hint row stays per class, R6); the
+	// tiny candidates themselves are role-driven — mode-tiny entries by
+	// their role alone, mode-both entries by R5's class→role mapping.
+	tinyRole := ""
+	if tiny {
+		tinyRole = tinyForRole(role)
+	}
 	preferred := ""
 	// A store-less pool (NewPool(nil)) has nothing to read the hint from:
 	// skip the read rather than dereference the nil store — acquire below
@@ -1638,7 +1698,7 @@ func (r *Relay) serveManagedProxy(w http.ResponseWriter, req *http.Request, work
 			preferred = alias
 		}
 	}
-	k, release, ref := r.pool.acquire(worker, wire, model, preferred, class, priority)
+	k, release, ref := r.pool.acquireFor(worker, wire, model, preferred, class, tinyRole, priority)
 	if ref != nil {
 		if ref.code == poolCodeDry {
 			// A full-pool-dry refusal feeds the pool's stopped FIFO (D16).

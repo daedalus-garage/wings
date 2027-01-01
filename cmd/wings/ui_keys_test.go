@@ -598,7 +598,7 @@ func TestKeysTabRenders(t *testing.T) {
 		if strings.Contains(page, "sk-k1-material") {
 			t.Errorf("the entry table rendered key material:\n%s", page)
 		}
-		if !strings.Contains(page, `<td class="mono text-xs pt-3">3</td>`) {
+		if !strings.Contains(page, `<td class="mono text-xs pt-3 mcell" data-th="Max workers">3</td>`) {
 			t.Errorf("the max-workers cell lost its override face:\n%s", page)
 		}
 		if !strings.Contains(page, "2 (tier default)") {
@@ -888,7 +888,7 @@ func TestKeysTableModelsColumn(t *testing.T) {
 		// The template lays each cell out on its own line, so the pin is
 		// on the faces and the adjacency, not on the whitespace between
 		// them.
-		cells := regexp.MustCompile(`<td class="mono text-xs pt-3">127\.0\.0\.1:9301</td>\s*<td class="mono text-xs pt-3">m-a, m-b</td>`)
+		cells := regexp.MustCompile(`<td class="mono text-xs pt-3 mcell" data-th="URL">127\.0\.0\.1:9301</td>\s*<td class="mono text-xs pt-3 mcell" data-th="Models">m-a, m-b</td>`)
 		if !cells.MatchString(page) {
 			t.Errorf("the listed entry lost its models cell beside the host:\n%s", page)
 		}
@@ -899,7 +899,7 @@ func TestKeysTableModelsColumn(t *testing.T) {
 		// The actions cell: the actions render as the dropdown, scoped to
 		// this one cell — the row keeps its height whatever the action
 		// count.
-		if !strings.Contains(page, `<td class="p-3"><details class="key-actions relative inline-block text-left">`) {
+		if !strings.Contains(page, `<td class="p-3 mcell"><details class="key-actions relative inline-block text-left">`) {
 			t.Errorf("the actions cell lost its dropdown:\n%s", page)
 		}
 	})
@@ -2078,6 +2078,229 @@ func TestPoolOverviewStrip(t *testing.T) {
 		}
 		if !strings.Contains(page, "Key store locked") {
 			t.Errorf("the locked banner is missing:\n%s", page)
+		}
+	})
+}
+
+// TestKeysTabTinyFaces pins the tiny dimension's listing faces (R1/R5):
+// the entry table rides the same mobile-card reflow the rest of the dash
+// has, the default/tiny tabs arm only when a stored entry carries a tiny
+// mode (tab presence is derived, never stored), each row's face list
+// places it in its tab or tabs — a tiny entry in the tiny tab alone, a
+// both entry under both — and a tiny-only entry is not the full-size
+// classes' capacity: it is out of the pool strip and the seat bindings.
+func TestKeysTabTinyFaces(t *testing.T) {
+	t.Run("the entry table rides the mobile-card reflow", func(t *testing.T) {
+		h := newKeysHarness(t)
+		enrollKey(t, h, "k1", func(k *metricsrelay.ManagedKey) {
+			k.MaxWorkers = 3
+			k.Models = []string{"m-a", "m-b"}
+		})
+		page := h.get(t, "/keys")
+		if !strings.Contains(page, `<table class="mtable w-full text-sm text-left min-w-[1360px]">`) {
+			t.Errorf("the entry table lost its mtable hook:\n%s", page)
+		}
+		if !strings.Contains(page, `<tr class="mcard border-b`) {
+			t.Errorf("the entry rows are not mobile cards:\n%s", page)
+		}
+		// A card's value sits inside its labeled cell: the alias link is
+		// the lead cell's content, every other cell self-labels with its
+		// desktop column's name.
+		if !strings.Contains(page, `data-th="Alias"><a class="text-emerald-700`) {
+			t.Errorf("the alias is not the card's labeled lead cell:\n%s", page)
+		}
+		for _, col := range []string{"Alias", "Wire", "URL", "Models", "Key", "Tier", "Max workers", "Max runs", "Quota", "Pool", "Status", "Consumers", "Queue", "Usage"} {
+			if !strings.Contains(page, `data-th="`+col+`"`) {
+				t.Errorf("the entry cards lack the %q label:\n%s", col, page)
+			}
+		}
+	})
+
+	t.Run("no tiny key, no tabs", func(t *testing.T) {
+		h := newKeysHarness(t)
+		enrollKey(t, h, "k-def", nil)
+		page := h.get(t, "/keys")
+		if strings.Contains(page, `data-ktab=`) || strings.Contains(page, "dd-k-tabs") {
+			t.Errorf("the listing armed the default/tiny tabs with no tiny entry stored:\n%s", page)
+		}
+		if !strings.Contains(page, `data-kface="default"`) {
+			t.Errorf("the default entry lost its default face:\n%s", page)
+		}
+		if strings.Contains(page, `data-kface="tiny"`) {
+			t.Errorf("a default-only listing rendered a tiny face:\n%s", page)
+		}
+	})
+
+	t.Run("a tiny key arms the tabs and splits the listing", func(t *testing.T) {
+		h := newKeysHarness(t)
+		enrollKey(t, h, "k-def", nil)
+		enrollKey(t, h, "k-tiny", func(k *metricsrelay.ManagedKey) {
+			k.TinyMode, k.TinyRole = metricsrelay.TinyModeTiny, metricsrelay.TinyRoleDev
+		})
+		enrollKey(t, h, "k-both", func(k *metricsrelay.ManagedKey) {
+			k.TinyMode = metricsrelay.TinyModeBoth
+		})
+		page := h.get(t, "/keys")
+		if !strings.Contains(page, `<div class="flex items-center gap-1 mb-3 dd-k-tabs" role="tablist" aria-label="pool faces">`) {
+			t.Errorf("the tabs' bar is missing:\n%s", page)
+		}
+		if !strings.Contains(page, `data-ktab="default"`) || !strings.Contains(page, `data-ktab="tiny"`) {
+			t.Errorf("the default/tiny tabs are missing:\n%s", page)
+		}
+		// The faces place the rows: the tiny entry lists in the tiny tab
+		// alone (R1 — it never serves the full-size classes), the both
+		// entry under both tabs (R5), the default entry under default.
+		if !strings.Contains(page, `data-kface="tiny"`) {
+			t.Errorf("the tiny entry lost its tiny face:\n%s", page)
+		}
+		if !strings.Contains(page, `data-kface="default tiny"`) {
+			t.Errorf("the both entry lost its both-tabs face:\n%s", page)
+		}
+		if !strings.Contains(page, `data-kface="default"`) {
+			t.Errorf("the default entry lost its default face:\n%s", page)
+		}
+		// The listing names the tiny faces: the tiny entry's badge carries
+		// its role, the both entry's marks the shared face.
+		if !strings.Contains(page, `tiny · dev`) || !strings.Contains(page, `>tiny+</span>`) {
+			t.Errorf("the listing lost the tiny badges:\n%s", page)
+		}
+	})
+
+	t.Run("a tiny-only entry is not the full-size capacity", func(t *testing.T) {
+		h := newKeysHarness(t)
+		enrollKey(t, h, "od-live", nil)
+		enrollKey(t, h, "od-tiny", func(k *metricsrelay.ManagedKey) {
+			k.TinyMode, k.TinyRole = metricsrelay.TinyModeTiny, metricsrelay.TinyRoleDev
+		})
+		v := h.s.keysView("")
+		var dev uiPoolClassView
+		for _, sec := range v.Overview.Sections {
+			if sec.Wire == metricsrelay.WireAnthropic {
+				dev = sec.Dev
+			}
+		}
+		if dev.Class == "" {
+			t.Fatalf("Overview.Sections = %+v, want an anthropic section", v.Overview.Sections)
+		}
+		if dev.Eligible != 1 {
+			t.Errorf("the dev strip = %+v, want 1 eligible — the tiny-only entry is not the class's capacity (the acquire filter's mirror)", dev)
+		}
+		// A seat rides its bound key's class through the plain full-size
+		// acquire — the tiny-only entry is out of the new-binding set.
+		for _, o := range h.s.seatOptions("") {
+			if o.Alias == "od-tiny" {
+				t.Errorf("the seat bindings offered the tiny-only entry: %+v", h.s.seatOptions(""))
+			}
+		}
+		opts := h.s.seatOptions("")
+		if len(opts) != 1 || opts[0].Alias != "od-live" {
+			t.Errorf("the seat bindings = %+v, want the full-size entry alone offered", opts)
+		}
+	})
+}
+
+// TestKeysTinyWizard pins the add/edit wizard's collapse faces and the
+// tiny fields' save path (stamped: collapsed by default, auto-collapse
+// after a save, stays open on a validation error; the 3-option mode
+// reveals the role beside a tiny pick alone, and a mode that moved off
+// tiny drops the stale role pick).
+func TestKeysTinyWizard(t *testing.T) {
+	t.Run("the wizard is collapsed by default and opens on an edit", func(t *testing.T) {
+		h := newKeysHarness(t)
+		enrollKey(t, h, "k-e", nil)
+		blank := h.get(t, "/keys")
+		if !strings.Contains(blank, `<details id="key-form" class="card p-5">`) {
+			t.Errorf("the add wizard lost its collapsed face:\n%s", blank)
+		}
+		if strings.Contains(blank, `<details id="key-form" class="card p-5" open>`) {
+			t.Errorf("the add wizard rendered open without intent:\n%s", blank)
+		}
+		editing := h.get(t, "/keys?edit=k-e")
+		if !strings.Contains(editing, `<details id="key-form" class="card p-5" open>`) {
+			t.Errorf("the edit wizard lost its open face:\n%s", editing)
+		}
+	})
+
+	t.Run("a validation error keeps the wizard open and stores nothing", func(t *testing.T) {
+		h := newKeysHarness(t)
+		form := keyUpsertForm("k1", "anthropic", "http://u.example", "sk-k1-material", "", "2", "", "", "", true)
+		form.Set("tiny_mode", "tiny")
+		form.Del("tiny_role") // a tiny pick without its role: the form's loud gate
+		code, _, body := h.postHX(t, "/keys", form)
+		if code != http.StatusOK {
+			t.Fatalf("the failed htmx create = %d, want the fragment re-render", code)
+		}
+		if !strings.Contains(body, `<details id="key-form" class="card p-5" open>`) {
+			t.Errorf("the failed submit's re-render lost the open face:\n%s", body)
+		}
+		if !strings.Contains(body, "a tiny key carries its role — planner, dev, or review.") {
+			t.Errorf("the re-render lost the role error:\n%s", body)
+		}
+		if _, found, _ := h.store.Key("k1"); found {
+			t.Error("the failed create stored an entry")
+		}
+	})
+
+	t.Run("a successful save collapses again", func(t *testing.T) {
+		h := newKeysHarness(t)
+		form := keyUpsertForm("k1", "anthropic", "http://u.example", "sk-k1-material", "", "2", "", "", "", true)
+		form.Set("tiny_mode", "tiny")
+		form.Set("tiny_role", "dev")
+		code, hdr, _ := h.postForm(t, "/keys", form)
+		if code != http.StatusSeeOther {
+			t.Fatalf("the create = %d, want the 303", code)
+		}
+		if loc := hdr.Get("Location"); loc != "/keys?saved=k1" {
+			t.Errorf("Location = %q, want the saved flash's query", loc)
+		}
+		// The redirect's fresh render carries no intent: the wizard is
+		// collapsed again — the auto-collapse face.
+		page := h.get(t, "/keys?saved=k1")
+		if !strings.Contains(page, `<details id="key-form" class="card p-5">`) {
+			t.Errorf("the wizard did not collapse after the save:\n%s", page)
+		}
+		if strings.Contains(page, `<details id="key-form" class="card p-5" open>`) {
+			t.Errorf("the wizard stayed open after the save:\n%s", page)
+		}
+		k, found, _ := h.store.Key("k1")
+		if !found || k.TinyMode != metricsrelay.TinyModeTiny || k.TinyRole != metricsrelay.TinyRoleDev {
+			t.Errorf("stored = (mode %q, role %q), want the tiny pick with its role", k.TinyMode, k.TinyRole)
+		}
+	})
+
+	t.Run("the role field rides a tiny pick alone", func(t *testing.T) {
+		h := newKeysHarness(t)
+		enrollKey(t, h, "k-t", func(k *metricsrelay.ManagedKey) {
+			k.TinyMode, k.TinyRole = metricsrelay.TinyModeTiny, metricsrelay.TinyRoleDev
+		})
+		page := h.get(t, "/keys?edit=k-t")
+		if strings.Contains(page, `id="kf-tiny-role-wrap" style="display:none"`) {
+			t.Errorf("the role field stayed hidden on a tiny-mode edit:\n%s", page)
+		}
+		if !strings.Contains(page, `<option value="dev" selected>dev</option>`) {
+			t.Errorf("the stored role is not preselected:\n%s", page)
+		}
+		blank := h.get(t, "/keys")
+		if !strings.Contains(blank, `id="kf-tiny-role-wrap" style="display:none"`) {
+			t.Errorf("the role field is not hidden beside a default pick:\n%s", blank)
+		}
+	})
+
+	t.Run("moving the mode off tiny drops the stale role pick", func(t *testing.T) {
+		h := newKeysHarness(t)
+		enrollKey(t, h, "k-t", func(k *metricsrelay.ManagedKey) {
+			k.TinyMode, k.TinyRole = metricsrelay.TinyModeTiny, metricsrelay.TinyRoleDev
+		})
+		form := keyUpsertForm("k-t", "anthropic", "http://u.example", "", "", "2", "", "", "", true)
+		form.Set("tiny_mode", "both")
+		form.Set("tiny_role", "dev") // the stale pick a moved-off select leaves behind
+		code, _, _ := h.postForm(t, "/keys", form)
+		if code != http.StatusSeeOther {
+			t.Fatalf("the edit = %d, want the 303", code)
+		}
+		k, found, _ := h.store.Key("k-t")
+		if !found || k.TinyMode != metricsrelay.TinyModeBoth || k.TinyRole != "" {
+			t.Errorf("stored = (mode %q, role %q), want the both mode with the role dropped", k.TinyMode, k.TinyRole)
 		}
 	})
 }

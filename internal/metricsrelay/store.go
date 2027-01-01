@@ -128,7 +128,14 @@ CREATE TABLE IF NOT EXISTS managed_keys (
     -- keeps this face fresh-loadable while migrate's guarded ALTERs cover
     -- standing files.
     validity TEXT NOT NULL DEFAULT '',
-    validated_at INTEGER
+    validated_at INTEGER,
+    -- The tiny dimension (R1/R3): the 3-option mode — '' default / 'tiny'
+    -- / 'both' — and the tiny seat ('' none / planner / dev / review) a
+    -- tiny-mode entry serves under. Both postdate the table: the DEFAULTs
+    -- keep this face fresh-loadable while migrate's guarded ALTERs cover
+    -- standing files.
+    tiny_mode TEXT NOT NULL DEFAULT '',
+    tiny_role TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_managed_keys_wire ON managed_keys(wire);
 CREATE TABLE IF NOT EXISTS key_assignments (
@@ -613,7 +620,7 @@ func (s *Store) migrate() error {
 	if err != nil {
 		return err
 	}
-	var hasRoleClass bool
+	var hasRoleClass, hasTinyMode, hasTinyRole bool
 	for rows.Next() {
 		var (
 			cid         int
@@ -625,8 +632,13 @@ func (s *Store) migrate() error {
 			rows.Close()
 			return err
 		}
-		if name == "role_class" {
+		switch name {
+		case "role_class":
 			hasRoleClass = true
+		case "tiny_mode":
+			hasTinyMode = true
+		case "tiny_role":
+			hasTinyRole = true
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -636,6 +648,18 @@ func (s *Store) migrate() error {
 	rows.Close()
 	if !hasRoleClass {
 		if _, err := s.db.Exec(`ALTER TABLE managed_keys ADD COLUMN role_class TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	// The tiny dimension (R1/R3) postdates the role class the same way:
+	// guarded ALTERs, the DEFAULTs keeping standing rows on today's face.
+	if !hasTinyMode {
+		if _, err := s.db.Exec(`ALTER TABLE managed_keys ADD COLUMN tiny_mode TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	if !hasTinyRole {
+		if _, err := s.db.Exec(`ALTER TABLE managed_keys ADD COLUMN tiny_role TEXT NOT NULL DEFAULT ''`); err != nil {
 			return err
 		}
 	}
@@ -1096,6 +1120,16 @@ type ManagedKey struct {
 	// probe journal does not. ValidatedAt is that verdict's moment.
 	Validity    string
 	ValidatedAt time.Time
+	// TinyMode is the 3-option tiny face (R1): "" (TinyModeDefault) is
+	// today's entry — it serves the dev/reviewer classes and never tiny
+	// selection; TinyModeTiny arms the tiny role and serves tiny runs
+	// under it alone; TinyModeBoth serves both faces — the classes as
+	// today plus tiny dev/review rounds mapped class→role, never the
+	// planner. TinyRole is that tiny seat (R3: planner / dev / review);
+	// it is only meaningful — and only stored non-empty — on a
+	// TinyModeTiny entry (PutKey refuses it elsewhere).
+	TinyMode string
+	TinyRole string
 }
 
 // Expired reports whether the entry's D23 expiry has passed — an expired
@@ -1123,7 +1157,7 @@ const managedKeyCols = `alias, wire, role_class, url, key, models, tier, max_wor
 	max_runs, enabled, dry_until, dry_kind, dry_since, last_used, expires_at,
 	created_at, updated_at, quota_format, subscription, quota_window,
 	quota_window_anchor, quota_window_type, quota_used_percentage, quota_reset_timestamp,
-	quota_window_2, quota_window_anchor_2, validity, validated_at`
+	quota_window_2, quota_window_anchor_2, validity, validated_at, tiny_mode, tiny_role`
 
 // NormalizeEntryURL stores what the operator pasted as the base the
 // composition dials (BP-D): one trailing "/" stripped, then — the smart
@@ -1267,6 +1301,23 @@ func (s *Store) PutKey(k ManagedKey) error {
 	if k.Validity == "" {
 		k.ValidatedAt = time.Time{}
 	}
+	// The tiny dimension (R1/R3): the mode is the 3-option enum, the role
+	// the tiny seat vocabulary — and a role rides only a tiny-mode entry:
+	// a default/both entry carrying one is refused loud (the ruling's
+	// letter; the dash form drops the stale pick before it gets here).
+	switch k.TinyMode {
+	case TinyModeDefault, TinyModeTiny, TinyModeBoth:
+	default:
+		return fmt.Errorf("managed key %q: tiny mode %q is default, tiny, or both — any other value is refused", k.Alias, k.TinyMode)
+	}
+	switch k.TinyRole {
+	case "", TinyRolePlanner, TinyRoleDev, TinyRoleReview:
+	default:
+		return fmt.Errorf("managed key %q: tiny role %q is planner, dev, or review — empty for none", k.Alias, k.TinyRole)
+	}
+	if k.TinyMode != TinyModeTiny && k.TinyRole != "" {
+		return fmt.Errorf("managed key %q: tiny role %q rides only a tiny-mode entry — a default/both entry carries no tiny role", k.Alias, k.TinyRole)
+	}
 	models, err := json.Marshal(k.Models)
 	if err != nil { // unreachable: []string always marshals
 		return err
@@ -1295,7 +1346,7 @@ func (s *Store) PutKey(k ManagedKey) error {
 		return fmt.Errorf("metricsrelay: managed key %q: %w", k.Alias, err)
 	}
 	_, err = s.db.Exec(`INSERT INTO managed_keys (`+managedKeyCols+`) VALUES
-		(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(alias) DO UPDATE SET
 			wire = excluded.wire, role_class = excluded.role_class, url = excluded.url, key = excluded.key,
 			models = excluded.models, tier = excluded.tier,
@@ -1314,7 +1365,9 @@ func (s *Store) PutKey(k ManagedKey) error {
 			quota_window_2 = excluded.quota_window_2,
 			quota_window_anchor_2 = excluded.quota_window_anchor_2,
 			validity = excluded.validity,
-			validated_at = excluded.validated_at`,
+			validated_at = excluded.validated_at,
+			tiny_mode = excluded.tiny_mode,
+			tiny_role = excluded.tiny_role`,
 		k.Alias, k.Wire, k.RoleClass, k.URL, key, string(models), k.Tier,
 		k.MaxWorkers, k.MaxRuns, boolInt(k.Enabled), unixNano(k.DryUntil),
 		k.DryKind, unixNano(k.DrySince), unixNano(k.LastUsed), exp,
@@ -1323,7 +1376,8 @@ func (s *Store) PutKey(k ManagedKey) error {
 		k.QuotaWindowAnchor,
 		k.QuotaWindowType, k.QuotaUsedPercentage, reset,
 		k.QuotaWindow2, k.QuotaWindowAnchor2,
-		k.Validity, validatedAt)
+		k.Validity, validatedAt,
+		k.TinyMode, k.TinyRole)
 	if err != nil {
 		return fmt.Errorf("metricsrelay: managed key upsert %q: %w", k.Alias, err)
 	}
@@ -1404,7 +1458,8 @@ func (s *Store) scanManagedKey(rows *sql.Rows) (ManagedKey, error) {
 	if err := rows.Scan(&k.Alias, &k.Wire, &roleClass, &k.URL, &k.Key, &models, &k.Tier,
 		&k.MaxWorkers, &k.MaxRuns, &enabled, &dryUntil, &k.DryKind,
 		&drySince, &lastUsed, &exp, &created, &updated, &qf, &sub, &qw,
-		&qwa, &qwt, &qup, &qrt, &qw2, &qwa2, &k.Validity, &vAt); err != nil {
+		&qwa, &qwt, &qup, &qrt, &qw2, &qwa2, &k.Validity, &vAt,
+		&k.TinyMode, &k.TinyRole); err != nil {
 		return ManagedKey{}, fmt.Errorf("metricsrelay: managed key scan: %w", err)
 	}
 	k.RoleClass = roleClass

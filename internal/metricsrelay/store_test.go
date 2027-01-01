@@ -857,3 +857,62 @@ func TestRenameKeyCascade(t *testing.T) {
 		t.Errorf("RenameKey of the decision entry = %v, want it refused", err)
 	}
 }
+
+// TestManagedKeyTinyStoreContract pins the tiny dimension's stored face
+// (R1/R3): the 3-option mode and the tiny seat ride the managed_keys row's
+// tail columns — PutKey stores both and Key scans them back in step, so a
+// column dropped from either side fails this read loud — and the write
+// path's refusals stand: the mode vocabulary is the empty default, tiny,
+// and both; the role vocabulary is planner, dev, review; and a role rides
+// only a tiny-mode entry (a default or both entry carrying one is refused,
+// and nothing stores).
+func TestManagedKeyTinyStoreContract(t *testing.T) {
+	s := openTempStore(t, 0)
+
+	for _, c := range []struct{ mode, role string }{
+		{TinyModeDefault, ""},
+		{TinyModeTiny, ""},
+		{TinyModeTiny, TinyRolePlanner},
+		{TinyModeTiny, TinyRoleDev},
+		{TinyModeTiny, TinyRoleReview},
+		{TinyModeBoth, ""},
+	} {
+		alias := "k-tiny-" + c.mode
+		if c.role != "" {
+			alias += "-" + c.role
+		}
+		k := poolKey(alias, WireOpenAI, "http://127.0.0.1:9001")
+		k.TinyMode = c.mode
+		k.TinyRole = c.role
+		if err := s.PutKey(k); err != nil {
+			t.Fatalf("PutKey(%s): %v", alias, err)
+		}
+		got, found, _ := s.Key(alias)
+		if !found || got.TinyMode != c.mode || got.TinyRole != c.role {
+			t.Errorf("PutKey(mode %q, role %q) round-tripped (mode %q, role %q), want both fields carried through the store", c.mode, c.role, got.TinyMode, got.TinyRole)
+		}
+	}
+
+	for _, c := range []struct {
+		name string
+		mode string
+		role string
+		want string
+	}{
+		{"an unknown mode is refused", "full", "", `tiny mode "full" is default, tiny, or both`},
+		{"an unknown seat is refused", TinyModeTiny, "conductor", `tiny role "conductor" is planner, dev, or review`},
+		{"a role never rides a default entry", TinyModeDefault, TinyRoleDev, "rides only a tiny-mode entry"},
+		{"a role never rides a both entry", TinyModeBoth, TinyRoleReview, "rides only a tiny-mode entry"},
+	} {
+		k := poolKey("k-refused", WireOpenAI, "http://127.0.0.1:9001")
+		k.TinyMode = c.mode
+		k.TinyRole = c.role
+		err := s.PutKey(k)
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: PutKey = %v, want the refusal naming %q", c.name, err, c.want)
+		}
+		if _, found, _ := s.Key("k-refused"); found {
+			t.Errorf("%s: the refused entry stored", c.name)
+		}
+	}
+}
